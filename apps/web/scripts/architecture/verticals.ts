@@ -82,6 +82,7 @@ export const VERTICALS: Record<string, VerticalSpec> = {
       "use-desktop-runtime-host.ts",
       "use-flow-update-dispatcher.ts",
       "use-hotkey-events.ts",
+      "use-warm-runtime.ts",
     ],
   },
   // The Board: Web Serial, bring-up, Firmata wasm, pins, first-connection onboarding.
@@ -147,7 +148,7 @@ export const VERTICALS: Record<string, VerticalSpec> = {
   },
   community: { public: ["community-card.tsx"] },
   account: {
-    public: ["auth-client.ts", "nav-user.tsx", "set-name-dialog.tsx", "sign-in-form.tsx"],
+    public: ["auth-client.ts", "nav-user.tsx", "session-end.ts", "set-name-dialog.tsx", "sign-in-form.tsx"],
   },
   devtools: { public: ["dev-log.ts", "microflow-devtools.tsx", "use-backend-logs.ts"] },
   // App chrome: sidebar + navigation, and the one-off migration out of `microflow:app`.

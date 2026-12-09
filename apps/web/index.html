@@ -11,10 +11,33 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/site.webmanifest" />
     <meta name="theme-color" content="#0c0c09" />
+    <!-- Before first paint: the theme class the app's theme provider (next-themes,
+         storage key "microflow-ui-theme", default "system") will set, the page
+         background of that theme (--background in src/index.css), and a loading
+         mark that shows for as long as #app is empty. -->
+    <script>
+      try {
+        var t = localStorage.getItem("microflow-ui-theme") || "system";
+        if (t === "system") t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        if (t === "dark" || t === "light") {
+          document.documentElement.classList.add(t);
+          document.documentElement.style.colorScheme = t;
+        }
+      } catch (e) {}
+    </script>
+    <style>
+      html { background: #fff; background: oklch(1 0 0); color: #0c0c09; }
+      html.dark { background: #0c0c09; background: oklch(0.153 0.006 107.1); color: #fbfbf9; }
+      #boot { position: fixed; inset: 0; display: grid; place-items: center; }
+      #app:not(:empty) + #boot { display: none; }
+      #boot i { width: 24px; height: 24px; border-radius: 50%; border: 2px solid; border-top-color: transparent; opacity: 0.5; animation: boot 0.8s linear infinite; }
+      @keyframes boot { to { transform: rotate(360deg); } }
+    </style>
   </head>
 
   <body>
     <div id="app"></div>
+    <div id="boot" role="status" aria-label="Loading microflow"><i></i></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

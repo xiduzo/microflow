@@ -52,11 +52,16 @@ COPY --from=wasm /app/apps/web/src/runtime/generated  ./apps/web/src/runtime/gen
 
 # wasm already built above — run only the Vite bundle. `build:app` (= vite build)
 # via `bun run` is the proven pattern that runs vite under the bun runtime.
+# `build:compress` then writes a .br and .gz next to every compressible file in
+# dist (wasm included), so the server below never compresses per request.
 WORKDIR /app/apps/web
-RUN bun run build:app
+RUN bun run build:app && bun run build:compress
 
 ENV NODE_ENV=production
 EXPOSE 3001
 
-# Serve the built Vite app
-CMD ["bun", "run", "serve", "--", "--host", "0.0.0.0", "--port", "3001"]
+# Serve dist with the static server (server/serve.ts): precompressed variants
+# by Accept-Encoding, immutable caching for /assets/, no-cache for index.html,
+# SPA fallback for routes and a 404 for a missing file. Bun is PID 1 (no
+# `bun run` wrapper), so the SIGTERM a deploy sends reaches it.
+CMD ["bun", "server/serve.ts", "--host", "0.0.0.0", "--port", "3001"]

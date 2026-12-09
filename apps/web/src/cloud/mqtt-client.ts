@@ -25,8 +25,8 @@
 // that subscribes to nothing and publishes only its goodbye, right before its
 // DISCONNECT. A link that is up is renewed for a new will make-before-break.
 
-import mqtt from "mqtt";
 import { realTimers, type Timers } from "@/lib/timers";
+import { loadMqtt, type Mqtt } from "./mqtt-loader";
 import { brokerProblem } from "./mqtt-refusal";
 import { isTopicName, topicMatches } from "./topic-filter";
 
@@ -173,82 +173,194 @@ export interface MqttClientFactory {
   create(conn: BrokerConn, will: Will | undefined, purpose: ClientPurpose): MqttClientLike;
 }
 
-/** The production factory: one real `mqtt.js` client per link, over WS/WSS. */
+/**
+ * The production factory: one real `mqtt.js` client per link, over WS/WSS.
+ *
+ * `mqtt.js` is not part of the page until a connection is opened
+ * (`mqtt-loader.ts`), so the client `create` returns is one that is being
+ * opened ({@link opening}): it becomes the real client once the module is
+ * there. `create` throws on a URL no WebSocket can be opened to, as
+ * `mqtt.connect` would.
+ */
 export const defaultMqttClientFactory: MqttClientFactory = {
   create(conn: BrokerConn, will: Will | undefined, purpose: ClientPurpose): MqttClientLike {
-    const client = mqtt.connect(conn.url, {
-      // Subscription identifiers, which say what subscription a message is
-      // for, are MQTT 5's. A broker that speaks only 3.1.1 refuses the link.
-      protocolVersion: 5,
-      clientId: randomClientId(purpose),
-      username: credential(conn.username),
-      password: credential(conn.password),
-      // `mqtt.js` puts it on the CONNECT of every link the client opens.
-      will: will && { topic: will.topic, payload: will.payload, retain: will.retain, qos: 0 },
-      reconnectPeriod: 4000,
-      // A broker forgets a clean session's subscriptions when the link drops,
-      // and `BrokerConnections` makes them again on every connect. `mqtt.js`
-      // must not also do that: its own copy is made without a callback, so a
-      // refusal would go unseen, and it answers a later subscribe for a topic
-      // it remembers without asking the broker.
-      clean: true,
-      resubscribe: false,
-      // Outside a browser, use the runtime's own `WebSocket` like a browser
-      // build does, not the `ws` package (whose stream Bun 1.3 does not have).
-      // `mqtt.js` reads this option only when it is not in a browser, so it
-      // changes nothing in the app; it lets `mqtt-client.real.test.ts` drive
-      // this very factory.
-      forceNativeWebSocket: true,
-    });
-    // What the CONNACK of the link said, read as it arrives: `connected` is
-    // true before the `connect` event, and a SUBSCRIBE may go out between.
-    let subscriptionIds = true;
-    client.on("packetreceive", (packet) => {
-      if (packet.cmd !== "connack") return;
-      subscriptionIds = packet.properties?.subscriptionIdentifiersAvailable !== false;
-    });
-    return {
-      get connected() {
-        return client.connected;
-      },
-      get subscriptionIds() {
-        return subscriptionIds;
-      },
-      on(event: "connect" | "message" | "error", handler: (...args: never[]) => void): void {
-        if (event === "message") {
-          const onMessage = handler as (
-            topic: string,
-            payload: Uint8Array,
-            retain: boolean,
-            ids: readonly number[],
-          ) => void;
-          client.on("message", (topic, payload, packet) =>
-            onMessage(topic, payload, packet.retain, identifiers(packet.properties?.subscriptionIdentifier)),
-          );
-          return;
-        }
-        // Each event with its own handler type, as the overloads above pair
-        // them; `mqtt.js` pairs them the same way.
-        client.on(event as "connect", handler as () => void);
-      },
-      subscribe: (topic, id, callback) =>
-        void client.subscribe(
-          topic,
-          id === undefined ? { qos: 0 } : { qos: 0, properties: { subscriptionIdentifier: id } },
-          callback,
-        ),
-      unsubscribe: (topic) => void client.unsubscribe(topic),
-      publish: (topic, message, opts) => void client.publish(topic, message, opts),
-      end(force = false, done) {
-        // `mqtt.js` ignores an `end(true)` while an `end()` waits for the
-        // broker's answers. Closing the socket under it is what cuts it: the
-        // client is ending, so it does not reconnect.
-        if (force && client.disconnecting) client.stream.destroy();
-        else client.end(force, done);
-      },
-    };
+    if (!URL.canParse(conn.url)) throw new SyntaxError(`Invalid URL: ${conn.url}`);
+    return opening(loadMqtt, (mqtt) => connect(mqtt, conn, will, purpose));
   },
 };
+
+/**
+ * How long a client that is being opened waits after `mqtt.js` could not be
+ * fetched before it asks for it again: the pause `mqtt.js` itself takes
+ * between two attempts to connect (`reconnectPeriod`).
+ */
+export const LOAD_RETRY_MS = 4000;
+
+/**
+ * A client that stands in for the one `open` makes once `load` has given it
+ * the module. Until then it is a link that is down: not `connected`, and what
+ * it is told (a handler, a subscribe, a publish, an `end()`) is kept and told
+ * to the real client, in order, as soon as there is one. `mqtt.js` keeps the
+ * same things for a link that is down.
+ *
+ * A `load` that fails is a link that could not be opened: the error goes to
+ * the `error` handlers, and `load` is called again every {@link LOAD_RETRY_MS}
+ * until it gives the module or the client is ended, as `mqtt.js` keeps trying
+ * a broker it cannot reach. An error of `open` goes to the `error` handlers
+ * too, and the client stays down: `open` fails on what no retry changes.
+ *
+ * A client that is ended before there is a real one never opens a connection,
+ * unless it was published on and is ended with `end()`: that asks for what was
+ * published to be sent first.
+ */
+export function opening(
+  load: () => Promise<Mqtt>,
+  open: (mqtt: Mqtt) => MqttClientLike,
+  timers: Timers = realTimers,
+): MqttClientLike {
+  let client: MqttClientLike | undefined;
+  let ended = false;
+  let published = false;
+  let kept: Array<(client: MqttClientLike) => void> = [];
+  let retry: unknown;
+  const errors: Array<(error: unknown) => void> = [];
+  const fail = (error: unknown) => {
+    for (const handler of errors) handler(error);
+  };
+  const tell = (action: (client: MqttClientLike) => void): void => {
+    if (client) action(client);
+    else if (!ended) kept.push(action);
+  };
+  const attempt = (): void => {
+    retry = undefined;
+    load().then(
+      (mqtt) => {
+        if (ended) return;
+        try {
+          client = open(mqtt);
+        } catch (error) {
+          fail(error);
+          return;
+        }
+        for (const action of kept.splice(0)) action(client);
+      },
+      (error: unknown) => {
+        if (ended) return;
+        fail(error);
+        retry = timers.set(attempt, LOAD_RETRY_MS);
+      },
+    );
+  };
+  attempt();
+  return {
+    get connected() {
+      return client?.connected ?? false;
+    },
+    get subscriptionIds() {
+      return client?.subscriptionIds ?? true;
+    },
+    on(event: "connect" | "message" | "error", handler: (...args: never[]) => void): void {
+      if (event === "error") errors.push(handler as (error: unknown) => void);
+      tell((real) => real.on(event as "connect", handler as () => void));
+    },
+    subscribe: (topic, id, callback) => tell((real) => real.subscribe(topic, id, callback)),
+    unsubscribe: (topic) => tell((real) => real.unsubscribe(topic)),
+    publish(topic, message, opts) {
+      published = true;
+      tell((real) => real.publish(topic, message, opts));
+    },
+    end(force = false, done) {
+      if (client) return client.end(force, done);
+      if (ended) return;
+      if (!force && published) return tell((real) => real.end(false, done));
+      ended = true;
+      kept = [];
+      if (retry !== undefined) timers.clear(retry);
+      retry = undefined;
+      if (done) queueMicrotask(done);
+    },
+  };
+}
+
+/** A real `mqtt.js` client for `conn`, as {@link BrokerConnections} uses one. */
+function connect(
+  mqtt: Mqtt,
+  conn: BrokerConn,
+  will: Will | undefined,
+  purpose: ClientPurpose,
+): MqttClientLike {
+  const client = mqtt.connect(conn.url, {
+    // Subscription identifiers, which say what subscription a message is
+    // for, are MQTT 5's. A broker that speaks only 3.1.1 refuses the link.
+    protocolVersion: 5,
+    clientId: randomClientId(purpose),
+    username: credential(conn.username),
+    password: credential(conn.password),
+    // `mqtt.js` puts it on the CONNECT of every link the client opens.
+    will: will && { topic: will.topic, payload: will.payload, retain: will.retain, qos: 0 },
+    reconnectPeriod: 4000,
+    // A broker forgets a clean session's subscriptions when the link drops,
+    // and `BrokerConnections` makes them again on every connect. `mqtt.js`
+    // must not also do that: its own copy is made without a callback, so a
+    // refusal would go unseen, and it answers a later subscribe for a topic
+    // it remembers without asking the broker.
+    clean: true,
+    resubscribe: false,
+    // Outside a browser, use the runtime's own `WebSocket` like a browser
+    // build does, not the `ws` package (whose stream Bun 1.3 does not have).
+    // `mqtt.js` reads this option only when it is not in a browser, so it
+    // changes nothing in the app; it lets `mqtt-client.real.test.ts` drive
+    // this very factory.
+    forceNativeWebSocket: true,
+  });
+  // What the CONNACK of the link said, read as it arrives: `connected` is
+  // true before the `connect` event, and a SUBSCRIBE may go out between.
+  let subscriptionIds = true;
+  client.on("packetreceive", (packet) => {
+    if (packet.cmd !== "connack") return;
+    subscriptionIds = packet.properties?.subscriptionIdentifiersAvailable !== false;
+  });
+  return {
+    get connected() {
+      return client.connected;
+    },
+    get subscriptionIds() {
+      return subscriptionIds;
+    },
+    on(event: "connect" | "message" | "error", handler: (...args: never[]) => void): void {
+      if (event === "message") {
+        const onMessage = handler as (
+          topic: string,
+          payload: Uint8Array,
+          retain: boolean,
+          ids: readonly number[],
+        ) => void;
+        client.on("message", (topic, payload, packet) =>
+          onMessage(topic, payload, packet.retain, identifiers(packet.properties?.subscriptionIdentifier)),
+        );
+        return;
+      }
+      // Each event with its own handler type, as the overloads above pair
+      // them; `mqtt.js` pairs them the same way.
+      client.on(event as "connect", handler as () => void);
+    },
+    subscribe: (topic, id, callback) =>
+      void client.subscribe(
+        topic,
+        id === undefined ? { qos: 0 } : { qos: 0, properties: { subscriptionIdentifier: id } },
+        callback,
+      ),
+    unsubscribe: (topic) => void client.unsubscribe(topic),
+    publish: (topic, message, opts) => void client.publish(topic, message, opts),
+    end(force = false, done) {
+      // `mqtt.js` ignores an `end(true)` while an `end()` waits for the
+      // broker's answers. Closing the socket under it is what cuts it: the
+      // client is ending, so it does not reconnect.
+      if (force && client.disconnecting) client.stream.destroy();
+      else client.end(force, done);
+    },
+  };
+}
 
 /** One topic the broker is asked to hold. */
 type Subscription = {

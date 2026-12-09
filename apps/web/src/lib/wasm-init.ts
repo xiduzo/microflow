@@ -9,5 +9,11 @@ export function lazyWasmInit(
   wasmUrl: string,
 ): () => Promise<unknown> {
   let initPromise: Promise<unknown> | null = null;
-  return () => (initPromise ??= init({ module_or_path: wasmUrl }));
+  // A fetch that failed is not kept: the next caller tries again. (A module is
+  // warmed ahead of its use, and a warm-up that failed must not fail the use.)
+  return () =>
+    (initPromise ??= init({ module_or_path: wasmUrl }).catch((error: unknown) => {
+      initPromise = null;
+      throw error;
+    }));
 }

@@ -33,30 +33,10 @@ function tscircuitZodPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [tscircuitZodPlugin(), tailwindcss(), tanstackRouter({}), react()],
+  plugins: [tscircuitZodPlugin(), tailwindcss(), tanstackRouter({ autoCodeSplitting: true }), react()],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
-    },
-  },
-  build: {
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          // Monaco editor (~7 MB) — only used in function node code editor
-          monaco: ["monaco-editor", "@monaco-editor/react"],
-          // tscircuit ecosystem — only used on /circuit route
-          tscircuit: [
-            "tscircuit",
-            "@tscircuit/eval",
-            "@tscircuit/schematic-viewer",
-            "@tscircuit/schematic-autolayout",
-            "circuit-json",
-          ],
-          // React + core libs
-          vendor: ["react", "react-dom", "zustand", "yjs"],
-        },
-      },
     },
   },
   server: {

@@ -1,4 +1,3 @@
-import { renderAbc } from "abcjs";
 import { useEffect, useRef } from "react";
 
 /** What the sheet draws of a note: its pitch (`null`: a rest) and duration. */
@@ -12,10 +11,19 @@ export function MusicSheet(props: Props) {
 
     const abcString = convertToABC(props.song, props.title);
 
-    renderAbc(ref.current, abcString, {
-      responsive: "resize",
-      selectionColor: "white",
+    // abcjs is ~500 KB and only a sheet uses it: fetched when the first one is
+    // drawn. A sheet whose song changed or that is gone by then draws nothing.
+    let current = true;
+    void import("abcjs").then(({ renderAbc }) => {
+      if (!current || !ref.current) return;
+      renderAbc(ref.current, abcString, {
+        responsive: "resize",
+        selectionColor: "white",
+      });
     });
+    return () => {
+      current = false;
+    };
   }, [props.song]);
 
   return <div className="w-full" ref={ref} />;

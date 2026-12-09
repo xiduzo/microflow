@@ -13,7 +13,8 @@
 // endpoint reachable from HERE?". They never touch the runtime's own
 // connections.
 
-import mqtt, { type MqttClient } from "mqtt";
+import type { MqttClient } from "mqtt";
+import { loadMqtt, type Mqtt } from "@/cloud/mqtt-loader";
 import type { ConnectionStatus, MqttBrokerConfig } from "@/cloud/mqtt-broker";
 import type { LlmProviderConfig, ProviderStatus } from "@/ai/llm-provider";
 import { isBrowserReachableBroker } from "@/cloud/broker-url";
@@ -55,16 +56,19 @@ export type BrokerProbe = { status: ConnectionStatus; problem?: string };
  * broker that refused the connection for its protocol version comes with the
  * problem that says so. It never rejects.
  *
- * `connect` is `mqtt.connect`; a test passes its own.
+ * `connect` is `mqtt.connect`, of the `mqtt.js` that is fetched for the first
+ * probe (`mqtt-loader.ts`); a test passes its own.
  */
 export async function probeBroker(
   broker: MqttBrokerConfig,
-  connect: typeof mqtt.connect = mqtt.connect,
+  connect?: Mqtt["connect"],
 ): Promise<BrokerProbe> {
   if (!isBrowserReachableBroker(broker.url)) return { status: "error" };
 
   let client: MqttClient;
   try {
+    // A client that cannot be fetched is a broker that cannot be reached.
+    connect ??= (await loadMqtt()).connect;
     client = connect(broker.url, {
       protocolVersion: 5,
       clientId: `microflow-probe-${Math.random().toString(16).slice(2, 10)}`,
