@@ -429,22 +429,23 @@ describe("the Community, signed in", () => {
     );
   });
 
-  test("a signed-in caller still gets the flags on each card, for builds that read them there", async () => {
+  test("a signed-in caller gets the same cards as a signed-out one, without flags", async () => {
     await as(OWNER).flow.publish({ id: flowId });
     await as(VIEWER).community.toggleBookmark({ flowId });
-    const flagsOf = (card: { bookmarked?: boolean; isOwn?: boolean }) => [
-      card.bookmarked,
-      card.isOwn,
-    ];
 
     const viewer = as(VIEWER).community;
-    expect(flagsOf((await viewer.list({})).items[0]!)).toEqual([true, false]);
-    expect(flagsOf(await viewer.get({ id: flowId }))).toEqual([true, false]);
-    expect(flagsOf((await viewer.byAuthor({ userId: OWNER })).items[0]!)).toEqual([true, false]);
-    expect(flagsOf((await viewer.bookmarks({})).items[0]!)).toEqual([true, false]);
+    const signedIn = [
+      (await viewer.list({})).items[0]!,
+      await viewer.get({ id: flowId }),
+      (await viewer.byAuthor({ userId: OWNER })).items[0]!,
+      (await viewer.bookmarks({})).items[0]!,
+    ];
+    for (const card of signedIn) {
+      expect(Object.keys(card)).not.toContain("bookmarked");
+      expect(Object.keys(card)).not.toContain("isOwn");
+    }
 
-    // The same cached card, another viewer: their flags, and the cache untouched.
-    expect(flagsOf((await as(OWNER).community.list({})).items[0]!)).toEqual([false, true]);
-    expect(Object.keys((await as(null).community.list({})).items[0]!)).not.toContain("bookmarked");
+    expect((await viewer.list({})).items[0]).toEqual((await as(null).community.list({})).items[0]);
+    expect(await viewer.get({ id: flowId })).toEqual(await as(null).community.get({ id: flowId }));
   });
 });
