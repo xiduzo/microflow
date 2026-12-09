@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ReactFlowProvider } from "@xyflow/react";
 import { formatDistanceToNow } from "date-fns";
-import type { FlowEdge, FlowNode } from "@microflow/collab";
+import type { PreviewEdge, PreviewNode } from "@microflow/collab";
 import {
   HardDriveIcon,
   HardDriveUploadIcon,
@@ -12,7 +11,7 @@ import {
   Trash2Icon,
 } from "lucide-react";
 
-import { FlowThumbnail } from "@/flows/flow-thumbnail";
+import { FlowSchematic } from "@/flows/flow-schematic";
 import { Badge } from "@/ui/badge";
 import { Button, buttonVariants } from "@/ui/button";
 import {
@@ -48,8 +47,9 @@ export type OverviewFlow = {
   updatedAt: string;
   /** Quick identifier colour, same swatch as the sidebar flow switcher. */
   color?: string | null;
-  nodes: FlowNode[];
-  edges: FlowEdge[];
+  /** The flow's outline, what its thumbnail draws (`flow.list`). */
+  nodes: PreviewNode[];
+  edges: PreviewEdge[];
   /** `local` is the device-only flow — it has no owner, collaborators or settings. */
   role: "owner" | "editor" | "viewer" | "local";
   people: FlowPerson[];
@@ -119,9 +119,7 @@ export function FlowSpotlight({
         aria-label={`Open ${flow.name}`}
         className="block aspect-video rounded-xl border overflow-hidden bg-background shadow-sm hover:ring-2 ring-primary/40 transition"
       >
-        <ReactFlowProvider>
-          <FlowThumbnail nodes={flow.nodes} edges={flow.edges} />
-        </ReactFlowProvider>
+        <FlowSchematic nodes={flow.nodes} edges={flow.edges} />
       </Link>
       <div className="flex flex-col gap-4">
         <span className="text-xs uppercase tracking-wide text-muted-foreground">
@@ -192,10 +190,8 @@ export function FlowCard({
         aria-label={`Open ${flow.name}`}
         className="absolute inset-0 z-10 rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       />
-      <div className="aspect-video border-b bg-background">
-        <ReactFlowProvider>
-          <FlowThumbnail nodes={flow.nodes} edges={flow.edges} />
-        </ReactFlowProvider>
+      <div className="aspect-video border-b bg-background overflow-hidden">
+        <FlowSchematic nodes={flow.nodes} edges={flow.edges} />
       </div>
 
       {/* Drawn over the link but transparent to the pointer, except the menu. */}

@@ -260,8 +260,8 @@ describe("listFlows", () => {
 
     const [listed] = (await listFlows(OWNER)).owned;
 
-    expect(listed!.nodes).toEqual([node("a"), node("b")]);
-    expect(listed!.edges.map((e) => e.id)).toEqual(["a-b"]);
+    expect(listed!.nodes.map((n) => n.id)).toEqual(["a", "b"]);
+    expect(listed!.edges).toEqual([{ source: "a", target: "b" }]);
     expect(Object.keys(listed!)).not.toContain("preview");
     expect(Object.keys(listed!)).not.toContain("ydoc");
   });
@@ -275,7 +275,7 @@ describe("listFlows", () => {
 
     expect(first.owned[0]!.nodes.map((n) => n.id)).toEqual(["a"]);
     const after = await row(created!.id);
-    expect(after!.preview).toMatchObject({ v: 1, nodes: [{ id: "a" }], edges: [] });
+    expect(after!.preview).toMatchObject({ v: 2, nodes: [{ id: "a" }], edges: [] });
     // Filling a preview in is not an edit.
     expect(after!.updatedAt).toEqual(before!.updatedAt);
 
@@ -289,10 +289,36 @@ describe("listFlows", () => {
 
   test("a preview of another version is recomputed", async () => {
     const created = await createFlow(OWNER, { name: "Old", nodes: [node("a")], edges: [] });
-    await db.execute(sql`update flow set preview = '{"v":0,"boxes":[]}'::json`);
+    // Version 1 carried whole nodes, configuration included.
+    await db.execute(
+      sql`update flow set preview = ${JSON.stringify({ v: 1, nodes: [node("stale")], edges: [] })}::json`,
+    );
 
     expect((await listFlows(OWNER)).owned[0]!.nodes.map((n) => n.id)).toEqual(["a"]);
-    expect((await row(created!.id))!.preview).toMatchObject({ v: 1, nodes: [{ id: "a" }] });
+    expect((await row(created!.id))!.preview).toEqual({
+      v: 2,
+      nodes: [{ id: "a", position: { x: 0, y: 0 } }],
+      edges: [],
+    });
+  });
+
+  test("lists each flow's outline: positions, stored sizes and edge ends, no configuration", async () => {
+    await createFlow(OWNER, {
+      name: "Outlined",
+      nodes: [
+        { ...node("a"), position: { x: 10.4, y: -20.6 }, data: { label: "A", pin: 13 } },
+        { ...node("b"), position: { x: 400, y: 0 }, width: 320.5, height: 180 },
+      ],
+      edges: [edge("a-b", "a", "b")],
+    });
+
+    const [listed] = (await listFlows(OWNER)).owned;
+
+    expect(listed!.nodes).toEqual([
+      { id: "a", position: { x: 10, y: -21 } },
+      { id: "b", position: { x: 400, y: 0 }, width: 321, height: 180 },
+    ]);
+    expect(listed!.edges).toEqual([{ source: "a", target: "b" }]);
   });
 
   test("a row written without its preview is read from its document again", async () => {
@@ -381,7 +407,7 @@ describe("the preview is written with the document", () => {
     const imported = await createFlow(OWNER, { name: "Imported", nodes: [node("a")], edges: [] });
 
     const emptyRow = await row(empty!.id);
-    expect(emptyRow!.preview).toEqual({ v: 1, nodes: [], edges: [] });
+    expect(emptyRow!.preview).toEqual({ v: 2, nodes: [], edges: [] });
     expect(emptyRow!.previewAt).toEqual(emptyRow!.updatedAt);
     expect(await previewIds(imported!.id)).toEqual(["a"]);
   });

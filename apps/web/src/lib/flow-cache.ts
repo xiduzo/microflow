@@ -68,7 +68,7 @@ export function revalidateFlowAccess(
 
 // ============================================================================
 // Which queries list the user's flows: `flow.list` (the overview, with each
-// flow's document) and `flow.listSummaries` (the sidebar). One place, so every
+// flow's outline) and `flow.listSummaries` (the sidebar). One place, so every
 // create, rename, delete and import covers both.
 // ============================================================================
 

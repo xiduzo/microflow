@@ -2,6 +2,9 @@
 export { FlowDocument, upgradeLegacyNodes, isValueEqual, decodeEdge, EDGE_TYPE, PRUNE_ORIGIN } from "./schema";
 export type { FlowMeta, FlowNode, FlowEdge, FlowData, EdgeDefect } from "./schema";
 
+// What a flow list carries per flow for its thumbnail — see `flow-preview.ts`.
+export type { PreviewNode, PreviewEdge } from "./flow-preview";
+
 export { SyncProvider } from "./sync-provider";
 export type {
   SyncState,

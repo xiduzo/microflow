@@ -7,12 +7,13 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import type { FlowData, FlowMeta } from "@microflow/collab";
 
-import { useFlowSession } from "@/session";
+import { loadLocalFlow, useFlowSession } from "@/session";
 import { track } from "@/lib/analytics";
 import { reportError } from "@/lib/report-error";
-import { trpc } from "@/lib/trpc";
+import { trpc, trpcClient } from "@/lib/trpc";
 import { invalidateFlowLists } from "@/lib/flow-cache";
 import { randomFlowColor } from "./flow-colors";
+import { listedFlowData, type ListedFlow } from "./export-listed-flow";
 import { encodeFlowFile } from "./flow-file";
 import { importFlowFile } from "./import-flow";
 import { useOpenFlow } from "./use-open-flow";
@@ -55,6 +56,37 @@ export function useFlowImportExport() {
   }, [doc]);
 
   return { exportFlow };
+}
+
+/**
+ * Export a flow from the My Flows overview. The list holds only each flow's
+ * outline, so this reads the one flow being exported (`listedFlowData`): the
+ * device's document for the local flow, `flow.get` for a cloud flow.
+ *
+ * `route` is the calling route's id, for error reports.
+ */
+export function useExportListedFlow(
+  route: string
+): (flow: ListedFlow & { name: string; updatedAt: string }) => Promise<void> {
+  return useCallback(
+    async (flow) => {
+      try {
+        const data = await listedFlowData(flow, {
+          loadLocal: loadLocalFlow,
+          openCloud: (id) => trpcClient.flow.get.query({ id }),
+        });
+        exportFlowData(
+          { name: flow.name, updatedAt: new Date(flow.updatedAt).getTime() },
+          data
+        );
+        toast.success("Flow exported");
+      } catch (error) {
+        reportError(error, { source: "action", route });
+        toast.error("Failed to export flow");
+      }
+    },
+    [route]
+  );
 }
 
 /**

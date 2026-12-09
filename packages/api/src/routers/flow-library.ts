@@ -13,6 +13,8 @@ import {
   type FlowEdge,
   type FlowNode,
   type FlowPreview,
+  type PreviewEdge,
+  type PreviewNode,
 } from "@microflow/collab/server";
 import { mirrorNameToDocument } from "./flow-rename";
 import { TimedCache } from "./timed-cache";
@@ -30,9 +32,9 @@ import { TimedCache } from "./timed-cache";
  *   or a Community flow's snapshot (fork). All three build the document the
  *   same way.
  * - Readers take the live room's document ahead of the stored one.
- * - The row also carries the document's nodes and edges as plain JSON
- *   (`preview`), written by everything that writes `ydoc`. Listing reads
- *   that and never the document.
+ * - The row also carries the document's outline as plain JSON (`preview`:
+ *   node ids, positions and sizes, edge ends), written by everything that
+ *   writes `ydoc`. Listing reads that and never the document.
  * - Publishing snapshots the current document; later edits stay private until
  *   the next publish. A flow is a Community flow while `publishedAt` is set.
  * - Popularity is the bookmark count; fork counts derive from `forkedFromId`.
@@ -140,7 +142,10 @@ function writeDocument(content: FlowContent): { ydoc: Buffer; preview: FlowPrevi
 // Previews
 // ============================================================================
 
-const EMPTY_CONTENTS: { nodes: FlowNode[]; edges: FlowEdge[] } = { nodes: [], edges: [] };
+/** What a list carries per flow for its thumbnail: the preview's nodes and edges. */
+type FlowOutline = { nodes: PreviewNode[]; edges: PreviewEdge[] };
+
+const EMPTY_CONTENTS: FlowOutline = { nodes: [], edges: [] };
 const EMPTY_PREVIEW: FlowPreview = { v: FLOW_PREVIEW_VERSION, nodes: [], edges: [] };
 
 /** How many missing previews one list stores. It still shows every flow. */
@@ -189,8 +194,8 @@ async function computePreviews(where: SQL | undefined, limit?: number) {
 }
 
 /**
- * The current nodes and edges of each listed flow, by id, without opening a
- * stored document: a live room's state when one is loaded, the row's preview
+ * The current outline of each listed flow, by id, without opening a stored
+ * document: a live room's state when one is loaded, the row's preview
  * otherwise.
  *
  * A row whose preview cannot be used (saved before previews existed, or by a
@@ -200,7 +205,7 @@ async function computePreviews(where: SQL | undefined, limit?: number) {
  * making one request pay for all of them.
  */
 async function flowContents(rows: PreviewedRow[]) {
-  const contents = new Map<string, { nodes: FlowNode[]; edges: FlowEdge[] }>();
+  const contents = new Map<string, FlowOutline>();
   const missing: string[] = [];
 
   for (const row of rows) {
@@ -336,10 +341,13 @@ const PERSON = { id: true, name: true } as const;
 const PERSON_WITH_CONTACT = { id: true, name: true, email: true, image: true } as const;
 
 /**
- * Every flow `userId` owns or collaborates on, each with its current nodes
- * and edges and the other people on it ("shared with": owner and
- * collaborators, minus the user). The nodes and edges come from the row's
- * preview (see `flowContents`): no stored document is read or decoded.
+ * Every flow `userId` owns or collaborates on, each with its current outline
+ * and the other people on it ("shared with": owner and collaborators, minus
+ * the user). The outline is what the overview's thumbnails draw: node ids,
+ * positions and sizes, edge ends (`PreviewNode`, `PreviewEdge`), never a
+ * node's type or configuration; exporting a flow opens it (`flow.get`). It
+ * comes from the row's preview (see `flowContents`): no stored document is
+ * read or decoded.
  */
 export async function listFlows(userId: string) {
   const withPeople = {

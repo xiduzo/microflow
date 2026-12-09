@@ -3,7 +3,6 @@ import { useQuery, useInfiniteQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { User2Icon, HardDriveDownloadIcon, Plus, SearchIcon } from "lucide-react";
 import { compareDesc } from "date-fns";
-import { toast } from "sonner";
 
 import { trpc } from "@/lib/trpc";
 import { reportError } from "@/lib/report-error";
@@ -22,7 +21,7 @@ import { Button } from "@/ui/button";
 import { Input } from "@/ui/input";
 import { CreateFlowDialog } from "@/flows/create-flow-dialog";
 import { EmptyState } from "@/ui/states/empty-state";
-import { exportFlowData, useImportFlow } from "@/flows/use-flow-import-export";
+import { useExportListedFlow, useImportFlow } from "@/flows/use-flow-import-export";
 import { loadLocalFlow } from "@/session";
 import { cn } from "@/ui/utils";
 
@@ -43,12 +42,14 @@ function HomeComponent() {
   const { data: session } = authClient.useSession();
   const isSignedIn = !!session?.user;
   const importFlow = useImportFlow(Route.id);
+  const exportFlow = useExportListedFlow(Route.id);
 
   const [scope, setScope] = useState<Scope>("all");
   const [search, setSearch] = useState("");
 
   // Read the local flow from its Yjs document, so the card previews what the
-  // editor will actually open rather than the last visited flow.
+  // editor will actually open rather than the last visited flow. Full nodes
+  // draw as their outline.
   const [localContents, setLocalContents] = useState<{
     nodes: OverviewFlow["nodes"];
     edges: OverviewFlow["edges"];
@@ -110,13 +111,7 @@ function HomeComponent() {
     ];
   }, [data, localFlow]);
 
-  const exportHandler = (flow: OverviewFlow) => () => {
-    exportFlowData(
-      { name: flow.name, updatedAt: new Date(flow.updatedAt).getTime() },
-      { nodes: flow.nodes, edges: flow.edges }
-    );
-    toast.success("Flow exported");
-  };
+  const exportHandler = (flow: OverviewFlow) => () => void exportFlow(flow);
 
   const spotlight = flows[0];
   const visible = flows.filter((flow) => {

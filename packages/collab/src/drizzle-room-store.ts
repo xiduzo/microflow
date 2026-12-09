@@ -6,7 +6,7 @@ import { mergeDocumentStates, type RoomStore } from "./room-store";
 
 /**
  * Production `RoomStore`: the Yjs document lives in `flow.ydoc`, and every
- * save writes its nodes and edges beside it as `flow.preview`.
+ * save writes its outline beside it as `flow.preview`.
  *
  * The only file in this package that imports the database — `YjsServer`
  * takes the store as a constructor argument, so room lifecycle and
