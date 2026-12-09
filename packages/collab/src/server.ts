@@ -11,13 +11,16 @@ export { createYjsHandler, yjsServer } from "./handler";
 export { FlowDocument, upgradeLegacyNodes } from "./schema";
 export type { FlowMeta, FlowNode, FlowEdge, FlowData } from "./schema";
 
-// The plain-JSON copy of a document's nodes and edges — see `flow-preview.ts`.
+// The plain-JSON outline of a document's nodes and edges — see `flow-preview.ts`.
 export {
   FLOW_PREVIEW_VERSION,
   flowPreviewOf,
+  flowPreviewOfData,
   flowPreviewOfState,
   readFlowPreview,
   type FlowPreview,
+  type PreviewEdge,
+  type PreviewNode,
 } from "./flow-preview";
 
 // The client/server wire contract — see `protocol.ts`.

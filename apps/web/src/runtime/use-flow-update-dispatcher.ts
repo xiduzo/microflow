@@ -2,16 +2,19 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { NODE_CATALOG } from "@/nodes/catalog.generated";
 import { hostSnapshotForFlowUpdate, onHostSnapshotChange } from "@/cloud/cloud-capabilities";
-import { DebounceScheduler, FlowUpdateDispatcher } from "./flow-update-dispatcher";
+import {
+  DebounceScheduler,
+  FlowUpdateDispatcher,
+  LeadingEdgeScheduler,
+} from "./flow-update-dispatcher";
 import { TauriFlowUpdateSender } from "./tauri-flow-update-sender";
 import { WasmFlowUpdateSender } from "./wasm-flow-update-sender";
 import { isDesktop } from "@/platform/platform";
 import type { FlowSession } from "@/session";
 
-const DEBOUNCE_MS = 500;
-/** Never let the runtime go longer than this without the current flow, however
- *  busy the room is. See `DebounceScheduler`. */
-const DEBOUNCE_MAX_WAIT_MS = 1500;
+/** An edit reaches the runtime at once; further edits within this window are
+ *  coalesced into one trailing dispatch. See `LeadingEdgeScheduler`. */
+const COALESCE_WINDOW_MS = 100;
 /** A failed send is retried this long after it failed… */
 const RETRY_DELAY_MS = 2000;
 /** …until this many consecutive sends have failed; then the user is told. */
@@ -32,7 +35,7 @@ export function useFlowUpdateDispatcher(session: FlowSession): void {
         // Desktop drives the native runtime over Tauri IPC; the browser drives
         // the in-browser wasm runtime via the board-controller.
         isDesktop() ? new TauriFlowUpdateSender() : new WasmFlowUpdateSender(),
-        new DebounceScheduler(DEBOUNCE_MS, DEBOUNCE_MAX_WAIT_MS),
+        new LeadingEdgeScheduler(COALESCE_WINDOW_MS),
         NODE_CATALOG,
         {
           scheduler: new DebounceScheduler(RETRY_DELAY_MS, RETRY_DELAY_MS),

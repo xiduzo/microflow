@@ -61,8 +61,21 @@ export function acquireLocalSession(): FlowSession {
   return acquireSession("local", createLocalSession);
 }
 
+/**
+ * The registry key of a cloud session: per user as well as per flow. A
+ * session holds its user's copy on this device and their identity in the
+ * room, so a different user must never be handed it, not even within the
+ * grace period after the first one let go (a cold load drew the remembered
+ * user's copy, and the server then named someone else).
+ */
+export function cloudSessionKey(userId: string, flowId: string): string {
+  return `cloud:${userId}:${flowId}`;
+}
+
 export function acquireCloudSession(options: CreateCloudSessionOptions): FlowSession {
-  return acquireSession(options.flowId, () => createCloudSession(options));
+  return acquireSession(cloudSessionKey(options.user.id, options.flowId), () =>
+    createCloudSession(options),
+  );
 }
 
 export function releaseSession(flowId: string): void {

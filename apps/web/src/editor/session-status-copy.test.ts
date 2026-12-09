@@ -83,4 +83,20 @@ describe("session status copy", () => {
     expect(retry(4401)).toBe(false);
     expect(retry(1008)).toBe(true);
   });
+
+  test("a copy shown before the server confirms the sign-in says so, and offers no retry", () => {
+    expect(describe_({ kind: "checking-sign-in", readOnly: true })).toMatchObject({
+      label: "Checking sign-in…",
+      tone: "busy",
+      canRetry: false,
+    });
+    expect(describe_({ kind: "offline-copy", readOnly: true })).toMatchObject({
+      label: "Offline · view only",
+      tone: "warn",
+      canRetry: false,
+    });
+    const offline = describe_({ kind: "offline-copy", readOnly: true, unsyncedChanges: 1 });
+    expect(offline?.label).toBe("Offline · view only · 1 unsynced change");
+    expect(offline?.detail).toContain("1 unsynced change is kept on this device");
+  });
 });

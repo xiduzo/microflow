@@ -1,21 +1,56 @@
-import { FlowDocument, type FlowEdge, type FlowNode } from "./schema";
+import { FlowDocument, type FlowData } from "./schema";
 
 /**
- * A flow's nodes and edges as plain JSON, kept next to the encoded document
+ * A flow's outline as plain JSON, kept next to the encoded document
  * (`flow.preview`) so a reader that only draws the flow never decodes Yjs.
  *
- * It carries each node's `data`: the overview's thumbnails render the real
- * node components, which read their label, icon and configuration from it.
+ * It holds what a schematic thumbnail draws, boxes and wires, and nothing a
+ * node is configured with: each node's id, position and stored size (whole
+ * pixels), each edge's two ends. Anything that needs a node's type or
+ * configuration (export, the editor) reads the document.
  */
-export type FlowPreview = { v: typeof FLOW_PREVIEW_VERSION; nodes: FlowNode[]; edges: FlowEdge[] };
+export type FlowPreview = { v: typeof FLOW_PREVIEW_VERSION; nodes: PreviewNode[]; edges: PreviewEdge[] };
+
+/**
+ * A node as a thumbnail draws it. A `FlowNode` is one too, so a full flow can
+ * be drawn the same way. `width`/`height` are present only when the node has
+ * a stored size (it was resized); otherwise the drawing picks one.
+ */
+export type PreviewNode = {
+  id: string;
+  position: { x: number; y: number };
+  width?: number;
+  height?: number;
+};
+
+/** An edge as a thumbnail draws it: the ids of the nodes at its two ends. */
+export type PreviewEdge = { source: string; target: string };
 
 /** Bump when the shape changes: readers recompute a preview of another version. */
-export const FLOW_PREVIEW_VERSION = 1;
+export const FLOW_PREVIEW_VERSION = 2;
+
+const whole = (value: number) => Math.round(value);
+
+/** The outline of a flow's nodes and edges. */
+export function flowPreviewOfData({ nodes, edges }: FlowData): FlowPreview {
+  return {
+    v: FLOW_PREVIEW_VERSION,
+    nodes: nodes.map((node) => {
+      const outline: PreviewNode = {
+        id: node.id,
+        position: { x: whole(node.position.x), y: whole(node.position.y) },
+      };
+      if (node.width !== undefined) outline.width = whole(node.width);
+      if (node.height !== undefined) outline.height = whole(node.height);
+      return outline;
+    }),
+    edges: edges.map((edge) => ({ source: edge.source, target: edge.target })),
+  };
+}
 
 /** The preview of an open document. */
 export function flowPreviewOf(document: FlowDocument): FlowPreview {
-  const { nodes, edges } = document.getFlowData();
-  return { v: FLOW_PREVIEW_VERSION, nodes, edges };
+  return flowPreviewOfData(document.getFlowData());
 }
 
 /**

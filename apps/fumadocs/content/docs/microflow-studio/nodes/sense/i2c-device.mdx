@@ -33,15 +33,11 @@ Open the settings panel to configure:
 - **register (dec)** *(config)* — the register (command) the read points at, as a decimal number (0–255)
 - **read bytes** *(config)* — how many bytes to read back (1–32)
 - **output format** *(config)* — how to interpret the bytes: Raw bytes, Unsigned int, or Signed int
-- **stream interval (ms)** *(config)* — how often to read while streaming, from 20 to 5000 ms. Each sensor has a floor set by its conversion time; reading faster than that returns stale or zero values
-
-<Callout type="warn" title="Interval is shared by the whole board">
-The read interval is a single global Firmata setting, so **every** I2C node on the board runs at the *slowest* configured interval. If one sensor needs 180 ms and another 20 ms, both run at 180 ms. The presets already pick a safe floor per sensor.
-</Callout>
+- **stream interval (ms)** *(config)* — how often to read while streaming, from 20 to 5000 ms. Each node has its own interval, and it does not change how often your analog sensors report. Each sensor has a floor set by its conversion time; reading faster than that returns stale or zero values
 
 ## How reading works
 
-When you add an I2C node, Microflow arms a **continuous read** on the board: the firmware re-reads the register every interval and pushes the bytes back on its own. You do not poll — the **Value** output just updates.
+While **auto-read** is on, Microflow asks the board for the register once every interval of that node. You do not poll — the **Value** output just updates. A device that does not answer is asked once a second until it answers again; its node shows a warning meanwhile.
 
 Devices that need waking up or configuring first — clearing the accelerometer's sleep bit, powering on the colour sensor's ADC, putting the pressure sensor into continuous mode — are set up automatically for the presets that need it. The one exception is the **VL53L0X**, whose start-up is too involved for this to cover (see its entry below). For a **Custom** device that needs configuration, send the setup bytes to the **write** handle once.
 

@@ -7,11 +7,13 @@
 
 > **Decision:** the web app keeps a copy of every cloud flow a user opens, in
 > IndexedDB, per user and flow. A repeat open renders the canvas from that copy
-> and opens the room's socket alongside `flow.get`, waiting on neither. The
-> copy is a cache and nothing more: the room merges it with the server's state
-> through the normal Yjs sync, the server alone says what the user may do, and
-> the copy is deleted whenever the server refuses the user, the flow is
-> deleted, or the user's sign-in ends.
+> and opens the room's socket alongside `flow.get`, waiting on neither. A cold
+> load draws the copy of the user last signed in on the device before the auth
+> server answers, read-only, and joins the room only once the server confirms
+> that user. The copy is a cache and nothing more: the room merges it with the
+> server's state through the normal Yjs sync, the server alone says what the
+> user may do, and the copy is deleted whenever the server refuses the user,
+> the flow is deleted, or the user's sign-in ends.
 
 ## Context
 
@@ -49,8 +51,10 @@ has to find them all; where the index cannot be written, no copy is kept.
 
 ### Opening
 
-A cloud Flow Session is built as soon as the signed-in user is known. Its
-document fills from whichever source answers first:
+A cloud Flow Session is built as soon as the user is known: the signed-in user
+the auth client holds, or on a cold load the user this device remembers (see
+[Opening before the sign-in is confirmed](#opening-before-the-sign-in-is-confirmed)).
+Its document fills from whichever source answers first:
 
 1. the copy on the device;
 2. the snapshot in `flow.get`, when that query is already cached (a hover
@@ -97,6 +101,37 @@ it reads "Connecting…" or "Syncing…", or "Offline" when the room cannot be
 reached, over a canvas that came from the copy. Loading the copy or a snapshot
 is the document catching up and is not counted as an unsynced edit.
 
+### Opening before the sign-in is confirmed
+
+The device remembers the user last signed in on it (`remembered-user.ts`, in
+`localStorage`): their id and name, written whenever the auth server names a
+signed-in user. It grants nothing; it only says whose copy to show.
+
+A cold load or reload of a flow URL decides who the flow opens for with
+`resolveFlowViewer` (`apps/web/src/account/flow-viewer.ts`):
+
+| What the auth server has said | What opens |
+|---|---|
+| Not answered yet, and a user is remembered | that user's copy, read-only; the status reads "Checking sign-in…" |
+| It cannot be reached, and a user is remembered | that user's copy, read-only; the status reads "Offline · view only", with the count of unsynced edits the copy holds |
+| It names the remembered user | the same session carries on, on the normal path |
+| It names a different user | the drawn copy goes; the flow opens for the named user |
+| Nobody is signed in | the drawn copy goes; the visitor is sent to sign in and back |
+| Not answered or unreachable, and nobody is remembered | the loading state, or (unreachable) the sign-in page |
+
+Until the server confirms the user, the session (`awaitSignIn`) joins no room
+and the layout asks the server nothing on the user's behalf: no `flow.get`, no
+profile. The browser's sign-in may belong to someone else, and a socket or a
+`flow.get` would carry it, merging the remembered user's copy into a room under
+another user's access. On confirmation (`setCloudSignIn`) the socket opens and
+the session gets its access as on any open. While the server cannot be reached
+the layout asks it again when the browser comes back online, when the tab gets
+focus, and every 15 seconds. Offline with no copy of the flow on the device,
+the layout says the server cannot be reached.
+
+A cloud session is registered per user and flow (`cloudSessionKey`), so a
+session built for one user is never handed to another.
+
 ### Edits the room never confirmed
 
 The index records, per copy, whether it may hold edits the room has not
@@ -118,13 +153,14 @@ to a demotion during a session.
 | `flow.get` answers `FORBIDDEN` or `NOT_FOUND` | this user's copy of the flow |
 | The user deletes a flow | every user's copy of it on the device |
 | The room grants read access to a copy holding unconfirmed edits | this user's copy of the flow |
-| The user's sign-in ends: they sign out, in this tab or another, or the auth server says the session is over | every copy that user holds |
+| The user's sign-in ends: they sign out, in this tab or another, or the auth server says the session is over | every copy that user holds, and the device's memory of that user |
 
 A session with a purged copy carries on from the network and keeps no copy.
 
 The end of a sign-in is the auth server's to state. The app follows the auth
 client's session and purges when it goes from a user to none on the server's
-answer (no session, or 401). A server that cannot be reached ends nothing: the
+answer (no session, or 401). A page load starts from the remembered user, so a
+first answer of "nobody" ends that user's sign-in too. A server that cannot be reached ends nothing: the
 auth client keeps the session it had. A room that closes with 1008 (the
 socket's credentials were rejected) is not a refusal and deletes nothing by
 itself; the session refreshes its credentials and retries.
@@ -137,15 +173,16 @@ database, which waits for every connection to it, completes.
 
 ### What still waits on the network
 
-- **Who is signed in.** The copy is keyed by user id, so the canvas waits for
-  the auth client's session. The app holds that session from startup; only a
-  cold load of a flow URL waits for it, and a device that cannot reach the
-  server cannot open a cloud flow from its copy.
-- **The user's Collab identity.** A session publishes the user's colour and
-  icon to the room and reads them once, when it is built, so it waits for
-  `profile.get`. The sidebar has loaded it on any navigation inside the app.
+- **Editing after a cold load.** The copy is drawn at once, but stays
+  read-only until the auth server confirms the user and the server then states
+  their access.
+- **A first open on a cold load with nobody remembered**, which waits for the
+  auth client's session as before.
 
-The local flow waits on neither: its route asks the server nothing.
+The user's Collab colour and icon do not hold the canvas back: the session is
+built with what is known, and the room is shown the profile's colour and icon
+when `profile.get` answers (`updateCloudUser`). The local flow waits on
+nothing: its route asks the server nothing.
 
 ## Consequences
 
@@ -162,6 +199,12 @@ The local flow waits on neither: its route asks the server nothing.
   sign-in is the boundary. A session that expires while no tab of the app is
   open leaves its copies in place until the app next runs and the auth server
   says so; a visitor who signs in as another user in between does not purge
-  them, and cannot read them: a copy is opened by user id.
+  them, and cannot read them in the editor once the server has named them: a
+  copy is opened by user id.
+- Before the auth server answers, anyone at the device can see the remembered
+  user's copies, read-only, by loading a flow URL. That is the content already
+  stored in plaintext on the device; signing out removes both.
+- Peers may see a user's presence in a random colour for a moment after a
+  cold load, until the profile answers.
 - Two tabs on one flow share one database. `y-indexeddb` appends updates, so
   they do not overwrite each other, and each still talks only to the room.

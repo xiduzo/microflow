@@ -27,7 +27,7 @@ const bytea = customType<{ data: Buffer; notNull: false; default: false }>({
 });
 
 /**
- * What `flow.preview` holds: the document's nodes and edges as plain JSON, so
+ * What `flow.preview` holds: the document's outline as plain JSON, so
  * a reader that only draws the flow (the overview's thumbnails) never opens
  * the Yjs document. `v` is the shape's version; a reader treats a version it
  * does not know as no preview. The typed shape lives with the code that

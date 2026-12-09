@@ -296,7 +296,7 @@ pub struct ScheduleRequests {
 /// and a half, and a whole number of milliseconds: rounded up, so the wakeup
 /// is never ahead of its tick.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn periodic_delay_ms(origin_ms: f64, now_ms: f64, period_ms: u64) -> u64 {
+pub(super) fn periodic_delay_ms(origin_ms: f64, now_ms: f64, period_ms: u64) -> u64 {
     let period = period_ms.max(1) as f64;
     let elapsed = (now_ms - origin_ms).max(0.0);
     let this_tick = (elapsed / period).round();

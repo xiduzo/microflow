@@ -14,8 +14,7 @@ pub(crate) struct Pn532Config {
     #[serde(default = "default_address", deserialize_with = "serde_utils::deserialize_whole")]
     pub(crate) address: u8,
     /// How often (ms) a fresh `InListPassiveTarget` is issued while sensing for a
-    /// card. Effectively floored by the board's global sampling interval when the
-    /// PN532 shares a bus with streaming sensors.
+    /// card.
     #[serde(default = "default_poll_interval_ms", deserialize_with = "serde_utils::deserialize_whole")]
     pub(crate) poll_interval_ms: u32,
 }

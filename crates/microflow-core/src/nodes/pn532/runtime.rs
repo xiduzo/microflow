@@ -236,8 +236,8 @@ impl Component for Pn532 {
     /// Deliberately the *only* I2C wiring this node contributes: unlike the
     /// register-mapped [`I2cDevice`](crate::nodes::i2c_device::runtime), the PN532 is a
     /// command/response controller with no register to stream, so it does **not**
-    /// override [`board_wiring`](Component::board_wiring) — no continuous read is
-    /// armed, no sampling-interval / read-delay vote is cast. It drives its own
+    /// override [`board_wiring`](Component::board_wiring) — no read is polled for
+    /// it, no read-delay vote is cast. It drives its own
     /// reads through the `_tick`/`on_i2c_reply` state machine instead. This
     /// second, divergent I2C shape is intentional; a shared "I2C reader" seam
     /// would be premature with only two impls (one adapter = hypothetical seam).

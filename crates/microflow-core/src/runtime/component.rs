@@ -159,11 +159,11 @@ pub trait Component {
         Vec::new()
     }
 
-    /// Board-wide reconcile votes this component contributes — the desired
-    /// sampling interval, I2C read-delay, and continuous read, each targeting a
-    /// single global Firmata setting the runtime reconciles across all components
-    /// ([`BoardWiring`]). Default is no preference. Overridden only by hardware
-    /// components that stream over I2C.
+    /// Board-wide reconcile votes and board work this component contributes —
+    /// the I2C read-delay (a single global Firmata setting the runtime
+    /// reconciles across all components) and the I2C read the runtime polls for
+    /// it ([`BoardWiring`]). Default is no preference. Overridden only by
+    /// hardware components that read over I2C.
     fn board_wiring(&self) -> BoardWiring {
         BoardWiring::default()
     }

@@ -137,6 +137,12 @@ export type SyncProviderOptions = {
    * change and has no notion of a presence budget.
    */
   cursorThrottleMs?: number;
+  /**
+   * Open the socket from the constructor. Default `true`. With `false` the
+   * provider stays in "connecting" and opens nothing until `connect()`: for a
+   * document shown before the client knows the room may be joined.
+   */
+  connect?: boolean;
   /** Injectable WebSocket implementation, for tests. */
   WebSocketPolyfill?: typeof WebSocket;
 };
@@ -345,7 +351,7 @@ export class SyncProvider {
 
     this.awareness.on("change", this.handleAwarenessChange);
 
-    this.provider.connect();
+    if (options.connect !== false) this.provider.connect();
   }
 
   // --------------------------------------------------------------------------
@@ -574,6 +580,38 @@ export class SyncProvider {
     }
 
     this.localUser.selectedNodes = nodeIds;
+    this.writeLocalUser();
+  }
+
+  /**
+   * Change how the local user appears to the room: a name, colour or icon
+   * known only after the provider was built (a profile that loads later).
+   * Written only when something differs; an omitted colour or icon keeps the
+   * current one.
+   */
+  updateLocalUser(user: {
+    name?: string;
+    color?: string;
+    icon?: string;
+    isSupporter?: boolean;
+  }): void {
+    if (this.destroyed) return;
+    const next = {
+      name: user.name ?? this.localUser.name,
+      color: user.color ?? this.localUser.color,
+      icon: user.icon ?? this.localUser.icon,
+      isSupporter: user.isSupporter ?? this.localUser.isSupporter,
+    };
+    const current = this.localUser;
+    if (
+      next.name === current.name &&
+      next.color === current.color &&
+      next.icon === current.icon &&
+      next.isSupporter === current.isSupporter
+    ) {
+      return;
+    }
+    Object.assign(this.localUser, next);
     this.writeLocalUser();
   }
 

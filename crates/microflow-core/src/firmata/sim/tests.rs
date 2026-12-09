@@ -264,10 +264,10 @@ mod through_the_runtime {
         assert!(rig.board.violations().is_empty(), "{:?}", rig.board.violations());
     }
 
-    /// The reboot forgot the I2C bus and its continuous reads; the re-apply
-    /// configures the bus and re-arms the read, and the device streams again.
+    /// The reboot forgot the I2C bus; the re-apply configures it again and the
+    /// device is read again, on the board's clock nothing streams.
     #[test]
-    fn a_reset_re_arms_i2c_streaming() {
+    fn a_reset_reconfigures_the_i2c_bus_and_the_device_is_read_again() {
         let mut rig = SimRig::connect(SimBoard::new(BoardLayout::uno()));
         rig.board.i2c_device(0x29).set_registers(0x14, &[0x11, 0x22]);
         rig.apply_flow(
@@ -281,13 +281,13 @@ mod through_the_runtime {
         rig.board.reset();
         rig.pump();
         assert!(rig.board.i2c_enabled(), "bus configured again");
-        assert_eq!(rig.board.i2c_queries().len(), 1, "exactly one read re-armed");
+        assert!(rig.board.i2c_queries().is_empty(), "nothing streams");
         rig.take_events();
         rig.board.i2c_device(0x29).set_registers(0x14, &[0x33, 0x44]);
-        rig.sample();
+        rig.advance(100);
         assert!(
             rig.events().iter().any(|e| e.source.as_ref() == "dev"),
-            "the device streams after the reset: {:?}",
+            "the device is read after the reset: {:?}",
             rig.events()
         );
     }
@@ -321,13 +321,16 @@ mod through_the_runtime {
             )],
             vec![],
         );
-        rig.board.sample(); // a reply is on the wire…
+        // A poll's reply is on the wire…
+        rig.board.receive(&FirmataClient::new().encode_i2c_read_register(0x29, 0x14, 2));
         rig.board.reset(); // …when the board reboots and announces itself
         rig.board.cut_next_sysex(5); // the reply loses its tail and F7
         rig.pump();
         assert_eq!(rig.board.boots(), 2);
         assert!(rig.board.i2c_enabled(), "the re-apply configured the bus again");
-        assert_eq!(rig.board.i2c_queries().len(), 1, "and re-armed the read");
+        rig.take_events();
+        rig.advance(100);
+        assert!(rig.events().iter().any(|e| e.source.as_ref() == "dev"), "and the device is read again");
     }
 
     /// The same with a `STRING_DATA` frame cut by the reset.
@@ -440,9 +443,9 @@ mod through_the_runtime {
         );
         rig.take_events();
         rig.board.cut_next_sysex(4);
-        rig.sample();
+        rig.advance(100);
         rig.board.i2c_device(0x29).set_registers(0x14, &[0x33, 0x44]);
-        rig.sample();
+        rig.advance(100);
         let values: Vec<_> = rig.events().iter().filter(|e| e.source.as_ref() == "dev").map(|e| e.value.clone()).collect();
         assert_eq!(
             values,

@@ -128,6 +128,27 @@ export function describeSessionStatus(status: FlowSessionStatus): SessionStatusC
         canRetry: true,
       };
     }
+    case "checking-sign-in": {
+      const n = status.unsyncedChanges;
+      const kept = n > 0 ? ` ${changes(n)} ${n === 1 ? "is" : "are"} kept on this device.` : "";
+      return {
+        label: "Checking sign-in…",
+        detail: `Showing the copy saved on this device, view only. Editing starts once the server confirms you're signed in.${kept}`,
+        tone: "busy",
+        canRetry: false,
+      };
+    }
+    case "offline-copy": {
+      const n = status.unsyncedChanges;
+      return {
+        label: n > 0 ? `Offline · view only · ${changes(n)}` : "Offline · view only",
+        detail:
+          "The server can't be reached, so this is the copy saved on this device, view only. Editing starts once you're back online and signed in." +
+          (n > 0 ? ` ${changes(n)} ${n === 1 ? "is" : "are"} kept on this device and will sync then.` : ""),
+        tone: "warn",
+        canRetry: false,
+      };
+    }
     case "access-lost": {
       const { label, detail, canRetry } = accessLostCopy(status.accessLost);
       const n = status.unsyncedChanges;

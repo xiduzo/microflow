@@ -23,16 +23,14 @@ const IDS_PER_QUERY = 24;
 /** Merged cards by the card they came from, so an unchanged card keeps its identity. */
 const merged = new WeakMap<object, Flagged & { flow: unknown }>();
 
-function withFlags<T extends { id: string } & Partial<Flagged>>(
+function withFlags<T extends { id: string }>(
   card: T,
   flags: Flagged | undefined,
   isSignedIn: boolean,
 ): T & Flagged {
-  // Until the flags land, what the server put on the card itself (it still
-  // does for a signed-in caller, for older builds) is the best answer. Signed
-  // out, a card cached from before the sign-out says nothing.
-  const bookmarked = isSignedIn && (flags?.bookmarked ?? card.bookmarked ?? false);
-  const isOwn = isSignedIn && (flags?.isOwn ?? card.isOwn ?? false);
+  // Until the flags land, a card is neither bookmarked nor the viewer's own.
+  const bookmarked = isSignedIn && (flags?.bookmarked ?? false);
+  const isOwn = isSignedIn && (flags?.isOwn ?? false);
   const hit = merged.get(card);
   if (hit && hit.bookmarked === bookmarked && hit.isOwn === isOwn) return hit.flow as T & Flagged;
   const flow = { ...card, bookmarked, isOwn };
@@ -45,7 +43,7 @@ function withFlags<T extends { id: string } & Partial<Flagged>>(
  * viewer's flags on each. The cards show at once, unflagged; the flags land
  * when their query does.
  */
-export function useWithViewerFlags<T extends { id: string } & Partial<Flagged>>(
+export function useWithViewerFlags<T extends { id: string }>(
   cards: T[] | undefined,
 ): Array<T & Flagged> | undefined {
   const { data: session } = authClient.useSession();

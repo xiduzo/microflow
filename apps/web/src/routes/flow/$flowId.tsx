@@ -5,6 +5,8 @@ import {
   refetchAuthSession,
 } from "@/account/auth-client";
 import { isSignedOut, isSigningOutHere } from "@/account/session-end";
+import { resolveFlowViewer, type FlowViewerUser } from "@/account/flow-viewer";
+import { rememberedUser } from "@/account/remembered-user";
 import { useActiveFlowStore } from "@/flows/active-flow";
 import { useCircuitStore } from "@/circuit/circuit-store";
 import {
@@ -13,6 +15,9 @@ import {
   purgeCachedFlow,
   purgeLocalCopy,
   seedCloudSession,
+  setCloudSignIn,
+  cloudCopyRestored,
+  updateCloudUser,
   useCloudSession,
   useSessionContent,
   useFlowSession,
@@ -20,6 +25,7 @@ import {
   useLocalSession,
   type FlowRole,
   type FlowSession,
+  type SignInState,
 } from "@/session";
 import { useFlowUpdateDispatcher } from "@/runtime/use-flow-update-dispatcher";
 import { usePins, type Pin } from "@/board/board-store";
@@ -32,7 +38,7 @@ import { flowDetailOptions, markFlowListsStale, revalidateFlowAccess } from "@/l
 import { PREFETCH_META } from "@/lib/query-error-toast";
 import { createFileRoute, Navigate, Outlet } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useMemo, useRef } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { useAskAiStore } from "@/ai/ask-ai-store";
 
@@ -172,34 +178,79 @@ function LocalFlowLayout() {
   return <FlowProviderShell session={session} />;
 }
 
-type AuthUser = { id: string; name?: string | null };
+type AuthUser = FlowViewerUser;
+
+/** How often to ask the auth server again while it cannot be reached. */
+const SIGN_IN_RETRY_MS = 15_000;
 
 /**
  * A cloud flow needs to know who is signed in: the copy on this device is kept
  * per user, and the room wants an identity. The auth client holds the session
- * for the whole app, so this waits only on a cold page load; signed out, it
- * sends the visitor to sign in and back.
+ * for the whole app, so this waits only on a cold page load; and there the
+ * user this device remembers has their copy drawn at once, read-only, until
+ * the server confirms them (ADR-0051). Signed out, or signed in as someone
+ * else, the drawn copy goes: the visitor is sent to sign in and back, or the
+ * flow opens for the user the server named.
  */
 function CloudFlowLayout() {
   const { flowId } = Route.useParams();
   const { data: authSession, error: authError, isPending } = authClient.useSession();
+  // Read once: who signed in here last, before this page load.
+  const [remembered] = useState(rememberedUser);
 
   // The user seen stays while the auth client is refetching or cannot reach
   // the server, so the flow is not torn down for a blip. It goes when the
   // server says the sign-in is over: it expired, or the user signed out in
   // another tab.
   const known = useRef<AuthUser | null>(null);
+  const auth = { data: authSession, error: authError, isPending };
   if (authSession?.user) known.current ??= authSession.user;
-  else if (isSignedOut({ data: authSession, error: authError, isPending })) known.current = null;
-  const authUser = known.current;
+  else if (isSignedOut(auth)) known.current = null;
 
-  if (!authUser) {
-    // A sign-out made in this tab navigates away by itself, and this must not
-    // race it to the login page.
-    if (isPending || isSigningOutHere()) return <LoadingState />;
-    return <ToLogin flowId={flowId} />;
+  const viewer = resolveFlowViewer({
+    auth,
+    known: known.current,
+    remembered,
+    signingOutHere: isSigningOutHere(),
+  });
+  const unreachable = viewer.kind === "remembered" && viewer.signIn === "unreachable";
+  useAskAgainWhileUnreachable(unreachable);
+
+  switch (viewer.kind) {
+    case "waiting":
+      // A sign-out made in this tab navigates away by itself, and this must
+      // not race it to the login page.
+      return <LoadingState />;
+    case "to-login":
+      return <ToLogin flowId={flowId} />;
+    case "remembered":
+      return (
+        <CloudFlow key={viewer.user.id} flowId={flowId} authUser={viewer.user} signIn={viewer.signIn} />
+      );
+    case "signed-in":
+      return (
+        <CloudFlow key={viewer.user.id} flowId={flowId} authUser={viewer.user} signIn="confirmed" />
+      );
   }
-  return <CloudFlow key={authUser.id} flowId={flowId} authUser={authUser} />;
+}
+
+/**
+ * The auth server could not be reached on this page load: ask it again when
+ * the browser is back online, when the tab gets focus, and every little while.
+ */
+function useAskAgainWhileUnreachable(unreachable: boolean): void {
+  useEffect(() => {
+    if (!unreachable) return;
+    const ask = () => refetchAuthSession();
+    window.addEventListener("online", ask);
+    window.addEventListener("focus", ask);
+    const timer = setInterval(ask, SIGN_IN_RETRY_MS);
+    return () => {
+      window.removeEventListener("online", ask);
+      window.removeEventListener("focus", ask);
+      clearInterval(timer);
+    };
+  }, [unreachable]);
 }
 
 /** Send the visitor to sign in, and back to this flow after. */
@@ -239,10 +290,22 @@ function isUnauthorized(error: unknown): boolean {
   return errorCode(error) === "UNAUTHORIZED";
 }
 
-function CloudFlow({ flowId, authUser }: { flowId: string; authUser: AuthUser }) {
+function CloudFlow({
+  flowId,
+  authUser,
+  signIn,
+}: {
+  flowId: string;
+  authUser: AuthUser;
+  /** Whether the server has confirmed `authUser`; see `resolveFlowViewer`. */
+  signIn: SignInState;
+}) {
   const setActiveFlowId = useActiveFlowStore((s) => s.setActiveFlowId);
+  // Until the server confirms the user, nothing is asked of it on their
+  // behalf: the browser's sign-in may be someone else's.
+  const confirmed = signIn === "confirmed";
 
-  const { data: flow, error } = useQuery(flowDetailOptions(flowId));
+  const { data: flow, error } = useQuery({ ...flowDetailOptions(flowId), enabled: confirmed });
 
   const queryClient = useQueryClient();
   // An answer from a while ago (a preload, an earlier visit) may carry a role
@@ -250,8 +313,8 @@ function CloudFlow({ flowId, authUser }: { flowId: string; authUser: AuthUser })
   // flow opens; the answer changes the role or refuses, and never the
   // document of a connected session (`seedCloudSession`).
   useEffect(() => {
-    revalidateFlowAccess(queryClient, flowId);
-  }, [queryClient, flowId]);
+    if (confirmed) revalidateFlowAccess(queryClient, flowId);
+  }, [queryClient, flowId, confirmed]);
 
   useEffect(() => {
     setActiveFlowId(flowId);
@@ -282,11 +345,12 @@ function CloudFlow({ flowId, authUser }: { flowId: string; authUser: AuthUser })
     });
   }, [flowId]);
 
-  const profile = useQuery(trpc.profile.get.queryOptions());
+  const profile = useQuery({ ...trpc.profile.get.queryOptions(), enabled: confirmed });
 
   const { data: supporterStatus } = useQuery({
     ...trpc.supporters.myStatus.queryOptions(),
     staleTime: 5 * 60 * 1000,
+    enabled: confirmed,
   });
   const isSupporter = supporterStatus?.isSupporter ?? false;
 
@@ -312,16 +376,14 @@ function CloudFlow({ flowId, authUser }: { flowId: string; authUser: AuthUser })
     return Uint8Array.from(atob(flow.ydocBase64), (c) => c.charCodeAt(0));
   }, [flow?.ydocBase64]);
 
-  // The session shows the user's colour and icon to everyone in the room and
-  // reads them once, when it is built; so it waits for the profile (already
-  // loaded by the sidebar on any navigation inside the app). It does not wait
-  // for `flow.get`: the socket opens alongside it.
-  if (profile.isPending) return <LoadingState />;
-
+  // Waits on neither the profile nor `flow.get`: the session shows the
+  // user's colour and icon to the room once the profile has them
+  // (`updateCloudUser`), and the socket opens alongside `flow.get`.
   return (
     <CloudFlowSessionMount
       flowId={flowId}
       user={user}
+      signIn={signIn}
       flow={flow}
       snapshot={snapshot}
       error={error}
@@ -356,12 +418,13 @@ function roomUrl(): string {
 function CloudFlowSessionMount(props: {
   flowId: string;
   user: { id: string; name: string; color?: string; icon?: string; isSupporter?: boolean };
+  signIn: SignInState;
   /** `flow.get`, once it has answered. */
   flow: { role: FlowRole } | undefined;
   snapshot: Uint8Array | undefined;
   error: unknown;
 }) {
-  const { flowId, user, flow, snapshot, error } = props;
+  const { flowId, user, signIn, flow, snapshot, error } = props;
   // Read once per flow, when the session is built: a `flow.get` already in the
   // cache (preloaded on hover) gives the session its role and snapshot from
   // the start, as if it had been waited for.
@@ -376,8 +439,35 @@ function CloudFlowSessionMount(props: {
     role: flow?.role,
     awaitAccess: true,
     localCopy: true,
+    // A cold load opens for the user this device remembers: their copy only,
+    // read-only, and no room until the server confirms them.
+    awaitSignIn: signIn !== "confirmed",
   });
   const hasContent = useSessionContent(session);
+
+  useEffect(() => {
+    setCloudSignIn(session, signIn);
+  }, [session, signIn]);
+
+  // Offline on a cold load, and this device has no copy of the flow: there
+  // is nothing to show, and nothing will come until the server answers.
+  const [noCopy, setNoCopy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void cloudCopyRestored(session).then((restored) => {
+      if (live) setNoCopy(!restored);
+    });
+    return () => {
+      live = false;
+    };
+  }, [session]);
+
+  // The profile loads after the session is built: the room learns the user's
+  // colour and icon then.
+  const { name, color, icon, isSupporter } = user;
+  useEffect(() => {
+    updateCloudUser(session, { name, color, icon, isSupporter });
+  }, [session, name, color, icon, isSupporter]);
 
   const role = flow?.role;
   useEffect(() => {
@@ -404,6 +494,14 @@ function CloudFlowSessionMount(props: {
   // copy on screen the status in the header reports the connection.
   if (error != null && (refused || !hasContent)) {
     return <ErrorState title="Failed to load flow" error={error as Error} />;
+  }
+  if (!hasContent && signIn === "unreachable" && noCopy) {
+    return (
+      <ErrorState
+        title="Can't reach the server"
+        error="This flow has no copy on this device. It opens once you're back online."
+      />
+    );
   }
   if (!hasContent) return <LoadingState />;
 

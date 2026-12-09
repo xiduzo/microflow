@@ -43,7 +43,24 @@ export type SessionStatusKind =
   /** Was connected (or failed to), retrying. Edits are held locally. */
   | "offline"
   /** The server refused us and will keep refusing. Retrying stopped. */
-  | "access-lost";
+  | "access-lost"
+  /**
+   * The copy on this device, shown read-only while the server confirms who is
+   * signed in (a cold load). Nothing is connected yet.
+   */
+  | "checking-sign-in"
+  /**
+   * The copy on this device, shown read-only because the server cannot be
+   * reached to confirm who is signed in. Nothing is connected.
+   */
+  | "offline-copy";
+
+/**
+ * Whether the server has confirmed who is signed in, for a session opened
+ * before it had (ADR-0051): `checking` while it is being asked, `unreachable`
+ * when it cannot be asked. Until `confirmed` the session is read-only.
+ */
+export type SignInState = "confirmed" | "checking" | "unreachable";
 
 export type FlowSessionStatus = {
   readonly kind: SessionStatusKind;
@@ -78,6 +95,8 @@ export type SessionStatusEvent =
   | { type: "transport"; state: SyncState }
   | { type: "local-update" }
   | { type: "ack"; at: number }
+  /** The server confirmed who is signed in, is asking, or cannot be asked. */
+  | { type: "sign-in"; state: SignInState }
   /** The room withdrew its ack: changes pending a save, or a failed save. */
   | { type: "unsaved"; reason: "pending" | "failed" }
   | { type: "access"; access: "read" | "write" }
@@ -105,10 +124,16 @@ export type SessionStatusState = {
   /** …because a save failed. */
   readonly saveFailing: boolean;
   readonly lastSavedAt: number | null;
+  /** See {@link SignInState}. Once `confirmed`, it stays so. */
+  readonly signIn: SignInState;
 };
 
-export function initialSessionStatusState(options: { readOnly: boolean }): SessionStatusState {
+export function initialSessionStatusState(options: {
+  readOnly: boolean;
+  signIn?: SignInState;
+}): SessionStatusState {
   return {
+    signIn: options.signIn ?? "confirmed",
     transport: "connecting",
     hasConnectedOrFailed: false,
     readOnly: options.readOnly,
@@ -184,6 +209,9 @@ export function reduceSessionStatus(
       };
     case "dropped":
       return { ...state, lastDropCode: event.code };
+    case "sign-in":
+      if (state.signIn === "confirmed") return state;
+      return { ...state, signIn: event.state };
     case "access":
       return { ...state, readOnly: event.access === "read" };
     case "access-denied":
@@ -199,7 +227,7 @@ export function reduceSessionStatus(
 export function deriveSessionStatus(state: SessionStatusState): FlowSessionStatus {
   return {
     kind: kindOf(state),
-    readOnly: state.readOnly || state.accessLost !== null,
+    readOnly: state.readOnly || state.accessLost !== null || state.signIn !== "confirmed",
     unsyncedChanges: state.pendingDelivery,
     lastSavedAt: state.lastSavedAt,
     accessLost: state.accessLost,
@@ -213,6 +241,8 @@ export function deriveSessionStatus(state: SessionStatusState): FlowSessionStatu
 }
 
 function kindOf(state: SessionStatusState): SessionStatusKind {
+  if (state.signIn === "checking") return "checking-sign-in";
+  if (state.signIn === "unreachable") return "offline-copy";
   if (state.accessLost) return "access-lost";
   switch (state.transport) {
     case "synced":

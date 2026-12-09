@@ -43,13 +43,6 @@ are published flows, in one query. The viewer's own bookmark list
 (`community.bookmarks`) returns the same cards and is not cached, being one
 user's.
 
-**Builds that read the flags off the cards.** An installed desktop app keeps
-the web code it shipped with, and builds from before `viewerFlags` read
-`bookmarked` and `isOwn` on each card. For a signed-in caller the router
-(`withLegacyViewerFlags`, `community.ts`) puts the two back on a copy of the
-cards it returns, from the same query. The cached cards never carry them, and
-a signed-out caller gets the cards as cached.
-
 **The web app** merges the two in `useWithViewerFlags`
 (`apps/web/src/community/viewer-flags.ts`): cards show at once, flags land
 when their query does, asked 24 ids at a time so a list that grows by a page
@@ -67,9 +60,11 @@ fork-count grouping.
 - The cache is per process. Two instances can disagree for up to 60 seconds.
 - Each entry holds decoded pages; 64 entries bounds the memory whatever
   search terms arrive.
-- A signed-in page load makes one more small request than before, and the
-  server answers the viewer's flags twice (on the cards and in `viewerFlags`)
-  for as long as `withLegacyViewerFlags` stays.
+- Signed in or not, a caller gets the cards from the same cache; a signed-in
+  page load adds one small `viewerFlags` request.
+- No card carries `bookmarked` or `isOwn`. A client that reads them off the
+  card (a desktop build before v0.18.0) shows every card as unbookmarked and
+  not the viewer's own.
 
 ## What this does NOT decide
 

@@ -17,6 +17,7 @@ import {
   initialSessionStatusState,
   localSessionStatus,
   type FlowSessionStatus,
+  type SignInState,
   type SessionStatusSource,
   type SessionStatusStore,
 } from "./session-status";
@@ -93,6 +94,13 @@ export type CreateCloudSessionOptions = {
    * a repeat open has content before the network answers.
    */
   localCopy?: boolean;
+  /**
+   * Open before the server has confirmed who is signed in: `user` is the one
+   * this device remembers (a cold load). The session shows the copy on this
+   * device read-only, joins no room, and asks `flow.get` nothing until
+   * `setCloudSignIn(session, "confirmed")`.
+   */
+  awaitSignIn?: boolean;
 };
 
 /** Transaction origin of a server snapshot applied after the session was made. */
@@ -100,7 +108,11 @@ const SEED_ORIGIN = "seed";
 
 /** What a cloud session offers beyond `FlowSession`, reached through the functions below. */
 type CloudSessionControls = {
+  userId: string;
   content: ContentStore;
+  signIn(state: SignInState): void;
+  updateUser(user: CloudSessionUser): void;
+  copyRestored: Promise<boolean>;
   confirmAccess(role: FlowRole): void;
   seed(snapshot: Uint8Array | undefined): void;
   purgeLocalCopy(): Promise<void>;
@@ -146,6 +158,40 @@ export function seedCloudSession(session: FlowSession, snapshot: Uint8Array | un
   cloudControls.get(session)?.seed(snapshot);
 }
 
+/**
+ * Tell a session opened with `awaitSignIn` where the sign-in check stands.
+ * `confirmed` joins the room; the session then gets its access as any other
+ * (`confirmCloudAccess`, the room's access message). Once confirmed, later
+ * calls do nothing.
+ */
+export function setCloudSignIn(session: FlowSession, state: SignInState): void {
+  cloudControls.get(session)?.signIn(state);
+}
+
+/** How the local user appears to the room. */
+export type CloudSessionUser = Omit<CreateCloudSessionOptions["user"], "id">;
+
+/**
+ * Show the room a name, colour or icon learnt after the session was built (the
+ * profile loads after the canvas). Peers see the change at once.
+ */
+export function updateCloudUser(session: FlowSession, user: CloudSessionUser): void {
+  cloudControls.get(session)?.updateUser(user);
+}
+
+/**
+ * Resolves once the copy on this device has been read: `true` when it held
+ * the flow, `false` when there was none (or no copy is kept).
+ */
+export function cloudCopyRestored(session: FlowSession): Promise<boolean> {
+  return cloudControls.get(session)?.copyRestored ?? Promise.resolve(false);
+}
+
+/** The id of the user a cloud session was opened for; `null` for other sessions. */
+export function cloudSessionUserId(session: FlowSession): string | null {
+  return cloudControls.get(session)?.userId ?? null;
+}
+
 /** Delete this session's copy on the device, and keep none from here on. */
 export function purgeLocalCopy(session: FlowSession): Promise<void> {
   return cloudControls.get(session)?.purgeLocalCopy() ?? Promise.resolve();
@@ -189,6 +235,9 @@ export function createCloudSession(options: CreateCloudSessionOptions): FlowSess
     user: options.user,
     authToken: options.getAuthToken,
     refreshAuth: options.refreshAuth,
+    // A user the server has not confirmed joins no room: the socket would
+    // carry whatever sign-in the browser holds, which may be someone else's.
+    connect: !options.awaitSignIn,
   });
   // `SyncProvider` satisfies the adapter port directly; the annotation is the
   // compile-time proof.
@@ -221,7 +270,10 @@ export function createCloudSession(options: CreateCloudSessionOptions): FlowSess
     },
   };
 
-  const status = new SessionStatusMachine(initialSessionStatusState({ readOnly }));
+  let signInPending = options.awaitSignIn === true;
+  const status = new SessionStatusMachine(
+    initialSessionStatusState({ readOnly, signIn: signInPending ? "checking" : "confirmed" }),
+  );
   const unbindStatus = bindSessionStatus(status, source);
 
   const unbindCache = cache ? followLocalCopy(cache, provider, status, gotContent) : () => {};
@@ -241,6 +293,16 @@ export function createCloudSession(options: CreateCloudSessionOptions): FlowSess
   });
 
   cloudControls.set(session, {
+    userId: options.user.id,
+    signIn: (state) => {
+      if (!signInPending) return;
+      status.dispatch({ type: "sign-in", state });
+      if (state !== "confirmed") return;
+      signInPending = false;
+      provider.connect();
+    },
+    updateUser: (user) => provider.updateLocalUser(user),
+    copyRestored: cache?.whenRestored ?? Promise.resolve(false),
     content: {
       getSnapshot: () => hasContent,
       subscribe: (listener) => {

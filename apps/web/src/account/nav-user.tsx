@@ -18,9 +18,13 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { toast } from "sonner";
 
 import { authClient } from "@/account/auth-client";
+import {
+  forgetUserOnDevice,
+  rememberSignedInUser,
+  rememberedUser,
+} from "@/account/remembered-user";
 import { createSessionEndTracker, noteSigningOut } from "@/account/session-end";
 import { trpc } from "@/lib/trpc";
-import { purgeCachedFlowsOf } from "@/session";
 import { useActiveFlowStore } from "@/flows/active-flow";
 import { isDesktop } from "@/platform/platform";
 import { Avatar, AvatarFallback, AvatarImage } from "@/ui/avatar";
@@ -54,27 +58,31 @@ type Props = {
 
 /**
  * Nothing of an account stays cached for the next one on this device: its
- * flows and profile go, the copies of its flows kept on this device (ADR-0051)
- * go, and the Community is asked again for the cards it marked as theirs or
- * bookmarked.
+ * flows and profile go, the copies of its flows kept on this device and the
+ * device's memory of who signed in (ADR-0051) go, and the Community is asked
+ * again for the cards it marked as theirs or bookmarked.
  */
 function forgetAccount(queryClient: QueryClient, userId: string): void {
-  void purgeCachedFlowsOf(userId);
+  void forgetUserOnDevice(userId);
   queryClient.removeQueries({ queryKey: trpc.flow.pathKey() });
   queryClient.removeQueries({ queryKey: trpc.profile.pathKey() });
   void queryClient.invalidateQueries({ queryKey: trpc.community.pathKey() });
 }
 
 /**
- * Forget an account whose sign-in ended without the "Log out" below: the
- * session expired, or the user signed out in another tab. Only on the
+ * Remember on this device who the server says is signed in, so a cold load of
+ * a cloud flow can show their copy before it answers (ADR-0051). Forget an
+ * account whose sign-in ended without the "Log out" below: the session
+ * expired, the user signed out in another tab, or this page load's first
+ * answer says the remembered user is no longer signed in. Only on the
  * server's word (`isSignedOut`); a server that cannot be reached ends nothing.
  */
 function useForgetAccountOnSessionEnd(queryClient: QueryClient): void {
   const auth = authClient.useSession();
-  const [endedUser] = useState(createSessionEndTracker);
+  const [endedUser] = useState(() => createSessionEndTracker(rememberedUser()?.id ?? null));
   const { data, error, isPending } = auth;
   useEffect(() => {
+    if (data?.user) rememberSignedInUser(data.user);
     const userId = endedUser({ data, error, isPending });
     if (userId === null) return;
     forgetAccount(queryClient, userId);

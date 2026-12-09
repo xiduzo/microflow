@@ -34,8 +34,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const user = session?.user ?? null;
   const activeFlowId = useActiveFlowStore((s) => s.activeFlowId);
 
-  // Id, name and colour only: the sidebar needs no flow documents, and
-  // `flow.list` decodes one per flow.
+  // Id, name and colour only: the sidebar draws no thumbnails, and
+  // `flow.list` carries each flow's outline for them.
   const { data: cloudFlows } = useQuery({
     ...trpc.flow.listSummaries.queryOptions(),
     enabled: !!user,
