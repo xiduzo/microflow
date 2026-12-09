@@ -8,6 +8,15 @@ export type Signal = {
 
 export const SIGNAL_DURATION = 150;
 
+/** The most dots one edge draws at once. */
+export const MAX_SIGNALS_PER_EDGE = 3;
+
+// The cap is kept by spacing, not by eviction: a new signal is admitted only
+// once the previous one is a third of the way along. So a source faster than
+// the cap shows as an even stream of dots that each travel the whole edge —
+// evicting the oldest instead would cut every dot off before it arrived.
+const MIN_SIGNAL_SPACING = SIGNAL_DURATION / MAX_SIGNALS_PER_EDGE;
+
 /** What one edge draws: its live signals and the clock time they were sampled at. */
 export type SignalFrame = {
   signals: readonly Signal[];
@@ -81,10 +90,16 @@ export const signalStore = {
   },
   addSignal(edgeId: string) {
     const now = Date.now();
+    const frame = frames.get(edgeId);
+
+    // Too close behind the last dot on this edge to be told apart from it (in
+    // the same millisecond it would be drawn exactly on top): skipped.
+    const last = frame?.signals[frame.signals.length - 1];
+    if (last && now - last.startTime < MIN_SIGNAL_SPACING) return;
+
     counter += 1;
     const signal: Signal = { id: `${edgeId}-${now}-${counter}`, edgeId, startTime: now };
 
-    const frame = frames.get(edgeId);
     frames.set(edgeId, { signals: frame ? [...frame.signals, signal] : [signal], now });
 
     // Deliberately *not* notified here. A flow turn can fire dozens of signals

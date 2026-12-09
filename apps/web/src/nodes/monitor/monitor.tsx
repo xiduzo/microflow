@@ -1,9 +1,9 @@
-import { LevaPanel, monitor, useControls, useCreateStore } from "leva";
 import { NodeContainer, useNodeControls, useNodeData, type BaseNode } from "../_base/_base";
 import { NodeHandles } from "../_base/node-handles";
 import { dataSchema, defaults, type Data, type Value } from "./monitor.schema";
 import { useNodeValue } from "@/nodes/live/node-data";
-import { useEffect, useMemo, useRef } from "react";
+import { useMemo } from "react";
+import { Sparkline } from "./sparkline";
 
 export function Monitor(props: Props) {
   return (
@@ -22,24 +22,7 @@ const numberFormat = new Intl.NumberFormat("en-US", {
 
 function Value() {
   const data = useNodeData<Data>();
-  const store = useCreateStore();
   const value = useNodeValue<Value>(data.type === "graph" ? 0 : "");
-
-  const ref = useRef(value);
-
-  useControls(
-    {
-      " ": monitor(ref, {
-        graph: data.type === "graph",
-        interval: 1000 / 60,
-      }),
-    },
-    { store },
-    [data.type],
-  );
-  useEffect(() => {
-    ref.current = value;
-  }, [value]);
 
   // Pretty-printed only when the value actually changes — never per render.
   // Malformed JSON falls back to the raw string instead of throwing.
@@ -70,7 +53,7 @@ function Value() {
 
   return (
     <>
-      <LevaPanel store={store} fill={true} flat titleBar={false} />
+      <Sparkline />
       <section className="absolute left-1/2 -translate-x-1/2 top-16">
         {typeof value === "number" ? <NumberValue value={value} /> : <StringValue value={value} />}
       </section>

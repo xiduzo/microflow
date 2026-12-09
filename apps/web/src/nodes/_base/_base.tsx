@@ -19,10 +19,12 @@ import { Icon, type IconName } from "@/ui/icon";
 import { Badge } from "@/ui/badge";
 import { DesktopOnlyBadge } from "./desktop-only-badge";
 import { useNodeDiagnosticsStore } from "@/nodes/live/node-diagnostics";
+import { withoutVolatileNodeProps } from "./memo-node";
 
 // Re-exports so existing callers (`from "../_base/_base"`) keep working transparently.
 // Hook implementations live in their own modules to keep the layout file focused.
 export { useNodeControls, type Controls } from "./use-node-controls";
+export { MAX_SETTINGS_PANELS, selectedNodeCount } from "./settings-panels";
 // The container context now lives in the leaf `./node-context` module, so a
 // consumer that needs only `useNodeId` (the node-data store, on the hot event
 // path) can import it without dragging in this file's UI dependency tree. Both
@@ -142,8 +144,12 @@ function NodeDescription() {
  * the container must hand out the *same* object while the node props are
  * shallow-equal — a fresh `props` object per render would wake every
  * `useNodeData`/`useNodeId` consumer in the subtree on each parent render.
+ *
+ * The props React Flow rewrites on every drag frame are dropped first: no
+ * consumer reads them, and kept in they would change the value each frame.
  */
-function useStableNode(node: NodeContainerProps<Record<string, unknown>>) {
+function useStableNode(props: BaseNode): NodeContainerProps<Record<string, unknown>> {
+  const node = withoutVolatileNodeProps(props);
   const ref = useRef(node);
   if (!shallow(ref.current, node)) ref.current = node;
   return ref.current;
@@ -191,13 +197,26 @@ export function BlankNodeContainer(props: PropsWithChildren & BaseNode) {
 }
 
 const node = cva(
-  "border-none backdrop-blur-sm min-w-80 transition-all duration-300 bg-card rounded-md",
+  // Only what changes between the variants below is transitioned: the fill,
+  // the ring (a box-shadow) and the blur.
+  "border-none min-w-80 transition-[background-color,box-shadow,backdrop-filter,-webkit-backdrop-filter] duration-300 bg-card rounded-md",
   {
     variants: {
       draggable: { true: "active:cursor-grabbing", false: "" },
-      hasError: { true: "bg-red-500/5 dark:bg-red-500/20 ring-4 ring-red-500/80", false: "" },
-      hasWarning: { true: "bg-amber-500/5 dark:bg-amber-500/15 ring-4 ring-amber-500/70", false: "" },
-      selected: { true: "ring-4 ring-orange-500/80 dark:bg-orange-500/5 bg-orange-500/10", false: "" },
+      // `--card` is opaque, so a plain node has nothing to blur; the blur
+      // belongs to the variants whose fill is translucent.
+      hasError: {
+        true: "backdrop-blur-sm bg-red-500/5 dark:bg-red-500/20 ring-4 ring-red-500/80",
+        false: "",
+      },
+      hasWarning: {
+        true: "backdrop-blur-sm bg-amber-500/5 dark:bg-amber-500/15 ring-4 ring-amber-500/70",
+        false: "",
+      },
+      selected: {
+        true: "backdrop-blur-sm ring-4 ring-orange-500/80 dark:bg-orange-500/5 bg-orange-500/10",
+        false: "",
+      },
     },
     defaultVariants: {
       selected: false,

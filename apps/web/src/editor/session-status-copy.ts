@@ -122,7 +122,7 @@ export function describeSessionStatus(status: FlowSessionStatus): SessionStatusC
         label: n > 0 ? `Offline · ${changes(n)}` : "Offline",
         detail:
           n > 0
-            ? `Reconnecting. ${changes(n)} will sync when the connection is back — reloading this page loses them.`
+            ? `Reconnecting. ${changes(n)} will sync when the connection is back.`
             : "Reconnecting. Changes you make now will sync when the connection is back.",
         tone: "warn",
         canRetry: true,

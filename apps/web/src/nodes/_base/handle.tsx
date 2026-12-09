@@ -6,8 +6,9 @@ import {
   useReactFlow,
   useNodeId,
   useStore,
+  useStoreApi,
 } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/ui/tooltip";
 import { cva } from "class-variance-authority";
 import {
@@ -20,6 +21,9 @@ import {
   type HandlePosition,
 } from "@/editor/handle-proximity";
 import { isValidHandleConnection, type HandleConnectionRule } from "./connection-validity";
+import { isHandleOnSelectedEdge } from "./selected-edge-handles";
+
+const neverChanges = () => () => {};
 
 /**
  * Hover affordance: subscribe to the shared, frame-coalesced pointer source
@@ -73,31 +77,28 @@ export function Handle(props: Props) {
   const nodeId = useNodeId();
   const handleId = props.id;
 
-  // Narrow subscriptions: both selectors return a boolean, so a handle
+  // A narrow subscription: the selector returns a boolean, so a handle
   // re-renders only when its own answer flips — not when the edge array
-  // changes identity.
+  // changes identity. It runs on every store write for every handle, so it is
+  // a lookup in a set built once per edge array, not a walk over the edges.
   const isHandleSelectedViaEdge = useStore(
     useCallback(
-      (state: { edges: Edge[] }) =>
-        state.edges.some(
-          (edge) =>
-            edge.selected &&
-            ((edge.target === nodeId && edge.targetHandle === handleId) ||
-              (edge.source === nodeId && edge.sourceHandle === handleId)),
-        ),
+      (state: { edges: Edge[] }) => isHandleOnSelectedEdge(state.edges, nodeId, handleId),
       [nodeId, handleId],
     ),
   );
 
+  // Only a predicate over the edges needs the store; a plain boolean (or
+  // nothing) subscribes to nothing.
   const isConnectableProp = props.isConnectable;
-  const isConnectable = useStore(
-    useCallback(
-      (state: { edges: Edge[] }) =>
-        typeof isConnectableProp === "boolean"
-          ? isConnectableProp
-          : (isConnectableProp?.(state.edges) ?? true),
-      [isConnectableProp],
-    ),
+  const store = useStoreApi();
+  const followsEdges = typeof isConnectableProp === "function";
+  const isConnectable = useSyncExternalStore(
+    followsEdges ? store.subscribe : neverChanges,
+    () =>
+      typeof isConnectableProp === "function"
+        ? isConnectableProp(store.getState().edges)
+        : (isConnectableProp ?? true),
   );
 
   const showHandle = useHandleProximity(nodeId, position, props.offset ?? 0);

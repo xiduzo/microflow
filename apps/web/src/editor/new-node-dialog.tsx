@@ -1,5 +1,5 @@
 import { useReactFlow, useStoreApi, type XYPosition } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHotkey, useHotkeys } from "@tanstack/react-hotkeys";
 import { NODE_CATALOG } from "@/nodes/catalog.generated";
 import type { NodeDefaults } from "@/nodes/catalog.generated";
@@ -45,7 +45,9 @@ const NODE_SIZE = {
 
 const GROUP_ORDER = ["sense", "generate", "shape", "decide", "express"] as const;
 
-export function NewNodeDialog() {
+// Takes no props, so memoised it renders on its own state only — not on every
+// canvas render, which a drag causes once per frame.
+export const NewNodeDialog = memo(function NewNodeDialog() {
   useDraggableNewNode();
 
   const { open, setOpen, setNodeToAdd } = useNewNodeStore();
@@ -252,7 +254,7 @@ export function NewNodeDialog() {
       </Command>
     </CommandDialog >
   );
-}
+});
 
 /**
  * The screen point that puts the node's centre under the cursor, before the

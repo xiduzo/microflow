@@ -40,6 +40,10 @@ import { track } from "@/lib/analytics";
 
 const uid = () => Math.random().toString(36).substring(2, 9);
 
+// A constant, not an inline literal: React Flow compares this prop by
+// reference and writes its store whenever it differs.
+const FIT_VIEW_OPTIONS = { padding: 0.15 };
+
 export function ReactFlowCanvas() {
   const { fitView, getNodes } = useReactFlow();
   const { theme } = useTheme();
@@ -99,7 +103,7 @@ export function ReactFlowCanvas() {
     [doc, getNodes, readOnly],
   );
 
-  useHelperHotkeys(nodes);
+  useHelperHotkeys();
 
   const { screenToFlowPosition } = useReactFlow();
 
@@ -145,7 +149,7 @@ export function ReactFlowCanvas() {
         edgesReconnectable={!readOnly}
         deleteKeyCode={readOnly ? null : undefined}
         selectNodesOnDrag={false}
-        fitViewOptions={{ padding: 0.15 }}
+        fitViewOptions={FIT_VIEW_OPTIONS}
         className="rounded-3xl relative"
       >
         <MiniMap nodeBorderRadius={6} pannable zoomable />
@@ -168,7 +172,7 @@ export function ReactFlowCanvas() {
   );
 }
 
-function useHelperHotkeys(nodes: Array<{ id: string; selected?: boolean }>) {
+function useHelperHotkeys() {
   const cursorPositionRef = useRef<XYPosition>({ x: 0, y: 0 });
 
   const { fitView, screenToFlowPosition, getNodes, getEdges, setNodes, setEdges } = useReactFlow();
@@ -178,7 +182,9 @@ function useHelperHotkeys(nodes: Array<{ id: string; selected?: boolean }>) {
   const copy = useClipboardStore((s) => s.copy);
   const paste = useClipboardStore((s) => s.paste);
 
-  useHotkeys([
+  const { undo, redo } = history;
+  const hotkeys = useMemo<Parameters<typeof useHotkeys>[0]>(
+    () => [
     {
       hotkey: "Mod+C",
       callback: () => {
@@ -204,17 +210,20 @@ function useHelperHotkeys(nodes: Array<{ id: string; selected?: boolean }>) {
     },
     {
       hotkey: "Mod+Z",
-      callback: history.undo,
+      callback: undo,
       options: { ignoreInputs: true },
     },
     {
       hotkey: "Mod+Shift+Z",
-      callback: history.redo,
+      callback: redo,
       options: { ignoreInputs: true },
     },
     {
       hotkey: "Shift+1",
       callback: () => {
+        // Read when pressed: taking `nodes` as an argument would rebuild
+        // every hotkey on each drag frame.
+        const nodes = getNodes();
         const selectedNodes = nodes.filter((node) => node.selected);
         fitView({
           nodes: selectedNodes.length ? selectedNodes : nodes,
@@ -224,7 +233,10 @@ function useHelperHotkeys(nodes: Array<{ id: string; selected?: boolean }>) {
       },
       options: { ignoreInputs: true },
     },
-  ]);
+    ],
+    [copy, paste, doc, undo, redo, fitView, screenToFlowPosition, getNodes, getEdges, setNodes, setEdges],
+  );
+  useHotkeys(hotkeys);
 
   useEffect(() => {
     function handleMouseMove(event: MouseEvent) {

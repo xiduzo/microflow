@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { BaseNode } from "./_base";
+import type { VolatileNodeProp } from "./memo-node";
 
 /**
  * The container context a node's subtree reads its id/data/selection from.
@@ -11,7 +12,12 @@ import type { BaseNode } from "./_base";
  * generated Firmata wasm glue. `_base.tsx` re-exports all of this, so every
  * existing `from "../_base/_base"` import keeps working unchanged.
  */
-export type NodeContainerProps<T extends Record<string, unknown>> = BaseNode<T>;
+export type NodeContainerProps<T extends Record<string, unknown>> = Omit<
+  BaseNode<T>,
+  // Rewritten every drag frame and read by no node: left out so the context
+  // value keeps its identity while a node moves (see `memo-node.ts`).
+  VolatileNodeProp
+>;
 
 export const NodeContainerContext = createContext<NodeContainerProps<Record<string, unknown>>>(
   {} as NodeContainerProps<Record<string, unknown>>,

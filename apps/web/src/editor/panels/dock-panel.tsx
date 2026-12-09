@@ -13,7 +13,7 @@ import {
   UndoIcon,
 } from "lucide-react";
 import { useHotkey } from "@tanstack/react-hotkeys";
-import { type MouseEvent } from "react";
+import { memo, type MouseEvent } from "react";
 import { useNewNodeStore } from "@/editor/new-node";
 import { useAskAiStore } from "@/ai/ask-ai-store";
 import { useFlowHistory, useFlowSession } from "@/session";
@@ -23,7 +23,9 @@ import { useNavigate } from "@tanstack/react-router";
 import { useFlowImportExport } from "@/flows/use-flow-import-export";
 import { applyAutoLayout } from "@/editor/auto-layout";
 
-export function DockPanel() {
+// Takes no props, so memoised it renders on its own state only — not on every
+// canvas render, which a drag causes once per frame.
+export const DockPanel = memo(function DockPanel() {
   const { fitView, zoomIn, zoomOut, zoomTo } = useReactFlow();
   const { setOpen } = useNewNodeStore();
   const { doc } = useFlowSession();
@@ -151,4 +153,4 @@ export function DockPanel() {
       )}
     </Dock>
   );
-}
+});

@@ -1,5 +1,4 @@
-import { useUpdateNodeInternals } from "@xyflow/react";
-import { useEffect, useMemo, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, type ReactElement } from "react";
 import {
   isComponentType,
   type ComponentType,
@@ -10,6 +9,7 @@ import { handleLayout } from "../handle-rules";
 import { Handle, type HandleOverride, type HandleProps } from "./handle";
 import type { HandleLayout } from "./handle-rule";
 import { useNode } from "./node-context";
+import { useRequestNodeInternals } from "./node-internals";
 
 type Overrides = Partial<Record<string, HandleOverride>>;
 
@@ -45,7 +45,7 @@ export function NodeHandles<T extends ComponentType = ComponentType>({
   emitOverrides,
 }: Props<T>) {
   const { id, type, data } = useNode();
-  const updateNodeInternals = useUpdateNodeInternals();
+  const requestNodeInternals = useRequestNodeInternals();
 
   const elements = useMemo(
     () =>
@@ -57,14 +57,17 @@ export function NodeHandles<T extends ComponentType = ComponentType>({
     [type, data, portOverrides, emitOverrides],
   );
 
-  // ReactFlow measures a node's handles once; it has to be told when they
-  // change, or edges keep pointing at where a handle used to be.
+  // ReactFlow measures a node's handles when it mounts; it has to be told when
+  // they change afterwards, or edges keep pointing at where a handle used to be.
   const rendered = elements
     .map(({ key, props }) => `${key}@${props.position}${props.offset ?? 0}`)
     .join("|");
+  const measured = useRef(rendered);
   useEffect(() => {
-    updateNodeInternals(id);
-  }, [id, rendered, updateNodeInternals]);
+    if (measured.current === rendered) return;
+    measured.current = rendered;
+    requestNodeInternals(id);
+  }, [id, rendered, requestNodeInternals]);
 
   return <>{elements}</>;
 }

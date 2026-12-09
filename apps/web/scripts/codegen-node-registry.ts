@@ -212,6 +212,7 @@ const nodeTypesLines: string[] = [
   "// GENERATED — do not edit. Source: node-components.json. Run `bun run codegen`.",
   'import type { NodeTypes } from "@xyflow/react";',
   'import type { ComponentType } from "./component-types.generated";',
+  'import { memoNode } from "./_base/memo-node";',
   "",
 ];
 
@@ -220,10 +221,15 @@ for (const e of entries) {
   nodeTypesLines.push(`import { ${e.name} } from "./${kebab}/${kebab}";`);
 }
 
-nodeTypesLines.push("", "// ReactFlow compatibility", "export const NODE_TYPES = {");
+nodeTypesLines.push(
+  "",
+  "// ReactFlow compatibility. Every component is memoised on the props a node",
+  "// reads, so a drag frame does not render it (see `_base/memo-node.ts`).",
+  "export const NODE_TYPES = {",
+);
 
 for (const e of entries) {
-  nodeTypesLines.push(`  ${e.name},`);
+  nodeTypesLines.push(`  ${e.name}: memoNode(${e.name}),`);
 }
 
 nodeTypesLines.push("} as const satisfies NodeTypes & Record<ComponentType, unknown>;", "");

@@ -11,10 +11,12 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/ui/tabs";
 import { useIsMac } from "@/platform/is-mac";
 import { MousePointerClickIcon, MoveIcon, SplineIcon } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { useHotkey } from "@tanstack/react-hotkeys";
 
-export function HotkeySheet() {
+// Takes no props, so memoised it renders on its own state only — not on every
+// canvas render, which a drag causes once per frame.
+export const HotkeySheet = memo(function HotkeySheet() {
   const isMac = useIsMac();
   const [open, setOpen] = useState(false);
 
@@ -280,4 +282,4 @@ export function HotkeySheet() {
       </SheetContent>
     </Sheet>
   );
-}
+});

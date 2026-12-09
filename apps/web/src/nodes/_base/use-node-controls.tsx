@@ -1,10 +1,14 @@
 import { LevaPanel, useControls, useCreateStore } from "leva";
-import { useUpdateNodeInternals } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useStoreApi } from "@xyflow/react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { useFlowSession } from "@/session";
 import { useNode } from "./node-context";
 import { createNodeDataCommitter } from "./node-data-commit";
+import { useRequestNodeInternals } from "./node-internals";
+import { exceedsSettingsPanels } from "./settings-panels";
+
+const neverChanges = () => () => {};
 
 type UseControlParameters = Parameters<typeof useControls>;
 export type Controls = Exclude<UseControlParameters[0], string | Function>;
@@ -27,7 +31,8 @@ export type Controls = Exclude<UseControlParameters[0], string | Function>;
  *    dropped rather than written back in a loop.
  *
  * `render` portals the Leva panel into the sidebar `#settings-panels` slot
- * only while this node is selected.
+ * only while this node is selected, and only while the selection is small
+ * enough to show a panel per node (`MAX_SETTINGS_PANELS`).
  *
  * `setNodeData` is the escape hatch for values the controls cannot express
  * (transient `onChange` controls, dialog saves); it writes immediately, ahead
@@ -43,7 +48,7 @@ export const useNodeControls = <
   const store = useCreateStore();
   const { selected, id, data } = useNode();
   const { doc, readOnly } = useFlowSession();
-  const updateNodeInternals = useUpdateNodeInternals();
+  const requestNodeInternals = useRequestNodeInternals();
 
   const [controlsData, set] = useControls(
     () => ({ label: data.label, ...controls }),
@@ -77,14 +82,18 @@ export const useNodeControls = <
 
   // Yjs → Leva, and a handle re-measure on any real data change (local echo
   // or remote). Reads the controls through a ref so a replay does not retrigger
-  // this effect with its own result.
+  // this effect with its own result. The data the node mounted with needs no
+  // re-measure: React Flow measures a new node itself.
   const controlsRef = useRef(controlsData);
   controlsRef.current = controlsData;
+  const measuredData = useRef(data);
   useEffect(() => {
     const patch = committer.reconcile(data, controlsRef.current as Record<string, unknown>);
     if (patch) set(patch as Parameters<typeof set>[0]);
-    updateNodeInternals(id);
-  }, [committer, data, id, set, updateNodeInternals]);
+    if (measuredData.current === data) return;
+    measuredData.current = data;
+    requestNodeInternals(id);
+  }, [committer, data, id, set, requestNodeInternals]);
 
   /**
    * Sometimes it is impossible to set the node data using the controls,
@@ -95,20 +104,28 @@ export const useNodeControls = <
   const setNodeData = useCallback(
     (node: Partial<Data>) => {
       committer.forceCommit(node as Record<string, unknown>);
-      updateNodeInternals(id);
+      requestNodeInternals(id);
     },
-    [committer, id, updateNodeInternals],
+    [committer, id, requestNodeInternals],
+  );
+
+  // Only a selected node has a panel to withhold, so only a selected node
+  // follows the size of the selection.
+  const flowStore = useStoreApi();
+  const tooManySelected = useSyncExternalStore(
+    selected ? flowStore.subscribe : neverChanges,
+    () => selected && exceedsSettingsPanels(flowStore.getState().nodes),
   );
 
   const render = useCallback(() => {
-    if (!selected) return null;
+    if (!selected || tooManySelected) return null;
     const element = document.getElementById("settings-panels");
     if (!element) return;
     return createPortal(
       <LevaPanel store={store} hideCopyButton fill titleBar={false} />,
       element,
     );
-  }, [store, selected]);
+  }, [store, selected, tooManySelected]);
 
   return { render, set, setNodeData };
 };
