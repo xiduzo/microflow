@@ -41,12 +41,74 @@ export interface DispatchScheduler {
 }
 
 /**
- * Production scheduler: debounce with a ceiling.
+ * Production scheduler for flow edits: the leading edge at once, then a
+ * trailing window that coalesces a burst.
  *
- * A plain reset-on-every-call debounce never fires while edits keep arriving,
- * and in a room with several contributors that is the steady state — the
- * runtime would simply stop receiving flow updates for as long as anybody was
- * typing. `maxWaitMs` bounds the starvation: once a dispatch has been pending
+ * The first request runs on the next microtask (not synchronously, so it
+ * never runs inside the caller's render or Yjs transaction observer) and opens
+ * a `windowMs` window. Requests inside the window replace one pending
+ * callback; when the window closes the latest one runs and a new window
+ * opens. A window that closes with nothing pending ends the burst.
+ *
+ * So a discrete edit reaches the runtime at once, typing or a slider drag
+ * sends at most one update per window, and the final value always lands. A
+ * steady stream of edits (a busy room) still dispatches once per window: no
+ * request waits longer than `windowMs`.
+ */
+export class LeadingEdgeScheduler implements DispatchScheduler {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private pending: (() => void) | null = null;
+  /** A leading run is queued on the microtask queue. */
+  private leadingQueued = false;
+  /** Bumped by `cancel`, so a queued leading run that was cancelled does nothing. */
+  private generation = 0;
+
+  constructor(private readonly windowMs: number) {}
+
+  schedule(callback: () => void): void {
+    this.pending = callback;
+    if (this.timer !== null || this.leadingQueued) return;
+    this.leadingQueued = true;
+    const generation = this.generation;
+    queueMicrotask(() => {
+      if (generation !== this.generation) return;
+      this.leadingQueued = false;
+      this.runPending();
+      this.openWindow();
+    });
+  }
+
+  cancel(): void {
+    this.generation += 1;
+    this.leadingQueued = false;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.pending = null;
+  }
+
+  private openWindow(): void {
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (this.pending === null) return;
+      this.runPending();
+      this.openWindow();
+    }, this.windowMs);
+  }
+
+  private runPending(): void {
+    const callback = this.pending;
+    this.pending = null;
+    callback?.();
+  }
+}
+
+/**
+ * Debounce with a ceiling; paces the dispatcher's retries.
+ *
+ * A plain reset-on-every-call debounce never fires while requests keep
+ * arriving. `maxWaitMs` bounds the starvation: once a run has been pending
  * that long, the next request runs instead of re-arming.
  */
 export class DebounceScheduler implements DispatchScheduler {
@@ -278,7 +340,7 @@ const NO_RETRY: DispatchRetryPolicy = {
 /**
  * Observes the `FlowSession`'s doc for any Y-update (local edits AND
  * remote sync arrivals), schedules a dispatch via the injected
- * `DispatchScheduler` (production: debounced), then builds and sends a
+ * `DispatchScheduler` (production: `LeadingEdgeScheduler`), then builds and sends a
  * `FlowUpdate` payload through the injected `FlowUpdateSender`.
  *
  * Construction fires an immediate dispatch request so the runtime gets
@@ -357,7 +419,7 @@ export class FlowUpdateDispatcher {
    * Send one update; remember its key on success so the next scheduled
    * dispatch can detect a no-op.
    *
-   * Sends are not serialised — `dispatchNow` can overlap the debounced path —
+   * Sends are not serialised — `dispatchNow` can overlap the scheduled path —
    * so an older send completing last must not install its key as the latest.
    * That would make the *next* genuinely-different update look like a repeat
    * and skip it.

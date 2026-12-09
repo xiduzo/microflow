@@ -61,9 +61,9 @@ compose into a `buildFlowUpdate` function.
 │  class TauriFlowUpdateSender (production, wraps IPC)       │
 │  class RecordingFlowUpdateSender (test, captures + scripts)│
 └────────────────────────────────────────────────────────────┘
-┌─ DispatchScheduler (debounce seam) ───────────────────────┐
+┌─ DispatchScheduler (timing seam) ─────────────────────────┐
 │  interface DispatchScheduler { schedule, cancel }          │
-│  class DebounceScheduler (production, react-pacer 500ms)   │
+│  class LeadingEdgeScheduler (production, 100ms window)     │
 │  class ManualDispatchScheduler (test, .flush() helper)     │
 └────────────────────────────────────────────────────────────┘
 ┌─ FlowUpdateDispatcher class ──────────────────────────────┐
@@ -103,12 +103,20 @@ Six sub-decisions:
   `tauri-flow-update-sender.ts`) so the test bundle doesn't import
   Tauri / `@microflow/env`.
 
-- **D3 — `DispatchScheduler` interface for the debounce strategy.**
-  `DebounceScheduler` wraps `@tanstack/react-pacer` for production
-  (500ms). `ManualDispatchScheduler` exposes a `.flush()` method for
-  tests so they can drive dispatch timing deterministically without
-  awaiting paint or timer frames. The dispatcher itself knows nothing
-  about debounce — it just calls `scheduler.schedule(cb)`.
+- **D3 — `DispatchScheduler` interface for the dispatch timing.**
+  Production uses `LeadingEdgeScheduler` with a 100 ms window: the
+  first edit is sent on the next microtask, and further edits inside
+  the window coalesce into one trailing dispatch of the latest state,
+  which opens the next window. A discrete edit reaches the runtime at
+  once; typing or a slider drag sends at most one update per 100 ms,
+  and the final value always lands. Edits that change nothing the
+  runtime reads (a node move or selection) are skipped by the
+  dispatcher's key check, not by the scheduler. The same scheduler
+  serves the browser (wasm) runtime and the desktop host: both sit
+  behind `FlowUpdateSender`. `ManualDispatchScheduler` exposes a
+  `.flush()` method for tests so they can drive dispatch timing
+  deterministically. The dispatcher itself knows nothing about timing —
+  it just calls `scheduler.schedule(cb)`.
 
 - **D4 — `HostSnapshotProvider: () => HostSnapshot` re-read on every
   dispatch, not snapshotted at construction.** Live MQTT broker
@@ -159,7 +167,7 @@ Six sub-decisions:
   scheduler + `NODE_REGISTRY`. The route still gates on `isDesktop`.
   Existing call sites unchanged.
 - **Sender + Scheduler are real seams.** Two adapters each
-  (production + recording / debounce + manual) from day one — per the
+  (production + recording / leading-edge + manual) from day one — per the
   "one adapter = hypothetical, two = real" rule in
   [`LANGUAGE.md`](../../.claude/skills/improve-codebase-architecture/LANGUAGE.md).
   Adding a `BatchingScheduler` (e.g. coalesce by structural-change
@@ -184,11 +192,6 @@ Six sub-decisions:
   was considered and rejected — positional args make the dependency
   set visible at every construction site, and there are only two
   (production hook, tests).
-- **`DebounceScheduler.cancel()` is a no-op.** `@tanstack/react-pacer`
-  Debouncer doesn't expose an external cancel hook. The dispatcher's
-  `destroyed` flag in `dispatchNow` is the fail-safe: if the debouncer
-  fires after `destroy()`, the dispatch is a no-op. Worth a follow-up
-  to upstream `react-pacer` or wrap in a cancellable scheduler.
 - **`NodeAdapterRegistry` type is wider than what the production
   `NODE_REGISTRY` is.** Production registry has many other fields
   (`Component`, `defaults`, etc); the dispatcher only needs `adapter`.
@@ -220,9 +223,10 @@ section rewritten):
 - **FlowUpdateSender** — Transport interface. Implemented by
   `TauriFlowUpdateSender` (production) and `RecordingFlowUpdateSender`
   (tests).
-- **DispatchScheduler** — Debounce-strategy interface. Implemented by
-  `DebounceScheduler` (production, 500ms via `@tanstack/react-pacer`)
-  and `ManualDispatchScheduler` (tests, with `.flush()`).
+- **DispatchScheduler** — Dispatch-timing interface. Implemented by
+  `LeadingEdgeScheduler` (production: leading edge at once, 100 ms
+  trailing window) and `ManualDispatchScheduler` (tests, with
+  `.flush()`).
 - **HostSnapshot / HostSnapshotProvider** — Live read of MQTT brokers,
   LLM providers, and Figma uniqueId. Provider function re-invoked on
   every dispatch so credential rotation takes effect on the next call.
