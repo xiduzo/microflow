@@ -336,6 +336,16 @@ impl FirmataClient {
         ]
     }
 
+    /// One-shot I2C read of `size` bytes from `register` of `address`: the
+    /// continuous read's request, asked once. The reply names the register, so
+    /// it routes to the node that streams it.
+    #[must_use]
+    pub fn encode_i2c_read_register(&self, address: i32, register: i32, size: i32) -> Vec<u8> {
+        let mut frame = self.encode_i2c_read_continuous(address, register, size);
+        frame[3] = I2C_MODE_READ << 3;
+        frame
+    }
+
     /// Stop continuous I2C reading for `address` (mode bits `0b11`).
     #[must_use]
     pub fn encode_i2c_stop_reading(&self, address: i32) -> Vec<u8> {
@@ -656,6 +666,10 @@ mod safe_state;
 pub use features::{FirmwareFeature, PIN_MODE_PIXEL, PIN_MODE_STEPPER};
 pub use safe_state::{encode_safe_state, SYSTEM_RESET};
 
+pub mod probe;
+
+#[cfg(any(test, feature = "sim-board"))]
+pub mod fixtures;
 #[cfg(any(test, feature = "sim-board"))]
 pub mod sim;
 #[cfg(test)]

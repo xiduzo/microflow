@@ -16,7 +16,9 @@
 import type { BoardState } from "@/lib/bindings/BoardState";
 import {
   createFlashSession,
+  createHandshake,
   createSession,
+  postFlashWaitMs,
   detectBoardFromUsb,
   flashAdvance,
   flashBaud,
@@ -50,6 +52,9 @@ export type { WebSerialPort } from "./serial-port";
 const browserProbeEnv: ProbeEnv = {
   clock: realClock,
   createSession,
+  createHandshake,
+  // The board the port's USB id names or suggests; an unknown one gets the wait.
+  postFlashWaitMs: async (port) => postFlashWaitMs((await guessBoard(port)) ?? undefined),
   listGrantedPorts: () => listGrantedPorts(),
 };
 
@@ -222,6 +227,8 @@ export async function runFlash(
   // board stayed silent (reset likely never entered the bootloader); a large
   // count of Firmata-looking bytes ⇒ the board is still running the old sketch.
   let totalRx = 0;
+  // The transact waiting for the buffer to reach `length` bytes, if any.
+  let wanted: { length: number; resolve: () => void } | null = null;
 
   const startIo = async () => {
     reader = port.readable!.getReader();
@@ -234,6 +241,7 @@ export async function runFlash(
           if (value && value.length > 0) {
             totalRx += value.length;
             buffer = concat(buffer, value);
+            if (wanted && buffer.length >= wanted.length) wanted.resolve();
           }
         }
       } catch {
@@ -277,12 +285,19 @@ export async function runFlash(
 
   // A transact's read: `n` bytes or whatever is in when `timeoutMs` has
   // passed. One deadline for the step, which bytes coming in do not extend:
-  // the drivers' bounds on how long a flash takes rest on it.
+  // the drivers' bounds on how long a flash takes rest on it. It resolves as
+  // soon as the read loop has the bytes — a flash is hundreds of these, and a
+  // poll would add its period to every one.
   const readExact = async (n: number, timeoutMs: number): Promise<Uint8Array> => {
     if (n === 0) return new Uint8Array(0);
-    const deadline = clock.now() + timeoutMs;
-    while (buffer.length < n && clock.now() < deadline) {
-      await sleep(10);
+    if (buffer.length < n) {
+      let timer: unknown;
+      await new Promise<void>((resolve) => {
+        wanted = { length: n, resolve };
+        timer = clock.setTimer(resolve, timeoutMs);
+      });
+      clock.clearTimer(timer);
+      wanted = null;
     }
     const take = Math.min(n, buffer.length);
     const out = buffer.slice(0, take);

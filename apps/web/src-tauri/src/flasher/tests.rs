@@ -6,6 +6,7 @@
 //! order and timing of port calls is the behaviour (reset, re-enumeration),
 //! the transcript of those calls.
 
+use super::BootloaderBauds;
 use super::sim_serial::SimSerial;
 use super::{flash_image, BoardType};
 use microflow_core::flasher::sim::{Exit, SimBootloader};
@@ -69,7 +70,7 @@ fn uno_is_reset_synced_and_programmed_page_by_page() {
     let image = image(300);
     let sim = bridged(SimBootloader::optiboot(115_200), &image, 128);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Uno, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Uno, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     assert_transcript(
@@ -133,7 +134,7 @@ fn nano_guess_falls_back_to_115200_by_closing_the_port_first() {
     let image = image(300);
     let sim = bridged(SimBootloader::optiboot(115_200), &image, 128);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     let transcript = sim.transcript();
@@ -157,6 +158,44 @@ fn nano_guess_falls_back_to_115200_by_closing_the_port_first() {
     assert!(transcript.contains(&fallback), "{transcript}");
 }
 
+/// The wrong guess is paid once per device: the second flash of the same
+/// device opens at the baud the first one ended at, and never tries 57600.
+#[test]
+fn the_baud_a_flash_ended_at_is_where_the_next_flash_of_that_device_starts() {
+    let image = image(300);
+    let remembered = BootloaderBauds::default();
+
+    let first = bridged(SimBootloader::optiboot(115_200), &image, 128);
+    flash_image(&first, &remembered, BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
+    assert!(first.transcript().contains("@57600"), "the first flash starts at the guess");
+
+    let second = bridged(SimBootloader::optiboot(115_200), &image, 128);
+    flash_image(&second, &remembered, BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
+    assert_flashed(&second, &image);
+    let transcript = second.transcript();
+    assert!(transcript.starts_with("open /dev/cu.usbserial-110 @115200 timeout 1000ms\n"), "{transcript}");
+    assert!(!transcript.contains("@57600"), "{transcript}");
+    assert!(second.transcript().len() < first.transcript().len(), "and is the shorter for it");
+
+    // Another device is still a guess.
+    let other = bridged(SimBootloader::optiboot(115_200), &image, 128);
+    flash_image(&other, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
+    assert!(other.transcript().starts_with("open /dev/cu.usbserial-110 @57600"));
+}
+
+/// A remembered baud that is wrong by now (another board on the same port)
+/// costs what a wrong guess costs: the driver falls back as it always does.
+#[test]
+fn a_remembered_baud_that_no_longer_fits_falls_back() {
+    let image = image(300);
+    let remembered = BootloaderBauds::default();
+    remembered.lock().unwrap().insert(BRIDGE_PORT.to_string(), 115_200);
+    let sim = bridged(SimBootloader::atmegaboot(), &image, 128);
+    flash_image(&sim, &remembered, BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
+    assert_flashed_and(&sim, &image, Exit::TimedOut);
+    assert_eq!(remembered.lock().unwrap()[BRIDGE_PORT], 57_600, "and the memory is put right");
+}
+
 /// The `nano` guess on the bootloader it is named for, `ATmegaBOOT` at 57600:
 /// it ignores "leave programming mode" and starts the sketch on its own once
 /// it has heard nothing for about 0.9 s.
@@ -165,7 +204,7 @@ fn old_bootloader_nano_is_programmed_and_left_to_start_its_sketch() {
     let image = image(300);
     let sim = bridged(SimBootloader::atmegaboot(), &image, 128);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
 
     assert_flashed_and(&sim, &image, Exit::TimedOut);
     let transcript = sim.transcript();
@@ -178,7 +217,7 @@ fn nano_new_guess_falls_back_to_the_old_bootloader_at_57600() {
     let image = image(300);
     let sim = bridged(SimBootloader::atmegaboot(), &image, 128);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::NanoNew, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::NanoNew, &image).expect("flash");
 
     assert_flashed_and(&sim, &image, Exit::TimedOut);
 }
@@ -190,7 +229,7 @@ fn baud_fallback_waits_for_a_port_that_is_still_busy_after_closing() {
     let image = image(300);
     let sim = bridged(SimBootloader::optiboot(115_200), &image, 128).busy_after_close(250);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     let reopen = "close /dev/cu.usbserial-110
@@ -210,7 +249,7 @@ fn baud_fallback_gives_up_on_a_port_that_stays_busy() {
     let image = image(300);
     let sim = bridged(SimBootloader::optiboot(115_200), &image, 128).busy_after_close(60_000);
 
-    let error = flash_image(&sim, BRIDGE_PORT, BoardType::Nano, &image).expect_err("flash");
+    let error = flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Nano, &image).expect_err("flash");
 
     assert_eq!(error.to_string(), "Failed to open port: Resource busy");
     assert_eq!(sim.transcript().matches("-> Resource busy").count(), 5);
@@ -226,7 +265,7 @@ fn silent_board_is_tried_at_every_baud_and_fails_to_sync() {
     let image = image(300);
     let sim = bridged(SimBootloader::optiboot(9600), &image, 128);
 
-    let error = flash_image(&sim, BRIDGE_PORT, BoardType::Uno, &image).expect_err("flash");
+    let error = flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Uno, &image).expect_err("flash");
 
     assert_eq!(error.to_string(), "Failed to sync with bootloader");
     assert_untouched(&sim);
@@ -255,7 +294,7 @@ fn a_talking_sketch_that_never_resets_fails_to_sync_about_as_soon_as_a_silent_bo
         let boot = SimBootloader::optiboot(115_200).without_auto_reset().with_sketch_output(bytes, every_ms);
         let sim = bridged(boot, &image, 128);
 
-        let error = flash_image(&sim, BRIDGE_PORT, BoardType::Uno, &image).expect_err("flash");
+        let error = flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Uno, &image).expect_err("flash");
 
         assert_eq!(error.to_string(), "Failed to sync with bootloader");
         assert_untouched(&sim);
@@ -274,7 +313,7 @@ fn uno_over_a_slow_link_keeps_the_answers_that_come_in_late() {
     let image = image(300);
     let sim = bridged(SimBootloader::optiboot(115_200).with_answer_delay_ms(300), &image, 128);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Uno, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Uno, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     let sync = "sleep 50
@@ -300,7 +339,7 @@ fn uno_over_a_slow_link_keeps_the_answers_that_come_in_late() {
 fn a_port_that_cannot_be_opened_is_reported_as_such() {
     let sim = bridged(SimBootloader::optiboot(115_200), &[], 128);
 
-    let error = flash_image(&sim, "/dev/cu.nothing", BoardType::Uno, &image(300)).expect_err("flash");
+    let error = flash_image(&sim, &BootloaderBauds::default(), "/dev/cu.nothing", BoardType::Uno, &image(300)).expect_err("flash");
 
     assert_eq!(error.to_string(), "Failed to open port: No such file or directory");
 }
@@ -312,7 +351,7 @@ fn mega_is_reset_signed_on_and_programmed_page_by_page() {
     let image = image(600);
     let sim = bridged(SimBootloader::stk500boot(), &image, 256);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Mega, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Mega, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     assert_transcript(
@@ -382,7 +421,7 @@ fn an_answer_that_arrives_in_pieces_is_put_together() {
     let image = image(600);
     let sim = bridged(SimBootloader::stk500boot(), &image, 256).reading_at_most(3);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Mega, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Mega, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     assert!(sim.transcript().contains("rx 1B 01 00\nrx 0B 0E 01\n"), "{}", sim.transcript());
@@ -397,7 +436,7 @@ fn mega_over_a_slow_link_keeps_the_answers_that_come_in_late() {
     let image = image(600);
     let sim = bridged(SimBootloader::stk500boot().with_answer_delay_ms(300), &image, 256);
 
-    flash_image(&sim, BRIDGE_PORT, BoardType::Mega, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Mega, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     let sign_on = "sleep 50
@@ -427,7 +466,7 @@ fn silent_mega_fails_to_sync_after_five_sign_ons() {
     // A chip that stays in reset hears nothing.
     let sim = bridged(SimBootloader::stk500boot().with_startup_ms(60_000), &image, 256);
 
-    let error = flash_image(&sim, BRIDGE_PORT, BoardType::Mega, &image).expect_err("flash");
+    let error = flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Mega, &image).expect_err("flash");
 
     assert_eq!(error.to_string(), "Failed to sync with bootloader");
     assert_untouched(&sim);
@@ -443,7 +482,7 @@ fn leonardo_is_touched_at_1200_baud_found_again_and_programmed() {
     let image = image(300);
     let sim = leonardo(SimBootloader::caterina(), LEONARDO_PORT, &image);
 
-    flash_image(&sim, LEONARDO_PORT, BoardType::Leonardo, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), LEONARDO_PORT, BoardType::Leonardo, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     assert_transcript(
@@ -498,7 +537,7 @@ fn leonardo_bootloader_is_found_on_another_port_name() {
     let image = image(300);
     let sim = leonardo(SimBootloader::caterina(), "/dev/cu.usbmodem1103", &image);
 
-    flash_image(&sim, LEONARDO_PORT, BoardType::Leonardo, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), LEONARDO_PORT, BoardType::Leonardo, &image).expect("flash");
 
     assert_flashed(&sim, &image);
     assert!(sim.transcript().contains("open /dev/cu.usbmodem1103 @57600 timeout 2000ms"));
@@ -511,7 +550,7 @@ fn leonardo_flash_waits_out_a_two_second_chip_erase() {
     let image = image(300);
     let sim = leonardo(SimBootloader::caterina().with_erase_ms(2050), LEONARDO_PORT, &image);
 
-    flash_image(&sim, LEONARDO_PORT, BoardType::Leonardo, &image).expect("flash");
+    flash_image(&sim, &BootloaderBauds::default(), LEONARDO_PORT, BoardType::Leonardo, &image).expect("flash");
 
     assert_flashed(&sim, &image);
 }
@@ -521,7 +560,7 @@ fn leonardo_whose_bootloader_never_appears_is_reported_not_found() {
     let image = image(300);
     let sim = SimSerial::native_usb(LEONARDO_PORT, LEONARDO_PORT, 60_000, SimBootloader::caterina());
 
-    let error = flash_image(&sim, LEONARDO_PORT, BoardType::Leonardo, &image).expect_err("flash");
+    let error = flash_image(&sim, &BootloaderBauds::default(), LEONARDO_PORT, BoardType::Leonardo, &image).expect_err("flash");
 
     assert_eq!(
         error.to_string(),
@@ -551,7 +590,7 @@ fn standard_firmata_lands_whole_on_every_board() {
         };
         let port = if sim.is_native_usb() { LEONARDO_PORT } else { BRIDGE_PORT };
 
-        flash_image(&sim, port, board, &image).unwrap_or_else(|e| panic!("{board:?}: {e}"));
+        flash_image(&sim, &BootloaderBauds::default(), port, board, &image).unwrap_or_else(|e| panic!("{board:?}: {e}"));
 
         // The old Nano bootloader ignores "leave" and idles out into the sketch.
         let left = if board == BoardType::Nano { Exit::TimedOut } else { Exit::Left };

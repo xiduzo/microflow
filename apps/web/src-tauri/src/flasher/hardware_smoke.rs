@@ -21,7 +21,7 @@
 //! baud fallback: one of the two starts at the wrong rate.
 
 use super::{BoardType, Flasher};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 #[ignore = "flashes a real board: set MICROFLOW_HW_PORT and MICROFLOW_HW_FLASH"]
@@ -35,13 +35,28 @@ fn flashes_standard_firmata_and_the_board_then_answers_firmata() {
     let port = std::env::var("MICROFLOW_HW_PORT")
         .expect("MICROFLOW_HW_PORT must name the port to flash; the flash check never picks one");
 
+    // A failed probe comes first in the app, and closes its port on the way
+    // out: the flash follows with nothing in between.
+    drop(serialport::new(&port, 57_600).timeout(Duration::from_millis(10)).open());
+    let flashing = Instant::now();
     Flasher::flash_standard_firmata(&port, board)
         .unwrap_or_else(|e| panic!("flashing {board_id} on {port} failed: {e}"));
+    let flashed = Instant::now();
 
-    // The board reboots into the fresh sketch, as after a flash in the app.
-    std::thread::sleep(Duration::from_millis(2500));
-    assert!(
-        crate::hardware::detect_firmata(&port).is_some(),
-        "flashed {board_id} on {port}, but it does not answer Firmata"
+    // The board reboots into the fresh sketch, as after a flash in the app: a
+    // board that keeps its port is probed at once, and the probe waits for the
+    // sketch's announcement.
+    std::thread::sleep(Duration::from_millis(u64::from(microflow_core::flasher::post_flash_wait_ms(Some(board)))));
+    let detected = crate::hardware::detect_firmata(&port);
+    eprintln!(
+        "flash {board_id}: {:.2?}; flash end → Firmata answering: {:.2?}; total {:.2?}",
+        flashed - flashing,
+        flashed.elapsed(),
+        flashing.elapsed()
     );
+    let Some(crate::hardware::BoardState::Connected { firmware_name, firmware_version, .. }) = detected.map(|d| d.state)
+    else {
+        panic!("flashed {board_id} on {port}, but it does not answer Firmata");
+    };
+    eprintln!("the board reports {firmware_name} {firmware_version}");
 }

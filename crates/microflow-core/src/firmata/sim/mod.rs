@@ -187,6 +187,8 @@ pub struct SimBoard {
     /// `analogInputsToReport`, per channel.
     report_analog: Vec<bool>,
     sampling_interval_ms: u32,
+    /// How many bytes the host has written to the board.
+    bytes_received: usize,
     i2c_enabled: bool,
     i2c_read_delay_us: u32,
     i2c_devices: BTreeMap<u8, SimI2cDevice>,
@@ -227,6 +229,7 @@ impl SimBoard {
             previous_port: vec![0; ports],
             report_analog: vec![false; 16],
             sampling_interval_ms: 19,
+            bytes_received: 0,
             i2c_enabled: false,
             i2c_read_delay_us: 0,
             i2c_devices: BTreeMap::new(),
@@ -270,6 +273,7 @@ impl SimBoard {
 
     /// Bytes from the host, in any chunking.
     pub fn receive(&mut self, bytes: &[u8]) {
+        self.bytes_received += bytes.len();
         for &b in bytes {
             self.receive_byte(b);
         }
@@ -469,6 +473,12 @@ impl SimBoard {
     }
 
     /// Writes the firmware accepted but silently ignored or would choke on.
+    /// How many bytes the host has written to the board since it was built.
+    #[must_use]
+    pub fn bytes_received(&self) -> usize {
+        self.bytes_received
+    }
+
     #[must_use]
     pub fn violations(&self) -> &[String] {
         &self.violations

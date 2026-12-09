@@ -28,9 +28,12 @@
 )]
 
 use microflow_core::bringup::{Action as BringUpAction, BringUp, Event as BringUpEvent};
+use microflow_core::firmata::probe::{self, BaudSwitch, Observed, Probe};
 use microflow_core::firmata::{encode_safe_state, FirmataClient, Message};
 use microflow_core::flasher::firmware::standard_firmata_hex;
-use microflow_core::flasher::{hex, new_driver, BoardConfig, BoardType, FlashDriver, FlashStep};
+use microflow_core::flasher::{
+    hex, new_driver, post_flash_wait_ms, BoardConfig, BoardType, FlashDriver, FlashStep,
+};
 use serde::Serialize;
 use ts_rs::TS;
 use wasm_bindgen::prelude::*;
@@ -90,6 +93,8 @@ pub struct FirmataSession {
     client: FirmataClient,
     /// Last value emitted per pin index, for change detection.
     last: Vec<Option<i32>>,
+    /// What the probe handshake watches for, decoded so far.
+    observed: Observed,
 }
 
 #[wasm_bindgen]
@@ -100,6 +105,7 @@ impl FirmataSession {
         Self {
             client: FirmataClient::new(),
             last: Vec::new(),
+            observed: Observed::default(),
         }
     }
 
@@ -234,6 +240,7 @@ impl FirmataSession {
     /// expected for these plain structs).
     pub fn feed(&mut self, bytes: &[u8]) -> Result<String, JsError> {
         let messages = self.client.feed(bytes);
+        probe::observe(&mut self.observed, &messages);
 
         let mut firmware_updated = false;
         let mut capabilities_updated = false;
@@ -299,6 +306,32 @@ impl FirmataSession {
     }
 
     // --- State accessors --------------------------------------------------
+
+    /// Whether a firmware report has been decoded since the session began
+    /// (or since [`probe_restart`](Self::probe_restart)): the first thing the
+    /// probe handshake waits for.
+    #[wasm_bindgen(js_name = firmwareSeen)]
+    #[must_use]
+    pub fn firmware_seen(&self) -> bool {
+        self.observed.firmware
+    }
+
+    /// Whether the analog-mapping response — the last answer the probe
+    /// handshake asks for — has been decoded.
+    #[wasm_bindgen(js_name = analogMappingSeen)]
+    #[must_use]
+    pub fn analog_mapping_seen(&self) -> bool {
+        self.observed.analog_mapping
+    }
+
+    /// Forget what the handshake has seen: the port was reopened at another
+    /// baud, and what was decoded at the old one is noise.
+    #[wasm_bindgen(js_name = probeRestart)]
+    pub fn probe_restart(&mut self) {
+        self.client = FirmataClient::new();
+        self.last.clear();
+        self.observed = Observed::default();
+    }
 
     /// The board's pin profile as JSON (`PinInfo[]`, the ts-rs binding): the
     /// UI's pin list and the runtime's seed. `analogChannel` is the channel
@@ -438,6 +471,56 @@ fn step_json(step: &FlashStep) -> Result<String, JsError> {
 }
 
 // --- Bring-up policy (shared with the desktop hardware monitor) --------------
+
+/// The shared Firmata probe handshake (`microflow_core::firmata::probe`), for
+/// the browser to drive on a Web Serial port: the same machine the desktop
+/// runs, told that this host reopens the port to change its baud.
+#[wasm_bindgen]
+pub struct ProbeHandshake {
+    inner: Probe,
+}
+
+#[wasm_bindgen]
+impl ProbeHandshake {
+    #[wasm_bindgen(constructor)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self { inner: Probe::new(BaudSwitch::Reopen) }
+    }
+
+    /// One step: `now_ms` is any monotonic clock, the two flags are what the
+    /// detection codec has decoded ([`FirmataSession::firmware_seen`],
+    /// [`FirmataSession::analog_mapping_seen`]). Returns the JSON `ProbeAction`
+    /// the caller performs before it calls again.
+    ///
+    /// # Errors
+    /// Returns a `JsError` only if serializing the action to JSON fails.
+    pub fn advance(&mut self, now_ms: f64, firmware_seen: bool, analog_mapping_seen: bool) -> Result<String, JsError> {
+        let observed = Observed { firmware: firmware_seen, analog_mapping: analog_mapping_seen };
+        serde_json::to_string(&self.inner.advance(now_ms, observed)).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// The baud to open the port at.
+    #[wasm_bindgen(js_name = firstBaud)]
+    #[must_use]
+    pub fn first_baud() -> u32 {
+        probe::FIRST_BAUD
+    }
+
+    /// How long to wait after flashing `board_id` (a board id, or anything
+    /// else for a board nothing is known about) before probing its port.
+    #[wasm_bindgen(js_name = postFlashWaitMs)]
+    #[must_use]
+    pub fn post_flash_wait_ms(board_id: &str) -> u32 {
+        post_flash_wait_ms(BoardType::from_id(board_id))
+    }
+}
+
+impl Default for ProbeHandshake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// The sans-IO board bring-up state machine ([`microflow_core::bringup`]): the
 /// probe → flash-if-missing → connect → auto-reconnect policy the desktop
@@ -673,5 +756,34 @@ mod tests {
             let _ = long_lived.pins_json().expect("pins json");
             let _ = long_lived.encode_safe_state();
         }
+    }
+
+    #[test]
+    fn the_probe_handshake_steps_from_what_the_session_decoded() {
+        let mut session = FirmataSession::new();
+        let mut probe = ProbeHandshake::new();
+        let step = |session: &FirmataSession, probe: &mut ProbeHandshake, now: f64| -> serde_json::Value {
+            let action = probe.advance(now, session.firmware_seen(), session.analog_mapping_seen()).unwrap();
+            serde_json::from_str(&action).unwrap()
+        };
+        assert_eq!(step(&session, &mut probe, 0.0)["type"], "reset");
+        assert_eq!(step(&session, &mut probe, 50.0)["type"], "queryFirmware");
+        assert_eq!(step(&session, &mut probe, 60.0)["type"], "poll");
+        // The boot announcement: firmware "A" 2.5.
+        session.feed(&[START_SYSEX, REPORT_FIRMWARE, 2, 5, b'A', 0, END_SYSEX]).unwrap();
+        assert_eq!(step(&session, &mut probe, 3600.0)["type"], "queryCapabilities");
+        session.feed(&[START_SYSEX, CAPABILITY_RESPONSE, MODE_INPUT, 1, 127, END_SYSEX]).unwrap();
+        assert_eq!(step(&session, &mut probe, 3620.0)["type"], "poll", "the analog mapping is still to come");
+        session.feed(&[START_SYSEX, ANALOG_MAPPING_RESPONSE, 127, END_SYSEX]).unwrap();
+        let done = step(&session, &mut probe, 3650.0);
+        assert_eq!((done["type"].as_str(), done["baud"].as_u64()), (Some("connected"), Some(57_600)));
+        assert_eq!(ProbeHandshake::first_baud(), 57_600);
+        assert_eq!(ProbeHandshake::post_flash_wait_ms("nano"), 0);
+        assert_eq!(ProbeHandshake::post_flash_wait_ms("leonardo"), 2500);
+        assert_eq!(ProbeHandshake::post_flash_wait_ms(""), 2500);
+
+        // Reopened at the next baud: the session starts over with the port.
+        session.probe_restart();
+        assert!(!session.firmware_seen() && !session.analog_mapping_seen());
     }
 }

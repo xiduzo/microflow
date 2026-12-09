@@ -26,6 +26,7 @@ import {
   FakeSerial,
   FakeSerialPort,
   FakeSession,
+  compiledHandshake,
   firmataDevice,
   flush,
   silentDevice,
@@ -65,6 +66,8 @@ function linked(usb: UsbIdentity = { identified: "uno", guessed: "uno" }) {
   const env: ProbeEnv = {
     clock,
     createSession: async () => new FakeSession().asSession(),
+    createHandshake: async () => compiledHandshake(),
+    postFlashWaitMs: async () => 0,
     listGrantedPorts: () => serial.getPorts(),
   };
   let flashes = 0;

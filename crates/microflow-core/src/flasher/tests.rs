@@ -125,3 +125,14 @@ fn unique_micro_pid_resolves_to_micro() {
 fn unknown_pid_is_none() {
     assert_eq!(BoardConfig::detect_from_pid(0xFFFF), None);
 }
+
+#[test]
+fn only_a_board_that_re_enumerates_is_waited_for_after_a_flash() {
+    use super::{post_flash_wait_ms, BoardType};
+    for board in [BoardType::Uno, BoardType::Nano, BoardType::NanoNew, BoardType::Mega] {
+        assert_eq!(post_flash_wait_ms(Some(board)), 0, "{board:?} keeps its port");
+    }
+    for board in [Some(BoardType::Leonardo), Some(BoardType::Micro), None] {
+        assert_eq!(post_flash_wait_ms(board), 2500, "{board:?} comes back as another USB device");
+    }
+}

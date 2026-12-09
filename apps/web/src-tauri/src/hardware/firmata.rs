@@ -1,29 +1,19 @@
-//! Firmata protocol detection
+//! Firmata detection: the desktop's driver of the shared probe handshake.
 //!
-//! Detects if a board is running Firmata firmware and extracts
-//! board capabilities (pins, modes, etc.)
+//! The policy — one reset, listen for the boot announcement up to a deadline,
+//! the second baud without a second reset, the capability read that ends on its
+//! answer — is `microflow_core::firmata::probe`, shared with the browser. This
+//! module performs its actions on a serial port: it opens the port once, keeps
+//! it through the whole handshake, and hands that same open port to the caller.
 
 use super::port_monitor::PortMonitor;
 use super::types::{BoardState, PinInfo};
+use microflow_core::firmata::probe::{self, Action, BaudSwitch, Observed, Probe};
 use microflow_core::firmata::FirmataClient;
-use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-// Firmata protocol constants
-const REPORT_VERSION: u8 = 0xF9;
-const START_SYSEX: u8 = 0xF0;
-const END_SYSEX: u8 = 0xF7;
-const REPORT_FIRMWARE: u8 = 0x79;
-
-// Timing constants
+/// The read timeout the port is handed over with.
 const PORT_TIMEOUT_MS: u64 = 100;
-/// Firmware-detection window: iterations × `PORT_TIMEOUT_MS` ≈ how long we wait
-/// for the board to boot and answer (≈6s, matching `firmata-rs`'s old backoff).
-const FIRMWARE_DETECT_ITERATIONS: usize = 60;
-/// Re-send the firmware query every N iterations (≈ once per second) in case
-/// the first query landed while the board was still resetting.
-const FIRMWARE_REQUERY_EVERY: usize = 10;
-const CAPABILITY_READ_ITERATIONS: usize = 10;
 
 /// A board that answered the Firmata probe: its open port, the pin table the
 /// runtime is seeded from, and the `Connected` payload for the UI.
@@ -42,232 +32,265 @@ pub fn detect(port_name: &str) -> Option<Detected> {
     }
 
     log::info!("Starting Firmata detection on: {port_name}");
+    let started = Instant::now();
+    let port = match serialport::new(port_name, probe::FIRST_BAUD)
+        .timeout(Duration::from_millis(u64::from(probe::POLL_MS)))
+        .open()
+    {
+        Ok(port) => port,
+        Err(e) => {
+            log::info!("Failed to open {port_name}: {e}");
+            return None;
+        }
+    };
 
-    // Quick probe to find working baud rate
-    let baud_rate = find_firmata_baud(port_name)?;
+    let mut link = SerialProbePort { port, started };
+    let Some(found) = run_probe(&mut link) else {
+        log::info!("Firmata not detected on: {port_name} ({:.0?})", started.elapsed());
+        return None;
+    };
+    let mut port = link.port;
+    let _ = port.set_timeout(Duration::from_millis(PORT_TIMEOUT_MS));
 
+    // The board's pin profile, projected: `analogChannel` is the channel the
+    // board maps the pin to (`A0` = 0), not the pin index. `PinInfo` serialises
+    // as `[{ pin, supportedModes, analogChannel }]` — the pin profile the
+    // runtime's `seed_pins` rebuilds, modes included.
+    let pins: Vec<PinInfo> = found.client.profile.pin_infos();
     log::info!(
-        "Quick probe found Firmata at {baud_rate} baud, doing full detection"
+        "✓ Firmata: {} v{} on {port_name} at {} baud, {} pins ({:.0?})",
+        found.client.firmware_name,
+        found.client.firmware_version,
+        found.baud,
+        pins.len(),
+        started.elapsed()
     );
-
-    // Full detection - returns the open port + the detection-time protocol
-    // client. The client is used only here to extract the pin table; the actor's
-    // runtime owns its own codec and is seeded from `pins_json`.
-    let (info, port, _client) = full_detect_with_board(port_name, baud_rate)?;
-
-    // `PinInfo` serialises as `[{ pin, supportedModes, analogChannel }]` — the
-    // pin profile the runtime's `seed_pins` rebuilds, modes included.
-    let pins_json = serde_json::to_string(&info.pins).unwrap_or_else(|_| "[]".to_string());
+    let pins_json = serde_json::to_string(&pins).unwrap_or_else(|_| "[]".to_string());
 
     Some(Detected {
         port,
         pins_json,
         state: BoardState::Connected {
             port: port_name.to_string(),
-            firmware_name: info.firmware_name,
-            firmware_version: info.firmware_version,
-            pins: info.pins,
+            firmware_name: found.client.firmware_name,
+            firmware_version: found.client.firmware_version,
+            pins,
         },
     })
 }
 
-/// Result of successful Firmata detection
-struct FirmataInfo {
-    firmware_name: String,
-    firmware_version: String,
-    pins: Vec<PinInfo>,
+/// What the probe needs of a serial port: the seam the handshake is tested at.
+pub(super) trait ProbePort {
+    /// A monotonic clock, in milliseconds.
+    fn now_ms(&mut self) -> f64;
+    /// Release DTR and RTS, wait `pulse_ms`, assert both.
+    fn reset(&mut self, pulse_ms: u32);
+    /// Switch the open port to `baud` and drop what was read at the old one.
+    fn set_baud(&mut self, baud: u32) -> std::io::Result<()>;
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    /// What arrives within `wait_ms`: empty when nothing did.
+    fn read(&mut self, wait_ms: u32) -> std::io::Result<Vec<u8>>;
 }
 
-/// Find which baud rate Firmata is running at
-fn find_firmata_baud(port_name: &str) -> Option<u32> {
-    for &baud_rate in &[57600u32, 115200] {
-        if quick_probe(port_name, baud_rate) {
-            return Some(baud_rate);
-        }
-    }
-    log::info!("Firmata not detected on: {port_name}");
-    None
+/// The probe's answer: the detection codec (firmware + pin table filled in)
+/// and the baud Firmata answered at.
+pub(super) struct Found {
+    pub client: FirmataClient,
+    pub baud: u32,
 }
 
-/// Quick probe to check if Firmata is running (without firmata-rs)
-fn quick_probe(port_name: &str, baud_rate: u32) -> bool {
-    log::info!("Quick probe on {port_name} at {baud_rate} baud");
-
-    let mut port = match serialport::new(port_name, baud_rate)
-        .timeout(Duration::from_secs(1))
-        .open()
-    {
-        Ok(p) => p,
-        Err(e) => {
-            log::info!("Failed to open port: {e}");
-            return false;
-        }
-    };
-
-    // Reset board via DTR/RTS toggle
-    reset_board(&mut port);
-
-    // Clear pending data
-    let _ = port.clear(serialport::ClearBuffer::All);
-    std::thread::sleep(Duration::from_millis(100));
-
-    // Try multiple times (CH340 can be slow)
-    for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = port.clear(serialport::ClearBuffer::Input);
-        }
-
-        // Send version request
-        if port.write_all(&[REPORT_VERSION]).is_err() {
-            continue;
-        }
-        let _ = port.flush();
-
-        // Send firmware query
-        if port.write_all(&[START_SYSEX, REPORT_FIRMWARE, END_SYSEX]).is_err() {
-            continue;
-        }
-        let _ = port.flush();
-
-        std::thread::sleep(Duration::from_millis(300));
-
-        // Check response
-        let mut buf = [0u8; 128];
-        if let Ok(n) = port.read(&mut buf) {
-            if n > 0 && has_firmata_markers(&buf[..n]) {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-/// Reset board by toggling DTR/RTS
-fn reset_board(port: &mut Box<dyn serialport::SerialPort>) {
-    let _ = port.write_data_terminal_ready(false);
-    let _ = port.write_request_to_send(false);
-    std::thread::sleep(Duration::from_millis(250));
-    let _ = port.write_data_terminal_ready(true);
-    let _ = port.write_request_to_send(true);
-    std::thread::sleep(Duration::from_millis(1500));
-}
-
-/// Check buffer for Firmata protocol markers
-fn has_firmata_markers(buf: &[u8]) -> bool {
-    for i in 0..buf.len() {
-        // Version response: 0xF9 major minor
-        if buf[i] == REPORT_VERSION && i + 2 < buf.len() {
-            log::info!("Firmata version: {}.{}", buf[i + 1], buf[i + 2]);
-            return true;
-        }
-        // Firmware sysex: 0xF0 0x79 ...
-        if buf[i] == START_SYSEX && i + 1 < buf.len() && buf[i + 1] == REPORT_FIRMWARE {
-            log::info!("Firmata firmware sysex detected");
-            return true;
-        }
-    }
-    false
-}
-
-/// Read whatever bytes are available and feed them to the codec. Returns the
-/// byte count; a read timeout surfaces as the underlying `TimedOut` error so
-/// callers can distinguish "no data yet (boot)" from a real I/O failure.
-fn pump_into(port: &mut Box<dyn serialport::SerialPort>, client: &mut FirmataClient) -> std::io::Result<usize> {
-    let mut buf = [0u8; 256];
-    let n = port.read(&mut buf)?;
-    client.feed(&buf[..n]);
-    Ok(n)
-}
-
-/// True for a read that returned "no data within the timeout" — normal while
-/// the Arduino is still booting after a DTR reset, not a failure.
-fn is_no_data(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
-}
-
-/// Full Firmata detection with capability query - returns the open port and the
-/// seeded protocol client (pin table + firmware filled in).
-fn full_detect_with_board(
-    port_name: &str,
-    baud_rate: u32,
-) -> Option<(FirmataInfo, Box<dyn serialport::SerialPort>, FirmataClient)> {
-    log::info!("Full Firmata detection on {port_name} at {baud_rate} baud");
-
-    let mut port = serialport::new(port_name, baud_rate)
-        .timeout(Duration::from_millis(PORT_TIMEOUT_MS))
-        .open()
-        .ok()?;
-
+/// Run the shared handshake on an open port. `None` when no Firmata answered
+/// or the port failed.
+pub(super) fn run_probe(port: &mut impl ProbePort) -> Option<Found> {
+    let mut machine = Probe::new(BaudSwitch::InPlace);
     let mut client = FirmataClient::new();
-
-    // Wait for the firmware report, re-querying periodically. Opening the port
-    // often resets the board (DTR), so StandardFirmata can take ~2s to boot
-    // before it answers — `firmata-rs::Board::new` papered over this with an
-    // exponential backoff up to ~5s, so we must be just as patient or detection
-    // races the boot and silently fails. Re-send the query roughly once a
-    // second across the window; each `pump_into` blocks up to PORT_TIMEOUT_MS.
-    for attempt in 0..FIRMWARE_DETECT_ITERATIONS {
-        if attempt % FIRMWARE_REQUERY_EVERY == 0 {
-            if port.write_all(&client.encode_query_firmware()).is_err() {
-                return None;
+    let mut observed = Observed::default();
+    loop {
+        let io = match machine.advance(port.now_ms(), observed) {
+            Action::Reset { pulse_ms } => {
+                port.reset(pulse_ms);
+                Ok(())
             }
-            let _ = port.flush();
-        }
-        match pump_into(&mut port, &mut client) {
-            Ok(_) if !client.firmware_name.is_empty() => break,
-            Ok(_) => {}
-            Err(e) if is_no_data(&e) => continue,
-            Err(e) => {
-                log::warn!("Firmata firmware read error: {e}");
-                return None; // Real I/O error — port gone or device error
+            Action::SetBaud { baud } => {
+                log::info!("No Firmata answer yet; trying {baud} baud");
+                // What the codec holds was read at the wrong baud.
+                client = FirmataClient::new();
+                observed = Observed::default();
+                port.set_baud(baud)
             }
+            Action::QueryFirmware => port.write(&client.encode_query_firmware()),
+            Action::QueryCapabilities => port
+                .write(&client.encode_query_capabilities())
+                .and_then(|()| port.write(&client.encode_query_analog_mapping())),
+            Action::Poll { delay_ms } => port.read(delay_ms).map(|bytes| {
+                probe::observe(&mut observed, &client.feed(&bytes));
+            }),
+            Action::Connected { baud } => return Some(Found { client, baud }),
+            Action::NoFirmata => return None,
+        };
+        if let Err(e) = io {
+            // The port is gone or the device errored: not a board to wait for.
+            log::warn!("Firmata probe I/O error: {e}");
+            return None;
+        }
+    }
+}
+
+/// The real port, for the duration of one probe.
+pub(super) struct SerialProbePort {
+    pub(super) port: Box<dyn serialport::SerialPort>,
+    pub(super) started: Instant,
+}
+
+impl ProbePort for SerialProbePort {
+    fn now_ms(&mut self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn reset(&mut self, pulse_ms: u32) {
+        // Not every adapter has the lines; a board that ignores them may
+        // already be running.
+        let _ = self.port.write_data_terminal_ready(false);
+        let _ = self.port.write_request_to_send(false);
+        std::thread::sleep(Duration::from_millis(u64::from(pulse_ms)));
+        // What the sketch sent before the reset is not this boot's answer.
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        let _ = self.port.write_data_terminal_ready(true);
+        let _ = self.port.write_request_to_send(true);
+    }
+
+    fn set_baud(&mut self, baud: u32) -> std::io::Result<()> {
+        self.port.set_baud_rate(baud)?;
+        self.port.clear(serialport::ClearBuffer::Input)?;
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.port.write_all(bytes)
+    }
+
+    fn read(&mut self, wait_ms: u32) -> std::io::Result<Vec<u8>> {
+        let wait = Duration::from_millis(u64::from(wait_ms));
+        if self.port.timeout() != wait {
+            self.port.set_timeout(wait)?;
+        }
+        let mut buf = [0u8; 512];
+        match std::io::Read::read(&mut self.port, &mut buf) {
+            Ok(n) => Ok(buf[..n].to_vec()),
+            // Nothing within the wait: normal while the board boots.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use microflow_core::firmata::fixtures::{self, ScriptedBoard};
+
+    /// The scripted board behind the probe's port seam, on a simulated clock:
+    /// a read that waits moves the clock, as a real one does.
+    struct ScriptedProbePort {
+        board: ScriptedBoard,
+        now: f64,
+        written: Vec<u8>,
+        fail_reads_after: Option<f64>,
+    }
+
+    impl ScriptedProbePort {
+        fn new(board: ScriptedBoard) -> Self {
+            Self { board, now: 0.0, written: Vec::new(), fail_reads_after: None }
         }
     }
 
-    if client.firmware_name.is_empty() {
-        return None;
-    }
-
-    log::info!(
-        "✓ Firmata: {} v{} on {}",
-        client.firmware_name,
-        client.firmware_version,
-        port_name
-    );
-
-    // Query capabilities + analog mapping
-    let _ = port.write_all(&client.encode_query_capabilities());
-    let _ = port.flush();
-    let _ = port.write_all(&client.encode_query_analog_mapping());
-    let _ = port.flush();
-
-    for _ in 0..CAPABILITY_READ_ITERATIONS {
-        match pump_into(&mut port, &mut client) {
-            Ok(_) => {}
-            Err(e) if is_no_data(&e) => continue,
-            Err(_) => break, // Real I/O error — stop early
+    impl ProbePort for ScriptedProbePort {
+        fn now_ms(&mut self) -> f64 {
+            self.now
+        }
+        fn reset(&mut self, pulse_ms: u32) {
+            self.now += f64::from(pulse_ms);
+            self.board.reset(self.now);
+        }
+        fn set_baud(&mut self, baud: u32) -> std::io::Result<()> {
+            self.board.set_baud(baud);
+            Ok(())
+        }
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.written.extend_from_slice(bytes);
+            self.board.write(self.now, bytes);
+            Ok(())
+        }
+        fn read(&mut self, wait_ms: u32) -> std::io::Result<Vec<u8>> {
+            self.now += f64::from(wait_ms);
+            if self.fail_reads_after.is_some_and(|at| self.now >= at) {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(self.board.read(self.now))
         }
     }
 
-    // Enable digital reporting for ports 0 and 1, matching what
-    // `firmata-rs::Board::new` did on construction.
-    let _ = port.write_all(&client.encode_report_digital(0, true));
-    let _ = port.write_all(&client.encode_report_digital(1, true));
-    let _ = port.flush();
+    #[test]
+    fn the_recorded_nano_connects_in_one_boot_on_one_open() {
+        let mut port = ScriptedProbePort::new(ScriptedBoard::nano(57_600));
+        let found = run_probe(&mut port).expect("Firmata answers");
+        assert_eq!(found.baud, 57_600);
+        assert_eq!(
+            (found.client.firmware_name.as_str(), found.client.firmware_version.as_str()),
+            ("StandardFirmata.ino", "2.5")
+        );
+        let pins = found.client.profile.pin_infos();
+        assert_eq!(pins.len(), 22);
+        assert_eq!(pins[14].analog_channel, 0, "A0 is pin 14");
+        assert_eq!(port.board.resets(), 1, "the board boots once per connect");
+        // One boot and one capability exchange: nothing slept on top.
+        let floor = f64::from(probe::RESET_PULSE_MS) + fixtures::NANO_BOOT_MS + fixtures::NANO_CAPABILITY_MS;
+        assert!(port.now < floor + 100.0, "connected after {} ms (floor {floor} ms)", port.now);
+    }
 
-    // The board's pin profile, projected: `analogChannel` is the channel the
-    // board maps the pin to (`A0` = 0), not the pin index.
-    let pins = client.profile.pin_infos();
+    #[test]
+    fn the_probe_leaves_reporting_to_the_runtime() {
+        // The runtime switches a port's reporting on after it has set the pin
+        // modes (`reconcile`); an enable from here would make the board report
+        // floating pins nobody listens to.
+        let mut port = ScriptedProbePort::new(ScriptedBoard::nano(57_600));
+        run_probe(&mut port).expect("Firmata answers");
+        assert!(!port.written.iter().any(|b| (0xD0..=0xDF).contains(b)), "no REPORT_DIGITAL: {:02X?}", port.written);
+    }
 
-    log::info!("Found {} pins", pins.len());
+    #[test]
+    fn nothing_of_the_handshake_is_left_for_the_runtime_to_read() {
+        // A firmware report read by the runtime means "the board reset".
+        let mut port = ScriptedProbePort::new(ScriptedBoard::nano(57_600));
+        run_probe(&mut port).expect("Firmata answers");
+        assert!(port.board.read(port.now + 10_000.0).is_empty());
+    }
 
-    let info = FirmataInfo {
-        firmware_name: client.firmware_name.clone(),
-        firmware_version: client.firmware_version.clone(),
-        pins,
-    };
+    #[test]
+    fn firmata_at_115200_is_found_on_the_same_open_without_a_second_reset() {
+        let mut port = ScriptedProbePort::new(ScriptedBoard::nano(115_200));
+        let found = run_probe(&mut port).expect("Firmata answers at the second baud");
+        assert_eq!(found.baud, 115_200);
+        assert_eq!(found.client.profile.len(), 22);
+        assert_eq!(port.board.resets(), 1);
+    }
 
-    Some((info, port, client))
+    #[test]
+    fn a_board_without_firmata_is_given_up_on_after_both_deadlines() {
+        let mut port = ScriptedProbePort::new(ScriptedBoard::silent());
+        assert!(run_probe(&mut port).is_none());
+        let budget = f64::from(probe::RESET_PULSE_MS + probe::BOOT_TIMEOUT_MS + probe::ANSWER_TIMEOUT_MS);
+        assert!((budget..budget + 50.0).contains(&port.now), "gave up after {} ms", port.now);
+        assert_eq!(port.board.resets(), 1);
+    }
+
+    #[test]
+    fn a_port_that_fails_mid_probe_ends_it_at_once() {
+        let mut port = ScriptedProbePort::new(ScriptedBoard::nano(57_600));
+        port.fail_reads_after = Some(500.0);
+        assert!(run_probe(&mut port).is_none());
+        assert!(port.now < 600.0, "did not wait out the deadline: {} ms", port.now);
+    }
 }

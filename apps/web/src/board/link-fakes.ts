@@ -9,6 +9,9 @@
 // `close` rejects while either stream is still locked.
 
 import type { Clock, TimerHandle } from "./clock";
+import { readFileSync } from "node:fs";
+import { ProbeHandshake, initSync } from "./generated/microflow_firmata_wasm.js";
+import { coreHandshake, type Handshake } from "./probe-handshake";
 import type { FirmataSession } from "./wasm";
 import type { WebSerial, WebSerialOptions, WebSerialPort, WebSerialPortInfo } from "./serial-port";
 
@@ -102,6 +105,22 @@ export class FakeClock implements Clock {
   }
 }
 
+// --- Handshake policy --------------------------------------------------------
+
+let wasmLoaded = false;
+
+/** Core's probe handshake, compiled: the policy the app runs, on the test's
+ *  clock. Needs the generated module (`bun run build:wasm:firmata`). */
+export function compiledHandshake(): Handshake {
+  if (!wasmLoaded) {
+    initSync({
+      module: readFileSync(new URL("./generated/microflow_firmata_wasm_bg.wasm", import.meta.url)),
+    });
+    wasmLoaded = true;
+  }
+  return coreHandshake(new ProbeHandshake(), ProbeHandshake.firstBaud());
+}
+
 // --- Detection codec ---------------------------------------------------------
 
 /** Query/response markers the fake device and fake codec agree on. */
@@ -124,6 +143,17 @@ export class FakeSession {
   }
   firmwareName(): string {
     return this.name;
+  }
+  firmwareSeen(): boolean {
+    return this.name !== "";
+  }
+  /** The fake board answers the capability query alone, with its whole table. */
+  analogMappingSeen(): boolean {
+    return this.pins > 0;
+  }
+  probeRestart(): void {
+    this.name = "";
+    this.pins = 0;
   }
   firmwareVersion(): string {
     return "2.5";

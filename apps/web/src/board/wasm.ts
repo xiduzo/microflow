@@ -12,6 +12,7 @@ import init, {
   BringUpMachine,
   FirmataSession,
   FlashSession,
+  ProbeHandshake,
   parseHex as wasmParseHex,
   detectBoardFromUsb as wasmDetectBoardFromUsb,
   guessBoardFromUsb as wasmGuessBoardFromUsb,
@@ -25,6 +26,7 @@ import type { BringUpAction } from "@/lib/bindings/BringUpAction";
 import type { BringUpEvent } from "@/lib/bindings/BringUpEvent";
 import type { FlashStep } from "@/lib/bindings/FlashStep";
 import type { PinInfo } from "@/lib/bindings/PinInfo";
+import { coreHandshake, type Handshake } from "./probe-handshake";
 import { lazyWasmInit } from "@/lib/wasm-init";
 
 export { BringUpMachine, FirmataSession, FlashSession };
@@ -88,6 +90,21 @@ export function flashAdvance(session: FlashSession, input: Uint8Array): FlashSte
 
 /** Lazily instantiate the wasm module exactly once; concurrent callers share it. */
 export const ensureFirmataReady = lazyWasmInit(init, wasmUrl);
+
+/** A fresh probe handshake: core's machine (`microflow_core::firmata::probe`),
+ *  built for a host that reopens the port to change its baud. */
+export async function createHandshake(): Promise<Handshake> {
+  await ensureFirmataReady();
+  return coreHandshake(new ProbeHandshake(), ProbeHandshake.firstBaud());
+}
+
+/** How long to wait after flashing `boardId` before probing its port: nothing
+ *  for a board that keeps its port, the re-enumeration wait for a native-USB
+ *  board or one nothing is known about. */
+export async function postFlashWaitMs(boardId: string | undefined): Promise<number> {
+  await ensureFirmataReady();
+  return ProbeHandshake.postFlashWaitMs(boardId ?? "");
+}
 
 /** Create a fresh protocol session for one board connection. */
 export async function createSession(): Promise<FirmataSession> {

@@ -48,18 +48,19 @@ const MAX_STEPS: u32 = 1_000_000;
 
 /// Run `driver` to its end against the board on `port_name`, opening the port
 /// at `baud` unless the driver's first step asks for another rate. The port is
-/// closed when this returns.
+/// closed when this returns. Returns the baud the port was at when the driver
+/// finished: the one its bootloader answered at.
 pub(super) fn run(
     host: &dyn SerialHost,
     port_name: &str,
     baud: u32,
     driver: &mut dyn FlashDriver,
-) -> Result<(), FlashError> {
+) -> Result<u32, FlashError> {
     let mut session = Session { host, port_name: port_name.to_string(), baud, port: None };
     let mut step = driver.start();
     for _ in 0..MAX_STEPS {
         let input = match step {
-            FlashStep::Done => return Ok(()),
+            FlashStep::Done => return Ok(session.baud),
             FlashStep::Error { error } => return Err(error),
             FlashStep::Reset { dtr, rts, delay_ms } => {
                 session.set_lines(dtr, rts)?;

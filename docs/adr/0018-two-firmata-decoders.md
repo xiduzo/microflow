@@ -36,9 +36,10 @@ they reach the same state, so "two pin tables" is two copies of one derivation,
 not two opinions.
 
 **The handshake needs a decoder before a runtime can exist.** The probe
-(`probeBoard` in `board-link.ts`) writes `encodeQueryFirmware` and then polls
-`session.firmwareName()` until the board answers; on success it writes the
-capability + analog-mapping queries and polls `pinCount(session)`. Those polls only advance because the pump is feeding
+(`probeBoard` in `board-link.ts`) performs what core's handshake machine
+(`microflow_core::firmata::probe`) decides, and tells it at every step what
+the session has decoded: `session.firmwareSeen()` and
+`session.analogMappingSeen()`. Those answers only change because the pump is feeding
 the session. There is no `FlowReactor` yet — `FlowReactor.attach` runs from the
 bring-up machine's `connected` phase, after the probe returns a connection. A
 single-decoder design must therefore still start with this one; the duplication

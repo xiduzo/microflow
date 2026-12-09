@@ -27,14 +27,14 @@
 // - `closed`: terminal. `disconnect()` is idempotent and leaves the board in a
 //   safe state first when the port still works (outputs low, Firmata reset).
 //
-// Every import is type-only: the codec comes in as an argument and time
-// through the `Clock` seam, so tests drive the whole lifecycle over a fake port
-// without wasm.
+// Every import is type-only: the codec and the handshake policy come in through
+// `ProbeEnv` and time through the `Clock` seam, so tests drive the whole
+// lifecycle over a fake port, on a fake clock.
 
 import type { FirmataSession } from "./wasm";
 import type { Clock } from "./clock";
 import type { WebSerialPort } from "./serial-port";
-import { advance, startHandshake, BAUD_RATES, RESET_PULSE_MS, RESET_SETTLE_MS } from "./probe-handshake";
+import type { Handshake } from "./probe-handshake";
 
 /** Why a live link stopped working. */
 export type LinkLoss = { cause: "readerEnded" } | { cause: "writeFailed"; error: unknown };
@@ -76,12 +76,15 @@ export interface ProbeEnv {
   clock: Clock;
   /** A fresh detection codec for one probe. */
   createSession(): Promise<FirmataSession>;
+  /** A fresh handshake for one probe: core's machine (`probe-handshake.ts`). */
+  createHandshake(): Promise<Handshake>;
+  /** How long to wait after a flash before probing `port`: nothing for a board
+   *  that keeps its port, the re-enumeration wait for one that comes back as
+   *  another USB device (core's `post_flash_wait_ms`). */
+  postFlashWaitMs(port: WebSerialPort): Promise<number>;
   /** Granted ports — the post-flash probe's fallback for re-enumerated boards. */
   listGrantedPorts(): Promise<WebSerialPort[]>;
 }
-
-/** Wait for the board to reboot into a freshly-flashed sketch before reconnect. */
-export const POST_FLASH_RESET_MS = 2500;
 /** Inbound chunks a `ready` link queues before it starts dropping the oldest —
  *  bounds memory when no sink ever attaches (the runtime failed to load). */
 export const MAX_QUEUED_CHUNKS = 4096;
@@ -254,108 +257,125 @@ export class SerialBoardLink implements BoardConnection {
   }
 }
 
-/** Number of pins the codec has sized its table to. */
-function pinCount(session: Pick<FirmataSession, "pinsJson">): number {
-  return (JSON.parse(session.pinsJson()) as unknown[]).length;
-}
-
-/** DTR/RTS reset, mirroring desktop `reset_board`. Not every platform honours
- *  signals; a board that ignores them may already be in a good state. */
-async function resetBoard(port: WebSerialPort, clock: Clock): Promise<void> {
+/** DTR/RTS reset: release both lines for `pulseMs`, then assert them. Not
+ *  every platform honours signals; a board that ignores them may already be
+ *  running, and answers the handshake's first query. */
+async function resetBoard(port: WebSerialPort, clock: Clock, pulseMs: number): Promise<void> {
   try {
     await port.setSignals({ dataTerminalReady: false, requestToSend: false });
-    await clock.sleep(RESET_PULSE_MS);
+    await clock.sleep(pulseMs);
     await port.setSignals({ dataTerminalReady: true, requestToSend: true });
-    await clock.sleep(RESET_SETTLE_MS);
   } catch {
     // Signals unsupported.
   }
 }
 
-/** Run the handshake on a `probing` link. True when Firmata answered. The
- *  policy (requery cadence, deadlines) lives in `probe-handshake.ts`; this loop
- *  only performs its actions. */
-async function handshake(link: SerialBoardLink, session: FirmataSession, clock: Clock): Promise<boolean> {
-  let state = startHandshake(clock.now());
-  for (;;) {
-    if (link.transportFailed) return false;
-    const step = advance(state, clock.now(), {
-      firmwareName: session.firmwareName(),
-      pinCount: pinCount(session),
-    });
-    state = step.state;
-    switch (step.action.kind) {
-      case "sendFirmwareQuery":
-        await link.write(session.encodeQueryFirmware());
-        break;
-      case "sendCapabilityQueries":
-        // Sizes the pin table.
-        await link.write(session.encodeQueryCapabilities());
-        await link.write(session.encodeQueryAnalogMapping());
-        break;
-      case "poll":
-        await clock.sleep(step.action.delayMs);
-        break;
-      case "noFirmata":
-        return false;
-      case "connected":
-        return true;
-    }
-  }
-}
-
-/**
- * Open `port` at one baud and run the handshake. Returns a `ready` link, or
- * null with the port closed again — on a miss, and on any throw after `open`
- * (a rejected write, a stream that never appeared). Only `open` itself may
- * reject, and then there is nothing to close.
- */
-async function tryConnectAtBaud(
+/** Open `port` at `baud` and start reading it into `session`. Only `open`
+ *  itself may reject, and then there is nothing to close; a port that opened
+ *  without its streams is closed again before this throws. */
+async function openLink(
   env: ProbeEnv,
   port: WebSerialPort,
   baud: number,
   session: FirmataSession,
   hooks: ProbeHooks,
-): Promise<SerialBoardLink | null> {
+): Promise<SerialBoardLink> {
   await port.open({ baudRate: baud, bufferSize: 1024 });
-  let link: SerialBoardLink | null = null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    await resetBoard(port, env.clock);
-    const reader = port.readable?.getReader();
+    reader = port.readable?.getReader();
     if (!reader) throw new Error("the port opened without a readable stream");
-    let writer: WritableStreamDefaultWriter<Uint8Array>;
-    try {
-      const writable = port.writable;
-      if (!writable) throw new Error("the port opened without a writable stream");
-      writer = writable.getWriter();
-    } catch (error) {
-      reader.releaseLock();
-      throw error;
-    }
-    link = new SerialBoardLink(port, session, reader, writer, env.clock, hooks.onLost);
-    if ((await handshake(link, session, env.clock)) && link.markReady()) return link;
+    const writable = port.writable;
+    if (!writable) throw new Error("the port opened without a writable stream");
+    return new SerialBoardLink(port, session, reader, writable.getWriter(), env.clock, hooks.onLost);
   } catch (error) {
-    console.warn(`[board-link] probe at ${baud} baud failed:`, String(error));
-  }
-  if (link) {
-    await link.disconnect();
-  } else {
+    try {
+      reader?.releaseLock();
+    } catch {
+      /* not locked */
+    }
     try {
       await port.close();
     } catch {
       /* not open */
     }
+    throw error;
   }
+}
+
+/**
+ * The Firmata probe of one port: open it once and perform what core's
+ * handshake machine decides (`probe-handshake.ts`) — reset, listen for the
+ * boot announcement, ask for the pin table — until it says `connected` or
+ * `noFirmata`. The port is read from the moment it opens, so the board's own
+ * announcement is heard; nothing read is thrown away.
+ *
+ * Returns a `ready` link, or null with the port closed again: on a miss, and
+ * on any throw after `open` (a rejected write, a stream that never appeared).
+ */
+async function probeOne(
+  env: ProbeEnv,
+  port: WebSerialPort,
+  hooks: ProbeHooks,
+): Promise<SerialBoardLink | null> {
+  const session = await env.createSession();
+  const handshake = await env.createHandshake();
+  let link: SerialBoardLink | null = null;
+  try {
+    link = await openLink(env, port, handshake.firstBaud, session, hooks);
+    for (;;) {
+      if (link.transportFailed) break;
+      const action = handshake.advance(env.clock.now(), {
+        firmware: session.firmwareSeen(),
+        analogMapping: session.analogMappingSeen(),
+      });
+      if (action.type === "connected") {
+        if (link.markReady()) return link;
+        break;
+      }
+      if (action.type === "noFirmata") break;
+      switch (action.type) {
+        case "reset":
+          await resetBoard(port, env.clock, action.pulseMs);
+          break;
+        case "setBaud": {
+          // Web Serial cannot change an open port's baud: close and reopen.
+          // What the codec holds was read at the wrong baud.
+          const previous = link;
+          link = null;
+          await previous.disconnect();
+          session.probeRestart();
+          link = await openLink(env, port, action.baud, session, hooks);
+          break;
+        }
+        case "queryFirmware":
+          await link.write(session.encodeQueryFirmware());
+          break;
+        case "queryCapabilities":
+          // Sizes the pin table; the analog mapping is the handshake's last answer.
+          await link.write(session.encodeQueryCapabilities());
+          await link.write(session.encodeQueryAnalogMapping());
+          break;
+        case "poll":
+          await env.clock.sleep(action.delayMs);
+          break;
+      }
+    }
+  } catch (error) {
+    console.warn("[board-link] probe failed:", String(error));
+  }
+  await link?.disconnect();
   return null;
 }
 
 /**
- * The Firmata probe: the handshake at each supported baud, on one fresh
- * detection codec. Returns a `ready` link, or null when no Firmata answered —
- * with the port closed either way it fails. With `afterFlash`, first wait for
- * the board to reboot into the new sketch, then fall back to the granted ports
- * newest-first: AVR109 boards re-enumerate as a new USB device after flashing,
- * which Web Serial models as a different granted port.
+ * The Firmata probe. Returns a `ready` link, or null when no Firmata answered —
+ * with the port closed either way it fails. With `afterFlash`, a board that
+ * re-enumerates is first given time to come back (a board that keeps its port
+ * is probed at once: the probe itself waits for the fresh sketch's
+ * announcement), and a miss falls back to the granted ports newest-first:
+ * AVR109 boards re-enumerate as a new USB device after flashing, which Web
+ * Serial models as a different granted port.
  *
  * The bring-up *policy* — when to probe, flash, retry or give up — lives in the
  * shared `microflow_core::bringup` machine; this is the transport primitive its
@@ -367,21 +387,14 @@ export async function probeBoard(
   hooks: ProbeHooks,
   options: { afterFlash: boolean },
 ): Promise<BoardConnection | null> {
-  const probeOne = async (candidate: WebSerialPort): Promise<BoardConnection | null> => {
-    const session = await env.createSession();
-    for (const baud of BAUD_RATES) {
-      const link = await tryConnectAtBaud(env, candidate, baud, session, hooks);
-      if (link) return link;
-    }
-    return null;
-  };
-  if (!options.afterFlash) return probeOne(port);
+  if (!options.afterFlash) return probeOne(env, port, hooks);
 
-  await env.clock.sleep(POST_FLASH_RESET_MS);
-  const direct = await probeOne(port).catch(() => null);
+  const wait = await env.postFlashWaitMs(port);
+  if (wait > 0) await env.clock.sleep(wait);
+  const direct = await probeOne(env, port, hooks).catch(() => null);
   if (direct) return direct;
   for (const granted of (await env.listGrantedPorts()).slice().reverse()) {
-    const link = await probeOne(granted).catch(() => null);
+    const link = await probeOne(env, granted, hooks).catch(() => null);
     if (link) return link;
   }
   return null;

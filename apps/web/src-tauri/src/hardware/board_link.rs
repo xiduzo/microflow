@@ -928,6 +928,14 @@ mod tests {
                 Err(io::ErrorKind::TimedOut.into())
             }
         }
+        impl crate::runtime::host::SerialIo for BrokenPort {
+            fn bytes_to_read(&mut self) -> io::Result<u32> {
+                Ok(0)
+            }
+            fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+                None
+            }
+        }
         impl Write for BrokenPort {
             fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
                 Err(io::Error::new(io::ErrorKind::BrokenPipe, "device unplugged"))

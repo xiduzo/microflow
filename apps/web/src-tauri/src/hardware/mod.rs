@@ -27,6 +27,8 @@
 mod board_link;
 mod events;
 mod firmata;
+#[cfg(test)]
+mod hardware_smoke;
 mod port_monitor;
 mod types;
 
@@ -39,6 +41,7 @@ pub use types::BoardState;
 pub(crate) use firmata::detect as detect_firmata;
 
 use crate::flasher::{BoardType, Flasher};
+use microflow_core::flasher::post_flash_wait_ms;
 use crate::runtime::host::ActorLink;
 use board_link::{BoardLink, LinkIo};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,7 +63,12 @@ pub struct HardwareService {
 }
 
 impl HardwareService {
+    /// How often the ports are listed while a board is connected: an unplug or
+    /// an ended session is picked up within this.
     const POLL_INTERVAL_MS: u64 = 250;
+    /// How often they are listed while no board is connected: how long a board
+    /// just plugged in waits before its probe starts.
+    const DISCONNECTED_POLL_INTERVAL_MS: u64 = 100;
 
     #[must_use]
     pub fn new() -> Self {
@@ -100,6 +108,7 @@ impl HardwareService {
             let io = DesktopLinkIo {
                 events: EventEmitter::with_observer(app_handle, observer),
                 actor,
+                flashed: None,
             };
             HardwareMonitorLoop { monitoring, link: BoardLink::new(io), session_ended, flash_answers }
                 .run();
@@ -169,10 +178,9 @@ impl HardwareMonitorLoop {
     fn run(&mut self) {
         log::info!("Hardware monitor loop started");
 
-        let interval = Duration::from_millis(HardwareService::POLL_INTERVAL_MS);
         while self.monitoring.load(Ordering::Relaxed) {
             self.tick();
-            thread::sleep(interval);
+            thread::sleep(Duration::from_millis(poll_interval_ms(self.link.is_connected())));
         }
 
         log::info!("Hardware monitor loop ended");
@@ -188,19 +196,33 @@ impl HardwareMonitorLoop {
     }
 }
 
+/// The wait between two port scans: short while there is no board, so a board
+/// just plugged in is probed at once; longer while one is connected.
+fn poll_interval_ms(connected: bool) -> u64 {
+    if connected {
+        HardwareService::POLL_INTERVAL_MS
+    } else {
+        HardwareService::DISCONNECTED_POLL_INTERVAL_MS
+    }
+}
+
 /// The desktop implementation of the board link's [`LinkIo`] seam: real serial
 /// probe, real flasher, the runtime actor, and Tauri events. Owns the I/O and
-/// its timing (boot/settle sleeps) only — no decisions.
+/// its timing only — no decisions.
 struct DesktopLinkIo {
     events: EventEmitter,
     actor: ActorLink,
+    /// The board the last flash wrote, for the probe that follows it.
+    flashed: Option<BoardType>,
 }
 
 impl LinkIo for DesktopLinkIo {
     fn probe(&mut self, port: &str, after_flash: bool, session: SessionId) -> Option<BoardState> {
+        let flashed = self.flashed.take();
         if after_flash {
-            // Wait for the board to reboot into the fresh sketch.
-            thread::sleep(Duration::from_millis(2500));
+            // The probe itself waits for the fresh sketch to announce itself.
+            // Only a board that re-enumerates is waited for first.
+            thread::sleep(Duration::from_millis(u64::from(post_flash_wait_ms(flashed))));
         }
         let detected = firmata::detect(port)?;
         // The actor seeds its codec from the pin table and (re)applies the
@@ -211,10 +233,11 @@ impl LinkIo for DesktopLinkIo {
     }
 
     fn flash(&mut self, port: &str, board: BoardType) -> Result<(), String> {
-        // Small delay for port readiness after the failed probe.
-        thread::sleep(Duration::from_millis(500));
+        // The failed probe closed its port on its way out, and the flasher's
+        // open retries a port that is still busy: nothing to wait for here.
         let result = Flasher::flash_standard_firmata(port, board).map_err(|e| e.to_string())?;
         log::info!("Flash successful: {}", result.message);
+        self.flashed = Some(board);
         Ok(())
     }
 
@@ -284,4 +307,15 @@ fn answer_board_flash(state: &crate::AppState, answer: FlashAnswer) -> Result<()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .answer_flash(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_are_polled_faster_while_no_board_is_connected() {
+        assert!(poll_interval_ms(false) < poll_interval_ms(true));
+        assert_eq!(poll_interval_ms(true), 250, "an unplug is noticed as fast as before");
+    }
 }

@@ -15,6 +15,7 @@ import {
   FakeClock,
   FakeSerialPort,
   FakeSession,
+  compiledHandshake,
   firmataDevice,
   flush,
   silentDevice,
@@ -24,6 +25,8 @@ function env(clock: FakeClock, granted: FakeSerialPort[] = []): ProbeEnv {
   return {
     clock,
     createSession: async () => new FakeSession().asSession(),
+    createHandshake: async () => compiledHandshake(),
+    postFlashWaitMs: async () => 0,
     listGrantedPorts: async () => granted,
   };
 }
@@ -52,11 +55,12 @@ describe("probe", () => {
     const port = new FakeSerialPort({ ...firmataDevice(), failWrite: () => true });
 
     expect(await probe(clock, port)).toBeNull();
-    // Both bauds were tried and each left the port closed again — before the
-    // fix, the first throw left it open with its streams locked.
+    // A port that rejects a write is broken, not at another baud: the probe
+    // ends there, with the port closed again — before the fix, the throw left
+    // it open with its streams locked.
     expect(port.isOpen).toBe(false);
-    expect(port.opens).toBe(2);
-    expect(port.closes).toBe(2);
+    expect(port.opens).toBe(1);
+    expect(port.closes).toBe(1);
     expect(port.readable).toBeNull();
 
     // The board recovers; a retry opens the same port.
@@ -73,6 +77,37 @@ describe("probe", () => {
     expect(await probe(clock, port)).toBeNull();
     expect(port.isOpen).toBe(false);
     expect(port.closes).toBe(port.opens);
+    // Web Serial reopens the port for the second baud, which resets the board:
+    // each baud gets the reset pulse and a whole boot deadline, and nothing more.
+    expect(port.opens).toBe(2);
+    expect(clock.now()).toBeGreaterThanOrEqual(2 * (50 + 6000));
+    expect(clock.now()).toBeLessThan(2 * (50 + 6000) + 100);
+  });
+
+  test("a board that answers is connected as soon as it has, with no fixed boot wait", async () => {
+    const clock = new FakeClock();
+    const port = new FakeSerialPort();
+    const link = await probe(clock, port);
+    expect(link?.phase).toBe("ready");
+    expect(port.opens).toBe(1);
+    // The reset pulse and a few polls: the handshake waits for answers, not for time.
+    expect(clock.now()).toBeLessThan(200);
+  });
+
+  test("after a flash only a board that re-enumerates is waited for before the probe", async () => {
+    const waits = async (postFlashWaitMs: number) => {
+      const clock = new FakeClock();
+      const link = await clock.run(
+        probeBoard({ ...env(clock), postFlashWaitMs: async () => postFlashWaitMs }, new FakeSerialPort(), {}, {
+          afterFlash: true,
+        }),
+      );
+      expect(link?.phase).toBe("ready");
+      return clock.scheduled[0];
+    };
+    expect(await waits(2500)).toBe(2500);
+    // A board that keeps its port is probed at once: the first wait is the reset pulse.
+    expect(await waits(0)).toBe(50);
   });
 
   test("the pin seed is the detection codec's table at handshake time", async () => {

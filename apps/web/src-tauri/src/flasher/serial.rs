@@ -20,6 +20,14 @@ pub(super) trait SerialHost {
     /// The names of the serial ports present right now.
     fn port_names(&self) -> serialport::Result<Vec<String>>;
 
+    /// What identifies the device behind `port_name` from one flash to the
+    /// next: its USB ids and serial number where it has them, with the port
+    /// name for a device without a serial number (two identical clones differ
+    /// only in the port they are on).
+    fn device_key(&self, port_name: &str) -> String {
+        port_name.to_string()
+    }
+
     /// Block for `duration`.
     fn sleep(&self, duration: Duration);
 
@@ -42,6 +50,22 @@ impl SerialHost for SystemSerial {
 
     fn port_names(&self) -> serialport::Result<Vec<String>> {
         Ok(serialport::available_ports()?.into_iter().map(|p| p.port_name).collect())
+    }
+
+    fn device_key(&self, port_name: &str) -> String {
+        let usb = serialport::available_ports().ok().and_then(|ports| {
+            ports.into_iter().find(|p| p.port_name == port_name).and_then(|p| match p.port_type {
+                serialport::SerialPortType::UsbPort(usb) => Some(usb),
+                _ => None,
+            })
+        });
+        match usb {
+            Some(serialport::UsbPortInfo { vid, pid, serial_number: Some(serial), .. }) => {
+                format!("{vid:04x}:{pid:04x}:{serial}")
+            }
+            Some(usb) => format!("{:04x}:{:04x}@{port_name}", usb.vid, usb.pid),
+            None => port_name.to_string(),
+        }
     }
 
     fn sleep(&self, duration: Duration) {

@@ -37,7 +37,9 @@ pub mod commands;
 pub use microflow_core::flasher::{BoardConfig, BoardType, FlashError};
 pub use types::FlashResult;
 
-use microflow_core::flasher::{firmware, hex, new_driver};
+use microflow_core::flasher::{bootloader_baud_is_a_guess, firmware, hex, new_driver_starting_at};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use serial::{SerialHost, SystemSerial};
 
 /// Main flasher interface - orchestrates the flashing process
@@ -62,7 +64,7 @@ impl Flasher {
         let hex_data = hex::parse(hex_content)?;
         log::info!("Parsed {} bytes from hex file", hex_data.len());
 
-        flash_image(&SystemSerial, port_name, board_type, &hex_data)?;
+        flash_image(&SystemSerial, bootloader_bauds(), port_name, board_type, &hex_data)?;
 
         Ok(FlashResult {
             success: true,
@@ -100,15 +102,42 @@ impl Flasher {
     }
 }
 
+/// The bootloader baud the last successful flash of each device ran at, by
+/// [`SerialHost::device_key`]. A clone Nano's bridge chip does not say which
+/// bootloader it carries, so the first flash may start at the wrong baud and
+/// spend a round of sync attempts (about 5 s) finding the right one; the next
+/// flash of that device starts where this one ended. Kept for the life of the
+/// process.
+pub(crate) type BootloaderBauds = Mutex<HashMap<String, u32>>;
+
+fn bootloader_bauds() -> &'static BootloaderBauds {
+    static BAUDS: OnceLock<BootloaderBauds> = OnceLock::new();
+    BAUDS.get_or_init(Mutex::default)
+}
+
 /// Program the raw flash `image` onto the board on `port_name`, through `host`:
-/// the board's core driver, run by the desktop executor.
+/// the board's core driver, run by the desktop executor. Starts at the baud
+/// `remembered` holds for the device, and leaves the one that worked there.
 fn flash_image(
     host: &dyn SerialHost,
+    remembered: &BootloaderBauds,
     port_name: &str,
     board_type: BoardType,
     image: &[u8],
 ) -> Result<(), FlashError> {
-    let baud = BoardConfig::find(board_type).baud_rate;
-    let mut driver = new_driver(board_type, image.to_vec());
-    executor::run(host, port_name, baud, driver.as_mut())
+    let guessed = bootloader_baud_is_a_guess(board_type);
+    let key = host.device_key(port_name);
+    let known = guessed
+        .then(|| remembered.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied())
+        .flatten();
+    if let Some(baud) = known {
+        log::info!("{key}: the bootloader last answered at {baud} baud; starting there");
+    }
+    let baud = known.unwrap_or(BoardConfig::find(board_type).baud_rate);
+    let mut driver = new_driver_starting_at(board_type, image.to_vec(), known);
+    let answered_at = executor::run(host, port_name, baud, driver.as_mut())?;
+    if guessed {
+        remembered.lock().unwrap_or_else(PoisonError::into_inner).insert(key, answered_at);
+    }
+    Ok(())
 }

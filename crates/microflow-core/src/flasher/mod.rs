@@ -403,6 +403,19 @@ impl UsbMatch {
     }
 }
 
+/// How long a host waits after a flash before it probes the board's port.
+/// A board behind a USB-serial bridge keeps its port: the probe opens it at
+/// once and listens for the fresh sketch's announcement. A native-USB board
+/// (AVR109) leaves the bus as its bootloader and comes back as its sketch, on
+/// a port that is not there yet; so does a board nothing is known about.
+#[must_use]
+pub fn post_flash_wait_ms(board: Option<BoardType>) -> u32 {
+    match board.map(|board| BoardConfig::find(board).protocol) {
+        Some(Protocol::Stk500v1 | Protocol::Stk500v2) => 0,
+        Some(Protocol::Avr109) | None => crate::firmata::probe::REENUMERATION_WAIT_MS,
+    }
+}
+
 /// AVR flash is programmed in 16-bit words, and the bootloaders take a page
 /// as a count of bytes that must be even: an odd image gets one erased byte.
 fn word_aligned(mut flash: Vec<u8>) -> Vec<u8> {
@@ -416,12 +429,34 @@ fn word_aligned(mut flash: Vec<u8>) -> Vec<u8> {
 /// Selects the protocol from the board's [`BoardConfig`].
 #[must_use]
 pub fn new_driver(board_type: BoardType, flash: Vec<u8>) -> Box<dyn FlashDriver> {
-    let config = BoardConfig::find(board_type);
+    new_driver_starting_at(board_type, flash, None)
+}
+
+/// [`new_driver`], trying `first_baud` before the board's configured baud
+/// where the bootloader's baud is a guess (`STK500v1`: a clone's bridge chip
+/// says nothing about which bootloader it carries). A host passes the baud a
+/// flash of this very device last succeeded at, so the wrong guess — a whole
+/// round of sync attempts — is paid once per device, not once per flash.
+#[must_use]
+pub fn new_driver_starting_at(board_type: BoardType, flash: Vec<u8>, first_baud: Option<u32>) -> Box<dyn FlashDriver> {
+    let mut config = BoardConfig::find(board_type);
     match config.protocol {
-        Protocol::Stk500v1 => Box::new(stk500v1::Stk500v1Driver::new(flash, &config)),
+        Protocol::Stk500v1 => {
+            if let Some(baud) = first_baud {
+                config.baud_rate = baud;
+            }
+            Box::new(stk500v1::Stk500v1Driver::new(flash, &config))
+        }
         Protocol::Stk500v2 => Box::new(stk500v2::Stk500v2Driver::new(flash, &config)),
         Protocol::Avr109 => Box::new(avr109::Avr109Driver::new(flash, &config)),
     }
+}
+
+/// Whether the baud a flash of `board_type` succeeded at is worth remembering
+/// for [`new_driver_starting_at`].
+#[must_use]
+pub fn bootloader_baud_is_a_guess(board_type: BoardType) -> bool {
+    BoardConfig::find(board_type).protocol == Protocol::Stk500v1
 }
 
 #[cfg(test)]
