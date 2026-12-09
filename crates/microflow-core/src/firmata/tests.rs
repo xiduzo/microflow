@@ -283,6 +283,13 @@ fn report_firmware_sets_name_and_version() {
 }
 
 #[test]
+fn firmware_version_reads_in_decimal() {
+    let mut c = FirmataClient::new();
+    c.feed(&[START_SYSEX, REPORT_FIRMWARE, 2, 10, b'S', 0, END_SYSEX]);
+    assert_eq!(c.firmware_version, "2.10");
+}
+
+#[test]
 fn i2c_reply_decodes_address_register_and_data() {
     let mut c = FirmataClient::new();
     let frame = [

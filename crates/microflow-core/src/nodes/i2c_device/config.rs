@@ -128,19 +128,19 @@ pub(crate) struct I2cDeviceConfig {
     pub(crate) register: u8,
     #[serde(deserialize_with = "serde_utils::deserialize_whole")]
     pub(crate) read_length: u8,
-    /// Board sampling-interval **period in milliseconds** for this device's
-    /// continuous read — NOT a frequency, despite the name older flows persist.
-    /// Reconciled to the MAX across all I2C nodes via `Component::board_wiring`.
+    /// The **period in milliseconds** the runtime polls this device's read at
+    /// — NOT a frequency, despite the name older flows persist. Each device
+    /// keeps its own; the board's sampling interval is not involved.
     /// The web still writes the key `freq`, so the wire name is kept via
     /// `serde(rename)` for doc compatibility.
     #[serde(rename = "freq", deserialize_with = "serde_utils::deserialize_whole")]
     pub(crate) sample_interval_ms: u32,
     pub(crate) device: String,
     pub(crate) output: OutputFormat,
-    /// Stream on the board's sampling interval (`true`, default) vs. read only
-    /// when the `trigger` command handle fires (`false`). When off, no continuous
-    /// read is armed — `board_wiring().i2c_continuous_read` is `None` — so the bus
-    /// stays quiet until a one-shot `trigger` requests a read.
+    /// Read every `sample_interval_ms` (`true`, default) vs. read only when the
+    /// `trigger` command handle fires (`false`). When off, nothing is polled —
+    /// `board_wiring().i2c_poll` is `None` — so the bus stays quiet until a
+    /// one-shot `trigger` requests a read.
     pub(crate) autoread: bool,
 }
 

@@ -129,23 +129,26 @@ in 3 ms (median; p99 3.2 ms).
 
 ## I2C
 
-A continuous read of an address nothing answers at costs 64 bytes per interval
-(a 57-byte error string and an empty reply). The runtime stops such a read
-after `NO_ACK_LIMIT` (8) consecutive empty replies, asks once every
-`PROBE_INTERVAL_MS` (1 s), and arms the read again on the first reply with
-data (`runtime/i2c_throttle.rs`). The node's "not responding" badge appears
-with the first empty reply and clears with the first full one.
+The runtime reads each I2C device with a read-once request every `freq` ms
+of its node ([ADR-0057](adr/0057-each-i2c-device-is-polled-at-its-own-rate.md)).
+It never sets the board's sampling interval, so the analog reports stay at
+19 ms whatever the I2C devices do. A poll is 9 bytes to the board and a reply
+of 7 bytes plus 2 per data byte from it; the two directions do not share
+bandwidth.
 
-| A0 + one unanswered I2C read | Bytes/s from the board | A0 reports/s |
+| Three 6-byte reads (e.g. MPU6050) | Bytes/s from the board | Bytes/s to the board |
 | --- | --- | --- |
-| A0 alone | 158 | 53 |
-| read every 100 ms | 94 | 10 |
-| read every 50 ms | 124 | 20 |
-| read every 20 ms | 214 | 50 |
-| read every 10 ms | 364 | 100 |
+| every 100 ms | 570 | 270 |
+| every 20 ms | 2850 | 1350 |
 
-The analog rate follows the I2C interval because the board has one sampling
-interval and the flow's nodes vote on it (the maximum wins).
+These are computed from the frame sizes, not measured.
+
+A read of an address nothing answers costs 64 bytes per poll (a 57-byte error
+string and an empty reply). After `NO_ACK_LIMIT` (8) consecutive empty replies
+the runtime asks for it once every `PROBE_INTERVAL_MS` (1 s), and goes back to
+its interval on the first reply with data (`runtime/i2c_throttle.rs`). The
+node's "not responding" badge appears with the first empty reply and clears
+with the first full one.
 
 ## What a flow update writes
 
@@ -154,7 +157,9 @@ changed.
 
 | Update | Bytes written |
 | --- | --- |
-| first apply (analog sensor, I2C read, LED) | 30 |
+| first apply (analog sensor, I2C device, LED) | 16 |
 | an unrelated node added, or its settings changed | 0 |
-| a second I2C device added | 9 (its read) |
-| that device removed | 5 (its stop) |
+| a second I2C device added | 0 (its first poll follows one interval later) |
+| that device removed | 0 |
+
+Each I2C poll then writes 9 bytes.

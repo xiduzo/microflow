@@ -10,8 +10,8 @@
 //! value.
 //!
 //! A read becomes *due* exactly when the runtime twin would read: every
-//! `sample_interval_ms` while `autoread` streams (the board's sampling
-//! interval), and on any `trigger` pulse — the runtime dispatches `trigger`
+//! `sample_interval_ms` while `autoread` is on (the runtime polls each device
+//! on its own interval too), and on any `trigger` pulse — the runtime dispatches `trigger`
 //! to `request_read` unconditionally, so a trigger is an extra manual read even
 //! while streaming. Everything is `millis()`-gated; the no-hold `SHT2x` settle
 //! wait is a two-phase request→collect state machine, never a blocking
@@ -103,11 +103,11 @@ pub(crate) fn emit(node: &FlowNode, inputs: &NodeInputs) -> Result<NodeEmission,
     collect.push(format!("if ({i} == {read_length}) {{ {value} = (double)({read_as}){acc}; }}"));
 
     // A read is due exactly when the runtime twin would read: once per
-    // sampling interval while `autoread` streams, and on any `trigger` pulse —
+    // `sample_interval_ms` while `autoread` is on, and on any `trigger` pulse —
     // the runtime dispatches `trigger` to `request_read` unconditionally, so a
     // trigger is an extra manual read even while streaming. With neither, the
     // device never reads and the value stays at its 0 default, matching the
-    // runtime where no continuous read is armed and nothing calls
+    // runtime where nothing is polled and nothing calls
     // `request_read`.
     let mut declarations = vec![format!("double {value} = 0.0;")];
     let mut loop_body = Vec::new();
@@ -180,8 +180,8 @@ pub(crate) fn emit(node: &FlowNode, inputs: &NodeInputs) -> Result<NodeEmission,
         setup.push("Wire.endTransmission();".to_string());
     }
     // Seed the sampling gate so the first read lands one interval after boot —
-    // the runtime's continuous read also delivers its first reply one sampling
-    // interval after being armed.
+    // the runtime's poll also asks for its first read one interval after the
+    // node starts.
     setup.extend(interval_seed);
 
     Ok(NodeEmission {

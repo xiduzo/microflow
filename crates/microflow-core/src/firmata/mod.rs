@@ -21,7 +21,7 @@
 //! ## Parity with `firmata-rs`
 //!
 //! The value-level decode (digital pins only updated while in an input mode,
-//! I2C parsing, the octal version formatting) follows `firmata-rs`. Where
+//! I2C parsing, the octal protocol-version formatting) follows `firmata-rs`. Where
 //! `firmata-rs` was wrong for real boards this client is not:
 //!
 //! - **Pins come from the board.** The capability and analog-mapping responses
@@ -59,6 +59,8 @@ pub const I2C_MODE_READ_CONTINUOUS: u8 = 0x02;
 pub const REPORT_FIRMWARE: u8 = 0x79;
 /// `SAMPLING_INTERVAL` sysex: sets the period (ms) of the board's main report
 /// loop — both analog reporting and continuous I2C reads stream at this rate.
+/// The runtime never sets it: it polls I2C devices itself, so the analog rate
+/// stays at the firmware's 19 ms.
 pub const SAMPLING_INTERVAL: u8 = 0x7A;
 pub const PROTOCOL_VERSION: u8 = 0xF9;
 pub const SYSEX_REALTIME: u8 = 0x7F;
@@ -584,7 +586,8 @@ impl FirmataClient {
                 let [major, minor, name @ ..] = data else {
                     return Step::Skipped;
                 };
-                self.firmware_version = format!("{major:o}.{minor:o}");
+                // Decimal, as the sketch sets them (`2.10`, not `2.12`).
+                self.firmware_version = format!("{major}.{minor}");
                 if !name.is_empty() {
                     // `printFirmwareVersion` sends the name as 7-bit (lsb, msb)
                     // pairs, like STRING_DATA (`firmata-rs` sliced the raw

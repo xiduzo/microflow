@@ -129,7 +129,7 @@ function Settings() {
       step: 1,
       label: "address (dec)",
     },
-    // On (default): the board streams reads on its sampling interval. Off: the
+    // On (default): the runtime reads every `freq` ms. Off: the
     // bus stays quiet until the `trigger` handle fires a one-shot read — see
     // `autoread` in microflow-core nodes/i2c_device/runtime.rs.
     autoread: {
@@ -159,17 +159,17 @@ function Settings() {
           options: I2C_OUTPUT_OPTIONS,
           label: "output format",
         },
-        // The runtime maps this to the board's Firmata sampling interval, which
-        // is the rate at which it streams continuous I2C reads back (no polling);
-        // see `initialize` in microflow-core nodes/i2c_device/runtime.rs. Global to the board.
+        // The runtime reads this node's register once every `freq` ms, on its
+        // own timer: each node keeps its own rate (see `board_wiring` in
+        // microflow-core nodes/i2c_device/runtime.rs).
         freq: {
           value: data.freq,
           min: 20,
           max: 5000,
           step: 10,
           label: "stream interval (ms)",
-          // Only the streaming path uses the sampling interval; when reads are
-          // trigger-driven there is nothing to pace. Default (absent key) = on.
+          // Only auto-read uses the interval; when reads are trigger-driven
+          // there is nothing to pace. Default (absent key) = on.
           disabled: !(data.autoread ?? true),
         },
       },

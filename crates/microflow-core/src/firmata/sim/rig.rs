@@ -79,6 +79,8 @@ pub struct SimRig {
     pub board: SimBoard,
     pub runtime: FlowRuntime,
     now_ms: u64,
+    /// When the board's sampling loop last ran, for [`run`](Self::run).
+    last_sample_ms: u64,
     timers: Vec<Timer>,
     events: Vec<ComponentEvent>,
     diagnostics: Vec<NodeDiagnostic>,
@@ -113,6 +115,7 @@ impl SimRig {
             board,
             runtime,
             now_ms: 0,
+            last_sample_ms: 0,
             timers: Vec::new(),
             events: Vec::new(),
             diagnostics: Vec::new(),
@@ -183,6 +186,25 @@ impl SimRig {
         }
         self.now_ms = until;
         self.runtime.set_now(self.now_ms as f64);
+    }
+
+    /// Let `ms` of time pass on both sides: the board runs its sampling loop
+    /// every sampling interval it holds at that moment (analog reports,
+    /// continuous I2C reads), and every wakeup falls due in order, as on real
+    /// hardware where the two clocks run side by side.
+    pub fn run(&mut self, ms: u64) {
+        let until = self.now_ms + ms;
+        loop {
+            let interval = u64::from(self.board.sampling_interval_ms().max(1));
+            let next_sample = (self.last_sample_ms + interval).max(self.now_ms);
+            if next_sample > until {
+                break;
+            }
+            self.advance(next_sample - self.now_ms);
+            self.last_sample_ms = next_sample;
+            self.sample();
+        }
+        self.advance(until - self.now_ms);
     }
 
     /// Feed everything the board has sent to the runtime, applying each turn,

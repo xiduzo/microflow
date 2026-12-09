@@ -87,9 +87,9 @@ I2C fills the gap for **multi-byte, register-addressed peripherals** that can't 
 │  │ I2cDevice (Rust component)                                    │    │
 │  │                                                               │    │
 │  │  initialize():                                                │    │
-│  │    1. BoardCommand::Sysex { I2C_CONFIG }                      │    │
-│  │    2. If register write needed: BoardCommand::Sysex { I2C_REQ │    │
-│  │    3. Start polling: BoardCommand::Sysex { I2C_REQUEST read } │    │
+│  │    1. Device power-on writes (I2C_REQUEST write)              │    │
+│  │  runtime, every `freq` ms (I2C_CONFIG sent centrally first):  │    │
+│  │    2. I2C_REQUEST read-once of the register                   │    │
 │  │                                                               │    │
 │  │  call_method("i2c_reply", data):                              │    │
 │  │    1. Parse reply bytes                                       │    │
@@ -265,8 +265,8 @@ struct I2cDevice {
    - Send a one-shot `BoardCommand::I2cRead { address, size }`
 
 5. **`destroy()`**
-   - Send `BoardCommand::I2cStopReading { address }` to stop continuous reads
-   - Release board handle
+   - Nothing to send: the runtime cancels the node's poll timer when the node
+     leaves the flow
 
 ### Reader Thread Changes
 
@@ -340,9 +340,11 @@ i2c_listeners: Arc<Mutex<HashMap<u8, Vec<Arc<str>>>>>,
 
 I2C reads are request/response — the host must explicitly ask for data. Two approaches:
 
-**Continuous read mode (chosen):** Firmata supports `I2C_MODE_READ_CONTINUOUSLY` (mode bits `0b10`). After one `i2c_read()` call, the board automatically sends replies at the Firmata sampling interval (~19ms). This is efficient and requires no polling timer on the Rust side.
+**Read-once polling, per device (chosen, [ADR-0057](adr/0057-each-i2c-device-is-polled-at-its-own-rate.md)):** with `autoread` on, the node's `board_wiring()` returns an `I2cPoll` (its read and its `freq` interval). The runtime owns one engine-clock timer per polling node (`_i2c_poll`) and sends a read-once `I2C_REQUEST` (mode bits `0b01`, with the register) on every tick. The first read is one interval after the node starts.
 
-The component sends a single `I2cRead` during `initialize()`, and the reader thread continuously receives `I2CReply` messages. On `destroy()`, it sends `I2cStopReading` to stop the continuous reads.
+Firmata's continuous reads (mode bits `0b10`) are not used: they all run on the board's single sampling interval, which also paces every analog report, so one slow device would slow every analog input. The runtime never writes `SAMPLING_INTERVAL`; the analog rate stays at the firmware's 19 ms, and each device keeps its own rate.
+
+A device that does not answer is polled once a second instead of at its interval after 8 empty replies in a row, and goes back to its interval on its first full reply (`runtime/i2c_throttle.rs`).
 
 For one-shot reads (triggered by the "trigger" handle), the component sends a standard `I2cRead` which uses read-once mode.
 
@@ -423,7 +425,7 @@ When a preset is selected, address/register/readLength/output are auto-populated
 | `crates/microflow-core/src/nodes/mod.rs` | Add `pub(crate) mod i2c_device;` |
 | `crates/microflow-core/src/runtime/registry.rs` | Register `"I2cDevice"` as a hardware component |
 | `crates/microflow-core/src/runtime/wiring.rs` | `ListenerWiring::I2cAddress { address, register }` so a node registers its bus listener |
-| `crates/microflow-core/src/runtime/mod.rs` | Central I2C reply demux by register (`drain_i2c_replies`) + continuous-read arming; deliver replies via the typed `on_i2c_reply` callback |
+| `crates/microflow-core/src/runtime/mod.rs` | Central I2C reply demux by register (`drain_i2c_replies`) + the per-node poll timers (`poll_i2c`); deliver replies via the typed `on_i2c_reply` callback |
 
 ### Files to Create
 
@@ -461,7 +463,7 @@ The **Startup init** column is what the runtime writes once, before the first re
 
 ### Startup sequences
 
-Many I2C sensors power up in a dormant state — asleep, in single-shot mode, or at a reset value — and return a constant (usually `0`) until they are configured. The runtime writes a small, per-device **startup sequence** once in `initialize()` before arming the continuous read, so the very first reply already carries live data. These live in one place — `crates/microflow-core/src/config/i2c_device.rs::device_init_writes` — and are shared by both the live runtime and the Arduino codegen so an exported sketch behaves identically.
+Many I2C sensors power up in a dormant state — asleep, in single-shot mode, or at a reset value — and return a constant (usually `0`) until they are configured. The runtime writes a small, per-device **startup sequence** once in `initialize()`, one interval before the first poll, so the very first reply already carries live data. These live in one place — `crates/microflow-core/src/config/i2c_device.rs::device_init_writes` — and are shared by both the live runtime and the Arduino codegen so an exported sketch behaves identically.
 
 | Device | What the startup write does |
 |--------|-----------------------------|
@@ -500,7 +502,7 @@ Many I2C sensors power up in a dormant state — asleep, in single-shot mode, or
 
 7. **No I2C bus scanning** — Firmata doesn't support I2C bus scanning. The user must know the device address. Presets help with this.
 
-8. **Initialization order** — Some I2C devices require a specific startup sequence (write config registers before reading). This is handled by the per-device `device_init_writes` table (see [Startup sequences](#startup-sequences)): the runtime replays it once in `initialize()` before arming the read, and the same table drives the Arduino codegen. The model is a flat list of `[register, value…]` writes with **no inter-write delay**, so a device whose bring-up needs timed, stateful, or read-modify-write steps — notably the **VL53L0X**, which wants ST's tuning-blob + calibration sequence — cannot be expressed here and needs a dedicated driver instead.
+8. **Initialization order** — Some I2C devices require a specific startup sequence (write config registers before reading). This is handled by the per-device `device_init_writes` table (see [Startup sequences](#startup-sequences)): the runtime replays it once in `initialize()` before the first poll, and the same table drives the Arduino codegen. The model is a flat list of `[register, value…]` writes with **no inter-write delay**, so a device whose bring-up needs timed, stateful, or read-modify-write steps — notably the **VL53L0X**, which wants ST's tuning-blob + calibration sequence — cannot be expressed here and needs a dedicated driver instead.
 
 ---
 

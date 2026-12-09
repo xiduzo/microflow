@@ -189,6 +189,10 @@ pub struct SimBoard {
     sampling_interval_ms: u32,
     /// How many bytes the host has written to the board.
     bytes_received: usize,
+    /// Analog reports sent by the sampling loop, per channel.
+    analog_reports_sent: [usize; 16],
+    /// I2C reads served (`readAndReportData` runs), per address.
+    i2c_reads_served: BTreeMap<u8, usize>,
     i2c_enabled: bool,
     i2c_read_delay_us: u32,
     i2c_devices: BTreeMap<u8, SimI2cDevice>,
@@ -230,6 +234,8 @@ impl SimBoard {
             report_analog: vec![false; 16],
             sampling_interval_ms: 19,
             bytes_received: 0,
+            analog_reports_sent: [0; 16],
+            i2c_reads_served: BTreeMap::new(),
             i2c_enabled: false,
             i2c_read_delay_us: 0,
             i2c_devices: BTreeMap::new(),
@@ -336,6 +342,7 @@ impl SimBoard {
             if let (Some(channel), Some(MODE_ANALOG)) = (p.caps.analog_channel, p.mode) {
                 if self.report_analog[channel as usize] {
                     let value = p.analog_in;
+                    self.analog_reports_sent[channel as usize] += 1;
                     self.send_analog(channel, value);
                 }
             }
@@ -443,6 +450,19 @@ impl SimBoard {
     #[must_use]
     pub fn i2c_read_delay_us(&self) -> u32 {
         self.i2c_read_delay_us
+    }
+
+    /// How many analog reports the sampling loop has sent for `channel`.
+    #[must_use]
+    pub fn analog_reports(&self, channel: u8) -> usize {
+        self.analog_reports_sent.get(channel as usize).copied().unwrap_or(0)
+    }
+
+    /// How many I2C reads of `address` the board has run (read-once requests
+    /// and continuous queries alike), answered or not.
+    #[must_use]
+    pub fn i2c_reads(&self, address: u8) -> usize {
+        self.i2c_reads_served.get(&address).copied().unwrap_or(0)
     }
 
     /// The continuous reads the board is streaming, in query order.
@@ -864,6 +884,7 @@ impl SimBoard {
 
     /// `readAndReportData`.
     fn read_and_report(&mut self, address: u8, register: Option<u8>, length: usize) {
+        *self.i2c_reads_served.entry(address).or_default() += 1;
         let available = match self.i2c_devices.get_mut(&address) {
             Some(device) if !device.is_nacking() => device.read(register, length.min(WIRE_BUFFER)),
             _ => Vec::new(),

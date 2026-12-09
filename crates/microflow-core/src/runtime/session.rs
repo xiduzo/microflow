@@ -148,10 +148,10 @@ impl FlowRuntime {
         }
 
         // 3. Replay the board setup against an empty board: nothing reports and
-        //    nothing streams, so every enable and every continuous read is sent
-        //    and no I2C stop is (a stop would only clear a query the board no
-        //    longer has). Same two phases as `update_flow`, so modes are still
-        //    set before reporting is switched on.
+        //    the bus is unconfigured, so every enable and the bus config are
+        //    sent, and every poll starts its cadence over. Same two phases as
+        //    `update_flow`, so modes are still set before reporting is switched
+        //    on.
         let (_, desired) = reconcile::gather_wiring(
             self.components
                 .iter()
@@ -179,6 +179,7 @@ impl FlowRuntime {
             }
         }
         plan.encode_arm(&mut BufferBoardWriter::new(&mut self.client, out));
+        self.start_and_stop_polls(&plan, reqs);
     }
 
     /// Once the board has been quiet for [`RESET_STORM_QUIET_MS`], restore the

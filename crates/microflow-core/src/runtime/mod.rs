@@ -62,7 +62,7 @@ pub use subscriptions::{
 };
 pub use turn_budget::TURN_BUDGET;
 pub use value::{ComponentEvent, ComponentValue, PinConfig};
-pub use wiring::{BoardWiring, I2cContinuousRead, ListenerWiring, SubscriberWiring};
+pub use wiring::{BoardWiring, I2cPoll, I2cRead, ListenerWiring, SubscriberWiring};
 
 #[cfg(feature = "cloud")]
 pub use error::MqttError;
@@ -74,6 +74,11 @@ use health::NodeHealth;
 use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// The engine-clock timer a polled I2C read runs on, on the id of the node it
+/// is polled for (see `reconcile` and `i2c_throttle`). Handled by the runtime,
+/// never dispatched to the node.
+const I2C_POLL_METHOD: &str = "_i2c_poll";
 
 /// Reserved runtime handle names — the `source_handle`s the executor treats as
 /// plumbing rather than edge **Port**s. All are [`INTERNAL_PREFIX`]-prefixed
@@ -151,12 +156,14 @@ pub struct FlowRuntime {
     /// Pins currently reporting, with their analog/digital kind. The
     /// reconciliation target diffed on each `update_flow`.
     report_set: HashMap<u8, bool>,
-    /// The bus config, sampling interval and continuous reads on the board —
-    /// what each `update_flow` diffs its plan against.
+    /// The bus config on the board and the I2C reads being polled — what each
+    /// `update_flow` diffs its plan against.
     bus: reconcile::AppliedBus,
-    /// Continuous reads stopped because nothing answers them (see
+    /// Polled reads slowed to a probe because nothing answers them (see
     /// `i2c_throttle`).
     no_ack: i2c_throttle::NoAckThrottle,
+    /// Engine-clock time each node's poll started its cadence at, by node id.
+    poll_origin: HashMap<String, f64>,
     /// Shared emit queue every component pushes into; drained per turn.
     sink: EventSink,
     /// Flow version, bumped on every `update_flow`; stamps inbound events so
@@ -224,6 +231,7 @@ impl FlowRuntime {
             report_set: HashMap::new(),
             bus: reconcile::AppliedBus::default(),
             no_ack: i2c_throttle::NoAckThrottle::default(),
+            poll_origin: HashMap::new(),
             sink: EventSink::default(),
             current_sequence: 0,
             now_ms: 0.0,
@@ -366,30 +374,28 @@ impl FlowRuntime {
 
         // 4. Recompute the wiring tables + the desired board config from every
         //    active component, in one walk. The listener tables are runtime
-        //    routing state; the board-wide votes (sampling interval, I2C
-        //    read-delay, continuous reads) become the `DesiredBoard` the central
-        //    reconcile planner reconciles.
-        let (tables, mut desired) = reconcile::gather_wiring(
+        //    routing state; the board-wide votes (I2C read-delay) and the reads
+        //    each node polls become the `DesiredBoard` the central reconcile
+        //    planner reconciles.
+        let (tables, desired) = reconcile::gather_wiring(
             self.components
                 .iter()
                 .map(|(id, c)| (id.as_str(), c.listener_wiring(), c.board_wiring())),
         );
-        // A read the no-ACK throttle stopped stays off the board (it is probed
-        // instead) for as long as the flow still wants it.
-        self.no_ack.settle(&mut desired.i2c_reads);
+        // A throttled read stays throttled for as long as the flow polls it.
+        self.no_ack.settle(desired.i2c_polls.values().map(|p| &p.read));
 
         // 5. Plan the board reconcile as a pure value — the reporting diff (analog
         //    per channel, digital per 8-pin PORT) and, against what the board
-        //    already holds (`self.bus`), the bus config, the sampling interval
-        //    and the continuous reads. Every protocol quirk lives in
-        //    `reconcile::plan_board`, not here. An update that changes nothing
-        //    about the board plans nothing and writes nothing.
+        //    already holds (`self.bus`), the bus config and the polls. Every
+        //    protocol quirk lives in `reconcile::plan_board`, not here. An
+        //    update that changes nothing about the board plans nothing and
+        //    writes nothing.
         let plan = reconcile::plan_board(&self.report_set, &self.bus, &desired);
         self.bus = self.bus.after(&desired);
 
         // 5a. Setup phase — emit BEFORE per-node initialize so reporting is off,
-        //     and the bus config and sampling interval are live, before any
-        //     device's power-on writes. Reporting is switched on in the arm
+        //     and the bus config is live, before any device's power-on writes. Reporting is switched on in the arm
         //     phase. (The runtime is rebuilt fresh on each board (re)connect and
         //     forgets the bus on a board reset, so both write everything again.)
         plan.encode_setup(&mut BufferBoardWriter::new(&mut self.client, &mut out));
@@ -410,17 +416,12 @@ impl FlowRuntime {
             self.start_node(id, &mut out, &mut reqs);
         }
 
-        // 6b. Arm phase — emit AFTER per-node initialize so each device is
-        //     configured (its `device_init_writes`) before its continuous read
-        //     starts. The plan stops the queries of each address whose reads
-        //     changed, then starts that address's desired reads; see
-        //     `reconcile::plan_board` for why the stop count per address must be
-        //     exact (StandardFirmata clears the lone remaining query regardless
-        //     of address, so an extra stop would drop a sibling device).
+        // 6b. Arm phase — emit AFTER per-node initialize so each input pin is
+        //     in its mode before it reports. Then the polls that started get
+        //     their timers (the first read one interval away, after each
+        //     device's `device_init_writes`) and the ones that ended lose them.
         plan.encode_arm(&mut BufferBoardWriter::new(&mut self.client, &mut out));
-        // A rebuilt node lost its timers: the probes of the reads still
-        // stopped are asked for again.
-        self.schedule_i2c_probes(&mut reqs);
+        self.start_and_stop_polls(&plan, &mut reqs);
 
         // 7. Rebuild edges, then drain any init-time emissions. A rejected input
         //    that no edge feeds any more stops being reported — removing the
@@ -474,7 +475,7 @@ impl FlowRuntime {
             self.resume_after_reset_storm(&mut out, &mut reqs);
         }
         self.detect_pin_changes();
-        self.drain_i2c_replies(&mut out, &mut reqs);
+        self.drain_i2c_replies(&mut reqs);
         self.drain_firmata_strings();
         self.finish("feed_bytes", out, reqs)
     }
@@ -503,9 +504,9 @@ impl FlowRuntime {
             .map_or_else(ComponentValue::default, |c| c.value());
         let mut out = Vec::new();
         let mut reqs = ScheduleRequests::default();
-        if method == i2c_throttle::PROBE_METHOD {
+        if method == I2C_POLL_METHOD {
             // The runtime's own timer, on the node's id: never the node's.
-            self.probe_stopped_i2c_reads(node_id, &mut out, &mut reqs);
+            self.poll_i2c(node_id, &mut out, &mut reqs);
         } else if method.starts_with(reserved_handles::INTERNAL_PREFIX) {
             // Every timer a node arms is an internal method, and an internal
             // event stamped with the live sequence goes straight to its node:
@@ -691,8 +692,8 @@ impl FlowRuntime {
     }
 
     /// Drain decoded I2C replies into seq-stamped `_i2c_reply` events, and
-    /// judge each against the read it answers (see `i2c_throttle`).
-    fn drain_i2c_replies(&mut self, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
+    /// judge each against the polled read it answers (see `i2c_throttle`).
+    fn drain_i2c_replies(&mut self, reqs: &mut ScheduleRequests) {
         if self.client.i2c_data.is_empty() {
             return;
         }
@@ -700,10 +701,23 @@ impl FlowRuntime {
         for reply in replies {
             let address = reply.address as u8;
             let register = reply.register as u8;
-            match self.no_ack.reply(&self.bus.i2c_reads, address, register, reply.data.len()) {
+            let polled = self.bus.i2c_polls.values().map(|p| &p.read);
+            match self.no_ack.reply(polled, address, register, reply.data.len()) {
                 i2c_throttle::Verdict::Nothing => {}
-                i2c_throttle::Verdict::Throttle(read) => self.stop_unanswered_read(read, out, reqs),
-                i2c_throttle::Verdict::Resume(read) => self.resume_answered_read(read, out, reqs),
+                i2c_throttle::Verdict::Throttle(read) => {
+                    log::warn!(
+                        "I2C 0x{:02X} register 0x{:02X}: no answer to {} reads in a row; asking once every {} ms until it answers",
+                        read.address,
+                        read.register,
+                        i2c_throttle::NO_ACK_LIMIT,
+                        i2c_throttle::PROBE_INTERVAL_MS,
+                    );
+                    self.reschedule_polls_of(read, reqs);
+                }
+                i2c_throttle::Verdict::Resume(read) => {
+                    log::info!("I2C 0x{:02X} register 0x{:02X} answers again; polling it at its interval", read.address, read.register);
+                    self.reschedule_polls_of(read, reqs);
+                }
             }
             let Some(listeners) = self.i2c_listeners.get(&address) else { continue };
             let data: Vec<ComponentValue> = reply
@@ -711,9 +725,9 @@ impl FlowRuntime {
                 .iter()
                 .map(|&b| ComponentValue::Number(f64::from(b)))
                 .collect();
-            // Demux by register: the reply frame carries the register the board
-            // re-wrote for this continuous read, so a node only receives replies
-            // for the register it streams — two nodes on one address reading
+            // Demux by register: the reply frame carries the register the read
+            // asked for, so a node only receives replies for the register it
+            // reads — two nodes on one address reading
             // different registers (MPU6050 accel 0x3B + gyro 0x43, SHT2x temp 0xF3
             // + humidity 0xF5) no longer clobber each other's value. Fallback: if
             // NO listener on this address matches the register, deliver to all of
@@ -736,97 +750,58 @@ impl FlowRuntime {
         }
     }
 
-    /// The node that listens to `read`, which its probe timer runs on.
-    fn i2c_listener_of(&self, read: I2cContinuousRead) -> Option<Arc<str>> {
-        let listeners = self.i2c_listeners.get(&read.address)?;
-        listeners.iter().find(|(register, _)| *register == read.register).map(|(_, id)| Arc::clone(id))
+    /// Start the timers of the polls the plan started, each on its own
+    /// cadence from now, and cancel the timers of the polls it stopped.
+    fn start_and_stop_polls(&mut self, plan: &reconcile::BoardPlan, reqs: &mut ScheduleRequests) {
+        for id in &plan.i2c_polls_stopped {
+            self.poll_origin.remove(id);
+            reqs.timers.push(TimerRequest::Cancel { node_id: id.clone(), method: I2C_POLL_METHOD.to_string() });
+        }
+        for (id, poll) in &plan.i2c_polls_started {
+            self.poll_origin.insert(id.clone(), self.now_ms);
+            self.schedule_poll(id, *poll, reqs);
+        }
     }
 
-    /// Nothing answers `read`: take it off the board and probe it instead.
-    /// The firmware can only stop an address's first query, so the address's
-    /// queries are all stopped and the others armed again.
-    fn stop_unanswered_read(&mut self, read: I2cContinuousRead, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
-        log::warn!(
-            "I2C 0x{:02X} register 0x{:02X}: no answer to {} reads in a row; stopping the stream and asking once every {} ms until it answers",
-            read.address,
-            read.register,
-            i2c_throttle::NO_ACK_LIMIT,
-            i2c_throttle::PROBE_INTERVAL_MS,
-        );
-        let address = i32::from(read.address);
-        let armed = self.bus.i2c_reads.iter().filter(|r| r.address == read.address).count();
-        for _ in 0..armed {
-            out.extend_from_slice(&self.client.encode_i2c_stop_reading(address));
-        }
-        if let Some(at) = self.bus.i2c_reads.iter().position(|r| *r == read) {
-            self.bus.i2c_reads.remove(at);
-        }
-        for kept in self.bus.i2c_reads.iter().filter(|r| r.address == read.address) {
-            out.extend_from_slice(&self.client.encode_i2c_read_continuous(
-                address,
-                i32::from(kept.register),
-                i32::from(kept.length),
-            ));
-        }
-        self.schedule_i2c_probes(reqs);
+    /// Ask for `node_id`'s next poll: on its own cadence (engine clock, no
+    /// drift), or a probe interval away while nothing answers its read.
+    fn schedule_poll(&self, node_id: &str, poll: I2cPoll, reqs: &mut ScheduleRequests) {
+        let delay_ms = if self.no_ack.is_throttled(poll.read) {
+            i2c_throttle::PROBE_INTERVAL_MS
+        } else {
+            let origin = self.poll_origin.get(node_id).copied().unwrap_or(self.now_ms);
+            context::periodic_delay_ms(origin, self.now_ms, u64::from(poll.interval_ms))
+        };
+        reqs.timers.push(TimerRequest::Schedule {
+            node_id: node_id.to_string(),
+            method: I2C_POLL_METHOD.to_string(),
+            delay_ms,
+        });
     }
 
-    /// A stopped read was answered in full: arm its stream again.
-    fn resume_answered_read(&mut self, read: I2cContinuousRead, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
-        log::info!("I2C 0x{:02X} register 0x{:02X} answers again; streaming it", read.address, read.register);
-        out.extend_from_slice(&self.client.encode_i2c_read_continuous(
-            i32::from(read.address),
-            i32::from(read.register),
-            i32::from(read.length),
+    /// `node_id`'s poll is due: ask the board for its read once, and for the
+    /// next one. A timer that outlived its poll asks nothing.
+    fn poll_i2c(&mut self, node_id: &str, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
+        let Some(&poll) = self.bus.i2c_polls.get(node_id) else { return };
+        out.extend_from_slice(&self.client.encode_i2c_read_register(
+            i32::from(poll.read.address),
+            i32::from(poll.read.register),
+            i32::from(poll.read.length),
         ));
-        self.bus.i2c_reads.push(read);
-        self.bus.i2c_reads.sort_unstable_by_key(|r| (r.address, r.register, r.length));
-        if let Some(node) = self.i2c_listener_of(read) {
-            let still_probing =
-                self.no_ack.throttled().iter().any(|r| self.i2c_listener_of(*r).as_deref() == Some(&*node));
-            if !still_probing {
-                reqs.timers.push(TimerRequest::Cancel {
-                    node_id: node.to_string(),
-                    method: i2c_throttle::PROBE_METHOD.to_string(),
-                });
-            }
-        }
+        self.schedule_poll(node_id, poll, reqs);
     }
 
-    /// (Re)arm the probe timer of every stopped read, on its listening node.
-    fn schedule_i2c_probes(&mut self, reqs: &mut ScheduleRequests) {
-        for read in self.no_ack.throttled() {
-            if let Some(node) = self.i2c_listener_of(*read) {
-                reqs.timers.push(TimerRequest::Schedule {
-                    node_id: node.to_string(),
-                    method: i2c_throttle::PROBE_METHOD.to_string(),
-                    delay_ms: i2c_throttle::PROBE_INTERVAL_MS,
-                });
+    /// `read` was throttled or answered again: every node polling it is put on
+    /// its new pace now. A resumed read starts its cadence over.
+    fn reschedule_polls_of(&mut self, read: I2cRead, reqs: &mut ScheduleRequests) {
+        let resumed = !self.no_ack.is_throttled(read);
+        let polls: Vec<(String, I2cPoll)> =
+            self.bus.i2c_polls.iter().filter(|(_, p)| p.read == read).map(|(id, p)| (id.clone(), *p)).collect();
+        for (id, poll) in polls {
+            if resumed {
+                self.poll_origin.insert(id.clone(), self.now_ms);
             }
-        }
-    }
-
-    /// The probe timer of `node_id` fired: ask once for each of its stopped
-    /// reads, and come back in a second while any is still stopped.
-    fn probe_stopped_i2c_reads(&mut self, node_id: &str, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
-        let mut probing = false;
-        for read in self.no_ack.throttled() {
-            if self.i2c_listener_of(*read).as_deref() != Some(node_id) {
-                continue;
-            }
-            probing = true;
-            out.extend_from_slice(&self.client.encode_i2c_read_register(
-                i32::from(read.address),
-                i32::from(read.register),
-                i32::from(read.length),
-            ));
-        }
-        if probing {
-            reqs.timers.push(TimerRequest::Schedule {
-                node_id: node_id.to_string(),
-                method: i2c_throttle::PROBE_METHOD.to_string(),
-                delay_ms: i2c_throttle::PROBE_INTERVAL_MS,
-            });
+            self.schedule_poll(&id, poll, reqs);
         }
     }
 
@@ -1598,15 +1573,12 @@ mod tests {
         assert!(contains(&effects.outbound_bytes, &led_on), "sensor>0 should light the led via the gate");
     }
 
-    /// Regression: adding a second I2C device must NOT drop the first. Each node
-    /// used to arm its own continuous read in `initialize` behind a preceding
-    /// `stop_reading`, but `StandardFirmata` clears the lone remaining query
-    /// regardless of address — so the second node's stop wiped the first and only
-    /// the latest sensor streamed. Arming is centralized and diffed per address:
-    /// the second flow arms the new device and does not touch the first one's
-    /// stream.
+    /// Adding a second I2C device leaves the first one polling: the new node's
+    /// timer starts, the first one's is not touched, and nothing is written to
+    /// the board (each first read is one interval away). Removing a device
+    /// cancels its timer and leaves the other.
     #[test]
-    fn adding_second_i2c_device_keeps_the_first_armed() {
+    fn adding_a_second_i2c_device_leaves_the_first_polling() {
         use serde_json::json;
         let mut rt = FlowRuntime::new();
         rt.seed_digital_pins(20);
@@ -1614,34 +1586,40 @@ mod tests {
         let sht = node(
             "sht",
             "I2cDevice",
-            json!({ "device": "custom", "address": 64, "register": 0, "readLength": 2 }),
+            json!({ "device": "custom", "address": 64, "register": 0, "readLength": 2, "freq": 100 }),
         );
         let tcs = node(
             "tcs",
             "I2cDevice",
-            json!({ "device": "custom", "address": 41, "register": 180, "readLength": 8 }),
+            json!({ "device": "custom", "address": 41, "register": 180, "readLength": 8, "freq": 250 }),
         );
+        let polls = |effects: &Effects| -> Vec<(String, u64)> {
+            effects
+                .wakeups
+                .iter()
+                .filter(|w| w.method == I2C_POLL_METHOD)
+                .map(|w| (w.node_id.clone(), w.delay_ms))
+                .collect()
+        };
 
-        // First flow: only the SHT (0x40) is armed.
         let first = rt.update_flow(FlowUpdate { nodes: vec![sht.clone()], edges: vec![] });
-        let client = FirmataClient::new();
-        let read_sht = client.encode_i2c_read_continuous(0x40, 0x00, 2);
-        assert!(
-            contains(&first.outbound_bytes, &read_sht),
-            "first flow must arm the SHT continuous read, got: {:02X?}",
-            first.outbound_bytes
-        );
+        assert_eq!(polls(&first), vec![("sht".to_string(), 100)]);
+        assert!(!contains(&first.outbound_bytes, &[0xF0, 0x76]), "no read before the first poll");
 
-        // Second flow ADDS the TCS (0x29): it is armed, and nothing is sent
-        // that could stop the SHT's read — no stop for any address.
-        let second = rt.update_flow(FlowUpdate { nodes: vec![sht.clone(), tcs.clone()], edges: vec![] });
-        let read_tcs = client.encode_i2c_read_continuous(0x29, 0xB4, 8);
-        assert_eq!(second.outbound_bytes, read_tcs, "only the new device's read is written");
-        assert_eq!(rt.bus.i2c_reads.len(), 2, "both reads are on the board");
+        let second = rt.update_flow(FlowUpdate { nodes: vec![sht.clone(), tcs], edges: vec![] });
+        assert_eq!(polls(&second), vec![("tcs".to_string(), 250)], "each at its own interval");
+        assert!(second.outbound_bytes.is_empty() && second.cancellations.is_empty());
+        assert_eq!(rt.bus.i2c_polls.len(), 2);
 
-        // Removing the TCS stops it — once, by its address — and leaves the SHT.
         let third = rt.update_flow(FlowUpdate { nodes: vec![sht], edges: vec![] });
-        assert_eq!(third.outbound_bytes, client.encode_i2c_stop_reading(0x29));
+        assert!(third.outbound_bytes.is_empty(), "{:?}", third.outbound_bytes);
+        assert_eq!(third.cancellations.len(), 1, "the TCS's timer, and only it");
+        assert_eq!(rt.bus.i2c_polls.keys().collect::<Vec<_>>(), vec!["sht"]);
+
+        // The SHT's poll asks for its register once, and for the next poll.
+        let polled = rt.wake("sht", I2C_POLL_METHOD);
+        assert_eq!(polled.outbound_bytes, FirmataClient::new().encode_i2c_read_register(0x40, 0, 2));
+        assert_eq!(polls(&polled), vec![("sht".to_string(), 100)]);
     }
 
     /// A 20-pin board with `A0`–`A5` on pins 14–19.
@@ -1653,8 +1631,8 @@ mod tests {
     }
 
     /// An update that changes nothing about the board — a node moved, an
-    /// unrelated node edited — writes nothing: the I2C stream is not stopped and
-    /// re-armed, and the bus config and sampling interval are not sent again.
+    /// unrelated node edited — writes nothing and leaves the poll's cadence
+    /// alone: the bus config is not sent again and no timer restarts.
     #[test]
     fn an_update_that_leaves_the_board_alone_writes_nothing() {
         use serde_json::json;
@@ -1669,35 +1647,39 @@ mod tests {
             edges: vec![],
         };
         let first = rt.update_flow(flow(500));
-        assert!(contains(&first.outbound_bytes, &[0xF0, 0x78]) && contains(&first.outbound_bytes, &[0xF0, 0x7A]));
+        assert!(contains(&first.outbound_bytes, &[0xF0, 0x78]));
         assert!(rt.update_flow(flow(500)).outbound_bytes.is_empty(), "the same flow again");
-        assert!(rt.update_flow(flow(700)).outbound_bytes.is_empty(), "an unrelated node's setting changed");
+        let edited = rt.update_flow(flow(700));
+        assert!(edited.outbound_bytes.is_empty(), "an unrelated node's setting changed");
+        assert!(!edited.wakeups.iter().any(|w| w.node_id == "dev"), "the poll keeps its cadence");
     }
 
-    /// When the last node that voted on the sampling interval leaves, the board
-    /// goes back to the firmware's default: a flow's analog rate must not
-    /// depend on the I2C nodes it used to hold.
+    /// An I2C device never touches the board's sampling interval, whatever
+    /// its rate: the interval paces every analog report, and stays at the
+    /// firmware's 19 ms.
     #[test]
-    fn the_sampling_interval_goes_back_to_the_default_when_its_last_voter_leaves() {
+    fn no_i2c_device_moves_the_sampling_interval() {
         use serde_json::json;
         let mut rt = FlowRuntime::new();
         seed_uno(&mut rt);
         let pot = node("pot", "Sensor", json!({ "pin": "A0" }));
-        let dev = node("dev", "I2cDevice", json!({ "address": 0x42, "register": 0, "readLength": 2, "freq": 100 }));
-        rt.update_flow(FlowUpdate { nodes: vec![pot.clone(), dev], edges: vec![] });
-        let after = rt.update_flow(FlowUpdate { nodes: vec![pot], edges: vec![] });
-        let default = FirmataClient::new().encode_sampling_interval(reconcile::DEFAULT_SAMPLING_INTERVAL_MS);
-        assert!(contains(&after.outbound_bytes, &default), "{:02X?}", after.outbound_bytes);
+        let slow = node("slow", "I2cDevice", json!({ "address": 0x42, "register": 0, "readLength": 2, "freq": 500 }));
+        let fast = node("fast", "I2cDevice", json!({ "address": 0x68, "register": 0x3B, "readLength": 6, "freq": 10 }));
+        let mut written = rt.update_flow(FlowUpdate { nodes: vec![pot.clone(), slow, fast], edges: vec![] }).outbound_bytes;
+        written.extend(rt.wake("slow", I2C_POLL_METHOD).outbound_bytes);
+        written.extend(rt.wake("fast", I2C_POLL_METHOD).outbound_bytes);
+        written.extend(rt.update_flow(FlowUpdate { nodes: vec![pot], edges: vec![] }).outbound_bytes);
+        assert!(!contains(&written, &[0xF0, 0x7A]), "no SAMPLING_INTERVAL: {written:02X?}");
     }
 
     /// The recorded no-ACK traffic of a real board, replayed: after
-    /// `NO_ACK_LIMIT` unanswered reads the stream is stopped and probed once a
-    /// second, and the first full reply arms it again. The node's badge is
-    /// raised once and cleared once, as without the throttle.
+    /// `NO_ACK_LIMIT` unanswered polls the read is asked for once a second,
+    /// and the first full reply puts it back on its interval. The node's badge
+    /// is raised once and cleared once, as without the throttle.
     #[test]
-    fn a_continuous_read_nothing_answers_is_stopped_probed_and_resumed() {
+    fn a_polled_read_nothing_answers_is_slowed_to_a_probe_and_resumed() {
         use crate::firmata::fixtures::nano_i2c_no_ack_interval;
-        use i2c_throttle::{NO_ACK_LIMIT, PROBE_INTERVAL_MS, PROBE_METHOD};
+        use i2c_throttle::{NO_ACK_LIMIT, PROBE_INTERVAL_MS};
         use serde_json::json;
         let mut rt = FlowRuntime::new();
         seed_uno(&mut rt);
@@ -1707,54 +1689,57 @@ mod tests {
             json!({ "address": 0x42, "register": 0, "readLength": 2, "output": "raw", "freq": 100 }),
         );
         rt.update_flow(FlowUpdate { nodes: vec![dev.clone()], edges: vec![] });
-        let client = FirmataClient::new();
-        let (stop, arm, probe) = (
-            client.encode_i2c_stop_reading(0x42),
-            client.encode_i2c_read_continuous(0x42, 0, 2),
-            client.encode_i2c_read_register(0x42, 0, 2),
-        );
+        let read = FirmataClient::new().encode_i2c_read_register(0x42, 0, 2);
+        let next_poll = |effects: &Effects| {
+            effects.wakeups.iter().find(|w| w.method == I2C_POLL_METHOD).map(|w| (w.node_id.clone(), w.delay_ms))
+        };
 
-        // The board's error traffic, one sampling interval at a time.
+        // Each poll asks once; the board answers with its error traffic.
         let no_ack = nano_i2c_no_ack_interval();
         let mut raised = 0;
-        for interval in 1..=NO_ACK_LIMIT {
-            let effects = rt.feed_bytes(&no_ack);
-            raised += effects.node_diagnostics.len();
-            if interval < NO_ACK_LIMIT {
-                assert!(effects.outbound_bytes.is_empty(), "interval {interval}: still streaming");
+        for poll in 1..=NO_ACK_LIMIT {
+            rt.set_now(f64::from(poll) * 100.0);
+            let polled = rt.wake("dev", I2C_POLL_METHOD);
+            assert_eq!(polled.outbound_bytes, read);
+            assert_eq!(next_poll(&polled), Some(("dev".to_string(), 100)), "poll {poll}: at its interval");
+            let answered = rt.feed_bytes(&no_ack);
+            raised += answered.node_diagnostics.len();
+            assert!(answered.outbound_bytes.is_empty(), "a reply never writes");
+            if poll == NO_ACK_LIMIT {
+                assert_eq!(next_poll(&answered), Some(("dev".to_string(), PROBE_INTERVAL_MS)), "slowed to a probe");
             } else {
-                assert_eq!(effects.outbound_bytes, stop, "the read is stopped, and only it");
-                let wake = effects.wakeups.iter().find(|w| w.method == PROBE_METHOD).expect("a probe is armed");
-                assert_eq!((wake.node_id.as_str(), wake.delay_ms), ("dev", PROBE_INTERVAL_MS));
+                assert_eq!(next_poll(&answered), None);
             }
         }
         assert_eq!(raised, 1, "one badge for the whole outage");
-        assert_eq!(rt.bus.i2c_reads.len(), 0);
 
-        // An unrelated update leaves the read stopped and keeps its probe.
+        // An unrelated update leaves the read throttled and its timer alone.
         let moved = rt.update_flow(FlowUpdate {
             nodes: vec![dev.clone(), node("iv", "Interval", json!({ "interval": 500 }))],
             edges: vec![],
         });
-        assert!(!contains(&moved.outbound_bytes, &arm), "{:02X?}", moved.outbound_bytes);
-        assert!(moved.wakeups.iter().any(|w| w.method == PROBE_METHOD));
+        assert!(moved.outbound_bytes.is_empty() && next_poll(&moved).is_none());
 
-        // Each probe asks once; an unanswered one changes nothing.
-        let probed = rt.wake("dev", PROBE_METHOD);
-        assert_eq!(probed.outbound_bytes, probe);
-        assert!(probed.wakeups.iter().any(|w| w.method == PROBE_METHOD), "and comes back in a second");
+        // Each probe asks once and comes back in a second; an unanswered one
+        // changes nothing.
+        let probed = rt.wake("dev", I2C_POLL_METHOD);
+        assert_eq!(probed.outbound_bytes, read);
+        assert_eq!(next_poll(&probed), Some(("dev".to_string(), PROBE_INTERVAL_MS)));
         let unanswered = rt.feed_bytes(&no_ack);
-        assert!(unanswered.outbound_bytes.is_empty() && unanswered.node_diagnostics.is_empty());
+        assert!(next_poll(&unanswered).is_none() && unanswered.node_diagnostics.is_empty());
 
-        // The device is plugged in: the probe's full reply arms the stream
-        // again and clears the badge.
-        rt.wake("dev", PROBE_METHOD);
+        // The device is plugged in: the probe's full reply puts the read back
+        // on its interval and clears the badge.
+        rt.wake("dev", I2C_POLL_METHOD);
         let answered = rt.feed_bytes(&[0xF0, 0x77, 0x42, 0, 0, 0, 0x12, 0, 0x34, 0, 0xF7]);
-        assert_eq!(answered.outbound_bytes, arm);
+        assert_eq!(next_poll(&answered), Some(("dev".to_string(), 100)));
         assert_eq!(answered.node_diagnostics.len(), 1, "the badge clears");
         assert!(answered.node_diagnostics[0].message.is_none());
-        assert_eq!(rt.bus.i2c_reads.len(), 1);
-        assert!(rt.wake("dev", PROBE_METHOD).outbound_bytes.is_empty(), "a late probe timer asks nothing");
+
+        // The node leaves: a late timer asks nothing.
+        rt.update_flow(FlowUpdate { nodes: vec![], edges: vec![] });
+        let effects = rt.wake("dev", I2C_POLL_METHOD);
+        assert!(effects.outbound_bytes.is_empty(), "{:?}", effects.outbound_bytes);
     }
 
     /// The recorded saturated stream of a real board — eight analog channels
@@ -1795,10 +1780,10 @@ mod tests {
         }
     }
 
-    /// The firmware can only stop an address's first query, so stopping one
-    /// unanswered read of an address stops them all and arms the others again.
+    /// Throttling one read of an address leaves its sibling on the same
+    /// address polled at its own rate, and writes nothing to the board.
     #[test]
-    fn stopping_one_unanswered_read_keeps_its_siblings_on_the_address_armed() {
+    fn throttling_one_read_leaves_its_sibling_on_the_address_at_its_rate() {
         use serde_json::json;
         let mut rt = FlowRuntime::new();
         seed_uno(&mut rt);
@@ -1806,17 +1791,17 @@ mod tests {
             node(id, "I2cDevice", json!({ "address": 0x68, "register": register, "readLength": 2, "output": "raw" }))
         };
         rt.update_flow(FlowUpdate { nodes: vec![read("a", 0x3B), read("b", 0x43)], edges: vec![] });
-        let client = FirmataClient::new();
         let short = [0xF0, 0x77, 0x68, 0, 0x43, 0, 0xF7];
         let full = [0xF0, 0x77, 0x68, 0, 0x3B, 0, 1, 0, 2, 0, 0xF7];
-        let mut last = Vec::new();
+        let mut last = Effects::default();
         for _ in 0..i2c_throttle::NO_ACK_LIMIT {
-            rt.feed_bytes(&full);
-            last = rt.feed_bytes(&short).outbound_bytes;
+            let effects = rt.feed_bytes(&full);
+            assert!(effects.wakeups.is_empty(), "{:?}", effects.wakeups);
+            last = rt.feed_bytes(&short);
         }
-        let stop = client.encode_i2c_stop_reading(0x68);
-        let expected = [stop.clone(), stop, client.encode_i2c_read_continuous(0x68, 0x3B, 2)].concat();
-        assert_eq!(last, expected, "both queries stopped, the answered one armed again");
+        assert!(last.outbound_bytes.is_empty(), "{:?}", last.outbound_bytes);
+        let wakes: Vec<_> = last.wakeups.iter().map(|w| (w.node_id.as_str(), w.delay_ms)).collect();
+        assert_eq!(wakes, vec![("b", i2c_throttle::PROBE_INTERVAL_MS)], "only the unanswered read slows");
     }
 
     #[test]
