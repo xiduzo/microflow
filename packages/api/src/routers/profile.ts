@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
+import { auth } from "@microflow/auth";
 import { db } from "@microflow/db";
 import { user } from "@microflow/db/schema/auth";
 import { userSettings } from "@microflow/db/schema/user-settings";
@@ -71,15 +72,22 @@ export const profileRouter = router({
   }),
 
   /**
-   * Update user name
+   * Update user name.
+   *
+   * Through better-auth, not a write to the `user` table: the session cache
+   * cookie carries a copy of the user, and `updateUser` reissues it with the
+   * new name. A direct write would leave `ctx.session.user.name` (presence,
+   * "invited by") on the old name until the cookie lapsed.
    */
   updateName: protectedProcedure
     .input(z.object({ name: z.string().min(1).max(100) }))
     .mutation(async ({ ctx, input }) => {
-      await db
-        .update(user)
-        .set({ name: input.name })
-        .where(eq(user.id, ctx.session.user.id));
+      const { headers } = await auth.api.updateUser({
+        headers: ctx.requestHeaders,
+        body: { name: input.name },
+        returnHeaders: true,
+      });
+      ctx.forwardCookies(headers);
       return { success: true };
     }),
 

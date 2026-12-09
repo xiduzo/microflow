@@ -73,7 +73,11 @@ export function createYjsHandler() {
           {
             send: (bytes) => {
               try {
-                ws.send(new Uint8Array(bytes) as unknown as ArrayBuffer);
+                // Sent as is, not copied: the runtime copies a frame into the
+                // socket's own buffer before `send` returns, and the room
+                // never writes to a frame it has handed over. A broadcast
+                // passes the same bytes to every recipient.
+                ws.send(bytes as Uint8Array<ArrayBuffer>);
               } catch {
                 // WebSocket might be closed
               }

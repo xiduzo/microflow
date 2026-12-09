@@ -30,6 +30,23 @@ export const auth = betterAuth({
     "http://tauri.localhost",
     ...(isDev ? ["http://localhost:3001"] : []),
   ],
+  session: {
+    // A signed copy of the session rides in a second cookie, so a request
+    // that carries it is authenticated without a database read. It is trusted
+    // for five minutes: a session revoked elsewhere (sign-out on another
+    // device) keeps working on this one for at most that long. Sign-out on
+    // this device clears the cookie with the session.
+    //
+    // Only the session lookup is cached. What a user may do to a flow is
+    // checked against the database on every call (`requireFlowAccess`), and
+    // the collaboration socket asks for the session uncached when it opens.
+    // A bearer token (the desktop app) carries no such cookie and is looked
+    // up each time, until a response has handed that client the cookie too.
+    cookieCache: {
+      enabled: true,
+      maxAge: 5 * 60,
+    },
+  },
   databaseHooks: {
     user: {
       create: {

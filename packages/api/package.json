@@ -9,7 +9,9 @@
       "default": "./src/*.ts"
     }
   },
-  "scripts": {},
+  "scripts": {
+    "backfill:previews": "bun run src/backfill-flow-previews.ts"
+  },
   "dependencies": {
     "@microflow/auth": "workspace:*",
     "@microflow/collab": "workspace:*",

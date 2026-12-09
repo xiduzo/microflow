@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import type { InviteNotice } from "@microflow/db/flow-invitation";
 import { user } from "@microflow/db/schema/auth";
 import { useTestDb } from "@microflow/db/testing";
+import { FlowDocument } from "@microflow/collab/server";
 
 /**
  * The flow and community procedures as the web app calls them: who may call
@@ -21,6 +22,7 @@ mock.module("./invite-mailer", () => ({
 
 const { flowRouter } = await import("./flow");
 const { communityRouter } = await import("./community");
+const { invalidateCommunityCache } = await import("./flow-library");
 
 const OWNER = "user-owner";
 const EDITOR = "user-editor";
@@ -41,6 +43,8 @@ let flowId: string;
 beforeEach(async () => {
   const db = await useTestDb();
   sent.length = 0;
+  // The Community cache outlives a test's database; start each from none.
+  invalidateCommunityCache();
   await db.insert(user).values(
     [OWNER, EDITOR, VIEWER, STRANGER].map((id) => ({
       id,
@@ -87,6 +91,15 @@ describe("reading a flow", () => {
     expect(viewer.owned).toEqual([]);
     expect(viewer.collaborated.map((f) => [f.id, f.role])).toEqual([[flowId, "viewer"]]);
     expect(stranger).toEqual({ owned: [], collaborated: [] });
+  });
+
+  test("each user's summaries hold the same flows, as id, name and colour", async () => {
+    const summary = { id: flowId, name: "Blinky", color: "#4338ca" };
+
+    expect(await as(OWNER).flow.listSummaries()).toEqual({ owned: [summary], collaborated: [] });
+    expect(await as(VIEWER).flow.listSummaries()).toEqual({ owned: [], collaborated: [summary] });
+    expect(await as(STRANGER).flow.listSummaries()).toEqual({ owned: [], collaborated: [] });
+    await expect(as(null).flow.listSummaries()).rejects.toThrow("Authentication required");
   });
 
   test("a Viewer can read the published state", async () => {
@@ -147,6 +160,8 @@ describe("Owner-only procedures", () => {
 
     const [updated] = await owner.flow.update({ id: flowId, name: "Renamed", color: "#112233" });
     expect([updated!.name, updated!.color]).toEqual(["Renamed", "#112233"]);
+    // Neither mutation sends a flow document back.
+    expect(Object.keys(updated!).sort()).toEqual(["color", "id", "name", "updatedAt"]);
 
     expect(await owner.flow.publish({ id: flowId })).toEqual({ success: true });
     expect((await as(null).community.get({ id: flowId })).name).toBe("Renamed");
@@ -155,7 +170,7 @@ describe("Owner-only procedures", () => {
     await expect(as(null).community.get({ id: flowId })).rejects.toThrow("Flow not found");
 
     const deleted = await owner.flow.delete({ id: flowId });
-    expect(deleted.id).toBe(flowId);
+    expect(deleted).toEqual({ id: flowId, name: "Renamed" });
     await expect(owner.flow.get({ id: flowId })).rejects.toThrow("Flow not found");
     // Their access went with the flow.
     expect(await as(VIEWER).flow.list()).toEqual({ owned: [], collaborated: [] });
@@ -265,7 +280,10 @@ describe("creating", () => {
     expect(second!.id).not.toBe(first!.id);
 
     const read = async (id: string) => {
-      const { name, nodes, edges } = await as(STRANGER).flow.get({ id });
+      const { name, ydocBase64 } = await as(STRANGER).flow.get({ id });
+      const document = FlowDocument.decode(new Uint8Array(Buffer.from(ydocBase64!, "base64")));
+      const { nodes, edges } = document.getFlowData();
+      document.destroy();
       return { name, nodes: nodes.map((n) => [n.id, n.data]), edges: edges.map((e) => e.id) };
     };
     const asCreated = {
@@ -385,5 +403,48 @@ describe("the Community, signed in", () => {
 
     const card = await as(null).community.get({ id: flowId });
     expect([card.bookmarkCount, card.forkCount]).toEqual([1, 1]);
+  });
+
+  test("a viewer's own flags come from their own query; the public cards carry none", async () => {
+    await as(OWNER).flow.publish({ id: flowId });
+    await as(VIEWER).community.toggleBookmark({ flowId });
+
+    for (const card of [
+      (await as(null).community.list({})).items[0]!,
+      await as(null).community.get({ id: flowId }),
+      (await as(null).community.byAuthor({ userId: OWNER })).items[0]!,
+    ]) {
+      expect(Object.keys(card)).not.toContain("bookmarked");
+      expect(Object.keys(card)).not.toContain("isOwn");
+    }
+
+    expect(await as(VIEWER).community.viewerFlags({ ids: [flowId] })).toEqual({
+      [flowId]: { bookmarked: true, isOwn: false },
+    });
+    expect(await as(OWNER).community.viewerFlags({ ids: [flowId] })).toEqual({
+      [flowId]: { bookmarked: false, isOwn: true },
+    });
+    await expect(as(null).community.viewerFlags({ ids: [flowId] })).rejects.toThrow(
+      "Authentication required",
+    );
+  });
+
+  test("a signed-in caller still gets the flags on each card, for builds that read them there", async () => {
+    await as(OWNER).flow.publish({ id: flowId });
+    await as(VIEWER).community.toggleBookmark({ flowId });
+    const flagsOf = (card: { bookmarked?: boolean; isOwn?: boolean }) => [
+      card.bookmarked,
+      card.isOwn,
+    ];
+
+    const viewer = as(VIEWER).community;
+    expect(flagsOf((await viewer.list({})).items[0]!)).toEqual([true, false]);
+    expect(flagsOf(await viewer.get({ id: flowId }))).toEqual([true, false]);
+    expect(flagsOf((await viewer.byAuthor({ userId: OWNER })).items[0]!)).toEqual([true, false]);
+    expect(flagsOf((await viewer.bookmarks({})).items[0]!)).toEqual([true, false]);
+
+    // The same cached card, another viewer: their flags, and the cache untouched.
+    expect(flagsOf((await as(OWNER).community.list({})).items[0]!)).toEqual([false, true]);
+    expect(Object.keys((await as(null).community.list({})).items[0]!)).not.toContain("bookmarked");
   });
 });

@@ -6,19 +6,30 @@ import { user } from "@microflow/db/schema/auth";
 import { userSettings } from "@microflow/db/schema/user-settings";
 import { grantAccess } from "@microflow/db/flow-invitation";
 import { useTestDb } from "@microflow/db/testing";
-import { FlowDocument, RoomGone, yjsServer } from "@microflow/collab/server";
 import {
+  FlowDocument,
+  RoomGone,
+  drizzleRoomStore,
+  flowPreviewOf,
+  yjsServer,
+} from "@microflow/collab/server";
+import {
+  backfillFlowPreviews,
   browseCommunity,
   collabIdentity,
+  communityViewerFlags,
   createFlow,
   deleteFlow,
   forkCommunityFlow,
   getCommunityAuthor,
   getCommunityFlow,
+  invalidateCommunityCache,
   listBookmarkedFlows,
+  listFlowSummaries,
   listFlows,
   openFlow,
   publishFlow,
+  storePreviews,
   toggleBookmark,
   unpublishFlow,
   updateFlow,
@@ -70,7 +81,7 @@ async function row(flowId: string) {
 
 /**
  * Put a room in memory for `flowId`, then move the stored row away from it
- * (as a save from another server instance would), so a reader's choice
+ * (document and preview, as a save from another server instance would), so a reader's choice
  * between the room and the row shows: the room holds what the flow was
  * created with, the row holds a single node named `stored-node`.
  */
@@ -86,7 +97,11 @@ async function liveRoomAheadOfRow(flowId: string) {
   stale.setFlowData([node("stored-node")], []);
   await db
     .update(flow)
-    .set({ ydoc: Buffer.from(stale.encode()), updatedAt: sql`${flow.updatedAt}` })
+    .set({
+      ydoc: Buffer.from(stale.encode()),
+      preview: flowPreviewOf(stale),
+      updatedAt: sql`${flow.updatedAt}`,
+    })
     .where(eq(flow.id, flowId));
   stale.destroy();
   return { connection, closedWith: () => closedWith };
@@ -106,6 +121,8 @@ async function publish(ownerId: string, name: string, nodes = [node("a")]) {
 
 beforeEach(async () => {
   db = await useTestDb();
+  // The Community cache outlives a test's database; start each from none.
+  invalidateCommunityCache();
   await addUser(OWNER, "Olive");
   await addUser(OTHER, "Otto");
   await addUser(THIRD, "Thea");
@@ -228,10 +245,265 @@ describe("listFlows", () => {
     const stored = await listFlows(OWNER);
     expect(stored.owned[0]!.nodes.map((n) => n.id)).toEqual(["stored-node"]);
   });
+
+  test("reads the row's preview, not its stored document", async () => {
+    const created = await createFlow(OWNER, {
+      name: "Previewed",
+      nodes: [node("a"), node("b")],
+      edges: [edge("a-b", "a", "b")],
+    });
+    // A document nothing can decode: a list that opened it would show no nodes.
+    await db
+      .update(flow)
+      .set({ ydoc: Buffer.from([1, 2, 3]), updatedAt: sql`${flow.updatedAt}` })
+      .where(eq(flow.id, created!.id));
+
+    const [listed] = (await listFlows(OWNER)).owned;
+
+    expect(listed!.nodes).toEqual([node("a"), node("b")]);
+    expect(listed!.edges.map((e) => e.id)).toEqual(["a-b"]);
+    expect(Object.keys(listed!)).not.toContain("preview");
+    expect(Object.keys(listed!)).not.toContain("ydoc");
+  });
+
+  test("a row with no preview is read from its document once, and the preview stored", async () => {
+    const created = await createFlow(OWNER, { name: "Old", nodes: [node("a")], edges: [] });
+    await db.execute(sql`update flow set preview = null`);
+    const before = await row(created!.id);
+
+    const first = await listFlows(OWNER);
+
+    expect(first.owned[0]!.nodes.map((n) => n.id)).toEqual(["a"]);
+    const after = await row(created!.id);
+    expect(after!.preview).toMatchObject({ v: 1, nodes: [{ id: "a" }], edges: [] });
+    // Filling a preview in is not an edit.
+    expect(after!.updatedAt).toEqual(before!.updatedAt);
+
+    // From here on the document is not needed.
+    await db
+      .update(flow)
+      .set({ ydoc: Buffer.from([1, 2, 3]), updatedAt: sql`${flow.updatedAt}` })
+      .where(eq(flow.id, created!.id));
+    expect((await listFlows(OWNER)).owned[0]!.nodes.map((n) => n.id)).toEqual(["a"]);
+  });
+
+  test("a preview of another version is recomputed", async () => {
+    const created = await createFlow(OWNER, { name: "Old", nodes: [node("a")], edges: [] });
+    await db.execute(sql`update flow set preview = '{"v":0,"boxes":[]}'::json`);
+
+    expect((await listFlows(OWNER)).owned[0]!.nodes.map((n) => n.id)).toEqual(["a"]);
+    expect((await row(created!.id))!.preview).toMatchObject({ v: 1, nodes: [{ id: "a" }] });
+  });
+
+  test("a row written without its preview is read from its document again", async () => {
+    const created = await createFlow(OWNER, { name: "Raced", nodes: [node("old")], edges: [] });
+    // A server that does not know the column (the old instance during a
+    // deploy) saves the document and moves `updatedAt`, and nothing else.
+    const newer = FlowDocument.createEmpty();
+    newer.setFlowData([node("old"), node("new")], []);
+    await db
+      .update(flow)
+      .set({ ydoc: Buffer.from(newer.encode()), updatedAt: new Date(Date.now() + 1_000) })
+      .where(eq(flow.id, created!.id));
+    newer.destroy();
+
+    const listed = await listFlows(OWNER);
+
+    expect(listed.owned[0]!.nodes.map((n) => n.id)).toEqual(["old", "new"]);
+    const after = await row(created!.id);
+    expect((after!.preview as { nodes: Array<{ id: string }> }).nodes.map((n) => n.id)).toEqual([
+      "old",
+      "new",
+    ]);
+    expect(after!.previewAt).toEqual(after!.updatedAt);
+  });
+
+  test("a reading older than a save of the same millisecond does not replace that save's preview", async () => {
+    // A list read the row while it lacked a preview. Before it stored what it
+    // computed, a save landed with the same `updatedAt` (app-side
+    // milliseconds) and wrote the newer document with its preview.
+    const created = await createFlow(OWNER, { name: "Raced", nodes: [node("new")], edges: [] });
+    const saved = await row(created!.id);
+    const [read] = await db
+      .select({ seen: sql<string>`${flow.updatedAt}::text` })
+      .from(flow)
+      .where(eq(flow.id, created!.id));
+    const seen = read!.seen;
+    const older = FlowDocument.createEmpty();
+    older.setFlowData([node("old")], []);
+    const reading = flowPreviewOf(older);
+    older.destroy();
+
+    const stored = await storePreviews([{ id: created!.id, preview: reading, seen }]);
+
+    expect(stored).toBe(0);
+    const after = await row(created!.id);
+    expect(after!.preview).toEqual(saved!.preview);
+    expect((await listFlows(OWNER)).owned[0]!.nodes.map((n) => n.id)).toEqual(["new"]);
+  });
+
+  test("a colour change leaves the listed content right", async () => {
+    const created = await createFlow(OWNER, { name: "Tinted", nodes: [node("a")], edges: [] });
+
+    await updateFlow(created!.id, { color: "#fca5a5" });
+
+    expect((await listFlows(OWNER)).owned[0]!.nodes.map((n) => n.id)).toEqual(["a"]);
+    const after = await row(created!.id);
+    expect(after!.previewAt).toEqual(after!.updatedAt);
+  });
+
+  test("one list stores at most 25 missing previews, and still shows every flow", async () => {
+    for (let i = 0; i < 27; i++) {
+      await createFlow(OWNER, { name: `Flow ${i}`, nodes: [node(`n${i}`)], edges: [] });
+    }
+    await db.execute(sql`update flow set preview = null`);
+    const withPreview = async () =>
+      (await db.select({ preview: flow.preview }).from(flow)).filter((r) => r.preview).length;
+
+    const first = await listFlows(OWNER);
+    expect(first.owned.every((f) => f.nodes.length === 1)).toBe(true);
+    expect(await withPreview()).toBe(25);
+
+    const second = await listFlows(OWNER);
+    expect(second.owned.every((f) => f.nodes.length === 1)).toBe(true);
+    expect(await withPreview()).toBe(27);
+  });
+});
+
+describe("the preview is written with the document", () => {
+  const previewIds = async (flowId: string) =>
+    ((await row(flowId))!.preview as { nodes: Array<{ id: string }> } | null)?.nodes.map(
+      (n) => n.id,
+    );
+
+  test("creating and importing store it", async () => {
+    const empty = await createFlow(OWNER, { name: "Empty" });
+    const imported = await createFlow(OWNER, { name: "Imported", nodes: [node("a")], edges: [] });
+
+    const emptyRow = await row(empty!.id);
+    expect(emptyRow!.preview).toEqual({ v: 1, nodes: [], edges: [] });
+    expect(emptyRow!.previewAt).toEqual(emptyRow!.updatedAt);
+    expect(await previewIds(imported!.id)).toEqual(["a"]);
+  });
+
+  test("a fork stores the published snapshot's", async () => {
+    const source = await publish(OWNER, "Source", [node("a"), node("b")]);
+
+    const fork = await forkCommunityFlow(source, OTHER);
+
+    expect(await previewIds(fork!.id)).toEqual(["a", "b"]);
+  });
+
+  test("a room's save stores the merged document's", async () => {
+    const created = await createFlow(OWNER, { name: "Edited", nodes: [node("a")], edges: [] });
+    const stored = FlowDocument.decode(new Uint8Array((await row(created!.id))!.ydoc!));
+    stored.addNode(node("b"));
+
+    await drizzleRoomStore.save(created!.id, stored.encode());
+    stored.destroy();
+
+    expect((await previewIds(created!.id))!.sort()).toEqual(["a", "b"]);
+    const saved = await row(created!.id);
+    expect(saved!.previewAt).toEqual(saved!.updatedAt);
+    expect((await listFlows(OWNER)).owned[0]!.nodes.map((n) => n.id).sort()).toEqual(["a", "b"]);
+  });
+
+  test("a rename with no room open keeps it", async () => {
+    const created = await createFlow(OWNER, { name: "Before", nodes: [node("a")], edges: [] });
+
+    await updateFlow(created!.id, { name: "After" });
+
+    expect(await previewIds(created!.id)).toEqual(["a"]);
+  });
+});
+
+describe("backfillFlowPreviews", () => {
+  test("stores the preview of every flow that lacks one, and only those", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      ids.push((await createFlow(OWNER, { name: `Flow ${i}`, nodes: [node(`n${i}`)], edges: [] }))!.id);
+    }
+    await db.execute(sql`update flow set preview = null where id <> ${ids[0]}`);
+    const untouched = await row(ids[0]!);
+
+    expect(await backfillFlowPreviews(2)).toEqual({ scanned: 4, stored: 4 });
+
+    const rows = await db.select().from(flow);
+    expect(rows.every((r) => (r.preview as { nodes: unknown[] }).nodes.length === 1)).toBe(true);
+    expect((await row(ids[0]!))!.updatedAt).toEqual(untouched!.updatedAt);
+    expect(await backfillFlowPreviews(2)).toEqual({ scanned: 0, stored: 0 });
+  });
+
+  test("a document nothing can read is skipped, not looped on", async () => {
+    const created = await createFlow(OWNER, { name: "Broken" });
+    await db
+      .update(flow)
+      .set({ ydoc: Buffer.from([1, 2, 3]), preview: null })
+      .where(eq(flow.id, created!.id));
+
+    expect(await backfillFlowPreviews()).toEqual({ scanned: 1, stored: 0 });
+    expect((await listFlows(OWNER)).owned[0]!.nodes).toEqual([]);
+  });
+});
+
+describe("listFlowSummaries", () => {
+  test("lists the same flows as listFlows, as id, name and colour only", async () => {
+    const mine = await createFlow(OWNER, {
+      name: "Mine",
+      color: "#112233",
+      nodes: [node("a")],
+      edges: [],
+    });
+    const theirs = await createFlow(OTHER, { name: "Theirs" });
+    await createFlow(OTHER, { name: "Not shared" });
+    await grantAccess(theirs!.id, OWNER, "editor");
+
+    const summaries = await listFlowSummaries(OWNER);
+
+    // Exact shape: no document, no decoded nodes or edges, no people.
+    expect(summaries).toEqual({
+      owned: [{ id: mine!.id, name: "Mine", color: "#112233" }],
+      collaborated: [{ id: theirs!.id, name: "Theirs", color: "#4338ca" }],
+    });
+
+    const full = await listFlows(OWNER);
+    expect(ids(summaries.owned)).toEqual(ids(full.owned));
+    expect(ids(summaries.collaborated)).toEqual(ids(full.collaborated));
+  });
+
+  test("a user with no flows gets two empty lists", async () => {
+    await createFlow(OWNER, { name: "Mine" });
+
+    expect(await listFlowSummaries(OTHER)).toEqual({ owned: [], collaborated: [] });
+  });
+
+  test("a rename shows in the summary", async () => {
+    const created = await createFlow(OWNER, { name: "Before" });
+    await updateFlow(created!.id, { name: "After" });
+
+    expect((await listFlowSummaries(OWNER)).owned.map((f) => f.name)).toEqual(["After"]);
+  });
 });
 
 describe("openFlow", () => {
-  test("returns the document, decoded and encoded, and everyone on the flow", async () => {
+  test("a collaborator's own Collab identity is read too", async () => {
+    const created = await createFlow(OWNER, { name: "Shared" });
+    await grantAccess(created!.id, OTHER, "editor");
+    // THIRD is on no flow: their settings must not leak into this one.
+    await db.insert(userSettings).values([
+      { id: "s1", userId: OTHER, collabColor: "#112233", collabIcon: "Dog" },
+      { id: "s2", userId: THIRD, collabColor: "#445566", collabIcon: "Fish" },
+    ]);
+
+    const opened = await openFlow((await row(created!.id))!);
+
+    expect(opened.owner).toMatchObject({ id: OWNER, collabColor: "#4338ca", collabIcon: "Cat" });
+    expect(opened.collaborators.map((c) => [c.user.id, c.user.collabColor, c.user.collabIcon])).toEqual([
+      [OTHER, "#112233", "Dog"],
+    ]);
+  });
+
+  test("returns the encoded document and everyone on the flow", async () => {
     const created = await createFlow(OWNER, {
       name: "Open me",
       nodes: [node("a")],
@@ -246,7 +518,9 @@ describe("openFlow", () => {
 
     expect(opened.id).toBe(created!.id);
     expect(opened.name).toBe("Open me");
-    expect(opened.nodes.map((n) => n.id)).toEqual(["a"]);
+    // The document travels encoded only: the editor builds itself from it.
+    expect(opened).not.toHaveProperty("nodes");
+    expect(opened).not.toHaveProperty("edges");
     expect(read(opened.ydocBase64)).toEqual({ name: "Open me", nodes: ["a"], edges: [] });
     expect(opened.owner).toEqual({
       id: OWNER,
@@ -276,12 +550,11 @@ describe("openFlow", () => {
     const { connection } = await liveRoomAheadOfRow(created!.id);
 
     const live = await openFlow((await row(created!.id))!);
-    expect(live.nodes.map((n) => n.id)).toEqual(["live-node"]);
     expect(read(live.ydocBase64)!.nodes).toEqual(["live-node"]);
 
     connection.close();
     const stored = await openFlow((await row(created!.id))!);
-    expect(stored.nodes.map((n) => n.id)).toEqual(["stored-node"]);
+    expect(read(stored.ydocBase64)!.nodes).toEqual(["stored-node"]);
   });
 
   test("a flow deleted since the access check is not found", async () => {
@@ -423,12 +696,12 @@ describe("publishFlow", () => {
     await db.update(flow).set({ ydoc: Buffer.from(next.encode()) }).where(eq(flow.id, created!.id));
     next.destroy();
 
-    const published = await getCommunityFlow(created!.id, undefined);
+    const published = await getCommunityFlow(created!.id);
     expect(published.nodes.map((n) => n.id)).toEqual(["v1"]);
     expect(published.description).toBe("First version");
 
     await publishFlow(created!.id);
-    const republished = await getCommunityFlow(created!.id, undefined);
+    const republished = await getCommunityFlow(created!.id);
     expect(republished.nodes.map((n) => n.id)).toEqual(["v2"]);
     // Republishing without a description keeps the one it had.
     expect(republished.description).toBe("First version");
@@ -440,7 +713,7 @@ describe("publishFlow", () => {
 
     await publishFlow(created!.id);
 
-    const published = await getCommunityFlow(created!.id, undefined);
+    const published = await getCommunityFlow(created!.id);
     expect(published.nodes.map((n) => n.id)).toEqual(["live-node"]);
     connection.close();
   });
@@ -465,8 +738,8 @@ describe("unpublishFlow", () => {
 
     await unpublishFlow(flowId);
 
-    expect((await browseCommunity({ sort: "popular" }, undefined)).items).toEqual([]);
-    await expect(getCommunityFlow(flowId, undefined)).rejects.toThrow("Flow not found");
+    expect((await browseCommunity({ sort: "popular" })).items).toEqual([]);
+    await expect(getCommunityFlow(flowId)).rejects.toThrow("Flow not found");
     const record = await row(flowId);
     expect(record!.publishedAt).toBeNull();
     expect(record!.publishedYdoc).toBeNull();
@@ -493,7 +766,7 @@ describe("unpublishFlow", () => {
 // ============================================================================
 
 describe("browseCommunity", () => {
-  test("lists only published flows, as cards with author, counts and viewer flags", async () => {
+  test("lists only published flows, as cards with author and counts", async () => {
     const flowId = await publish(OWNER, "Blinky", [node("a"), node("b")]);
     await createFlow(OWNER, { name: "Private" });
     await db
@@ -502,7 +775,7 @@ describe("browseCommunity", () => {
     await toggleBookmark(flowId, OTHER);
     await forkCommunityFlow(flowId, THIRD);
 
-    const anonymous = await browseCommunity({ sort: "popular" }, undefined);
+    const anonymous = await browseCommunity({ sort: "popular" });
     expect(anonymous.nextCursor).toBeNull();
     expect(anonymous.items.length).toBe(1);
     const card = anonymous.items[0]!;
@@ -520,18 +793,14 @@ describe("browseCommunity", () => {
         collabColor: "#abcdef",
         collabIcon: "Fish",
       },
-      isOwn: false,
-      bookmarked: false,
     });
     expect(card.nodes.map((n) => n.id)).toEqual(["a", "b"]);
     // The snapshot and the owner id stay server-side.
     expect(Object.keys(card)).not.toContain("publishedYdoc");
     expect(Object.keys(card)).not.toContain("ownerId");
-
-    const asOwner = (await browseCommunity({ sort: "popular" }, OWNER)).items[0]!;
-    expect([asOwner.isOwn, asOwner.bookmarked]).toEqual([true, false]);
-    const asFan = (await browseCommunity({ sort: "popular" }, OTHER)).items[0]!;
-    expect([asFan.isOwn, asFan.bookmarked]).toEqual([false, true]);
+    // Nor does a card say anything about who is looking.
+    expect(Object.keys(card)).not.toContain("isOwn");
+    expect(Object.keys(card)).not.toContain("bookmarked");
   });
 
   test("popular orders by bookmarks, then by most recently published", async () => {
@@ -543,11 +812,11 @@ describe("browseCommunity", () => {
     await toggleBookmark(adored, OTHER);
     await toggleBookmark(adored, THIRD);
 
-    const popular = await browseCommunity({ sort: "popular" }, undefined);
+    const popular = await browseCommunity({ sort: "popular" });
     expect(ids(popular.items)).toEqual([adored, loved, newer, older]);
     expect(popular.items.map((card) => card.bookmarkCount)).toEqual([2, 1, 0, 0]);
 
-    const recent = await browseCommunity({ sort: "recent" }, undefined);
+    const recent = await browseCommunity({ sort: "recent" });
     expect(ids(recent.items)).toEqual([adored, newer, loved, older]);
   });
 
@@ -555,7 +824,7 @@ describe("browseCommunity", () => {
     const blinky = await publish(OWNER, "Blinky Lights");
     await publish(OWNER, "Thermostat");
 
-    const found = await browseCommunity({ sort: "popular", search: "LIGHT" }, undefined);
+    const found = await browseCommunity({ sort: "popular", search: "LIGHT" });
 
     expect(ids(found.items)).toEqual([blinky]);
   });
@@ -568,11 +837,11 @@ describe("browseCommunity", () => {
       published.push(created!.id);
     }
 
-    const first = await browseCommunity({ sort: "popular" }, undefined);
+    const first = await browseCommunity({ sort: "popular" });
     expect(first.items.length).toBe(24);
     expect(first.nextCursor).toBe(24);
 
-    const second = await browseCommunity({ sort: "popular", cursor: first.nextCursor }, undefined);
+    const second = await browseCommunity({ sort: "popular", cursor: first.nextCursor });
     expect(second.items.length).toBe(6);
     expect(second.nextCursor).toBeNull();
 
@@ -585,10 +854,95 @@ describe("browseCommunity", () => {
       await publishFlow(created!.id);
     }
 
-    const only = await browseCommunity({ sort: "recent" }, undefined);
+    const only = await browseCommunity({ sort: "recent" });
 
     expect(only.items.length).toBe(24);
     expect(only.nextCursor).toBeNull();
+  });
+});
+
+describe("the Community cache", () => {
+  test("a read is served from memory until the library changes what it shows", async () => {
+    const flowId = await publish(OWNER, "Blinky");
+    const names = async () => [
+      (await browseCommunity({ sort: "popular" })).items[0]!.name,
+      (await getCommunityFlow(flowId)).name,
+      (await getCommunityAuthor(OWNER, null)).items[0]!.name,
+    ];
+    expect(await names()).toEqual(["Blinky", "Blinky", "Blinky"]);
+
+    // A change the library did not make (another server instance, say).
+    await db.update(flow).set({ name: "Elsewhere" }).where(eq(flow.id, flowId));
+    expect(await names()).toEqual(["Blinky", "Blinky", "Blinky"]);
+
+    // One it did make shows at once.
+    await updateFlow(flowId, { name: "Renamed" });
+    expect(await names()).toEqual(["Renamed", "Renamed", "Renamed"]);
+  });
+
+  test("publishing, unpublishing, bookmarking, forking and deleting all show at once", async () => {
+    const first = await publish(OWNER, "First");
+    const listed = async () => ids((await browseCommunity({ sort: "recent" })).items);
+    const counts = async () => {
+      const card = await getCommunityFlow(first);
+      return [card.bookmarkCount, card.forkCount];
+    };
+    expect(await listed()).toEqual([first]);
+
+    const second = await publish(OWNER, "Second");
+    expect(await listed()).toEqual([second, first]);
+
+    await unpublishFlow(second);
+    expect(await listed()).toEqual([first]);
+
+    expect(await counts()).toEqual([0, 0]);
+    await toggleBookmark(first, OTHER);
+    const fork = await forkCommunityFlow(first, OTHER);
+    expect(await counts()).toEqual([1, 1]);
+    await toggleBookmark(first, OTHER);
+    await deleteFlow(fork!.id);
+    expect(await counts()).toEqual([0, 0]);
+
+    await deleteFlow(first);
+    expect(await listed()).toEqual([]);
+    await expect(getCommunityFlow(first)).rejects.toThrow("Flow not found");
+  });
+
+  test("each search, sort and page is its own entry", async () => {
+    const blinky = await publish(OWNER, "Blinky");
+    const thermo = await publish(OWNER, "Thermostat");
+
+    expect(ids((await browseCommunity({ sort: "recent" })).items)).toEqual([thermo, blinky]);
+    expect(ids((await browseCommunity({ sort: "recent", search: "blink" })).items)).toEqual([
+      blinky,
+    ]);
+    expect(ids((await browseCommunity({ sort: "recent", search: "THERMO" })).items)).toEqual([
+      thermo,
+    ]);
+    expect(ids((await browseCommunity({ sort: "recent", cursor: 24 })).items)).toEqual([]);
+  });
+});
+
+describe("communityViewerFlags", () => {
+  test("says, per published flow, whether the viewer bookmarked it and owns it", async () => {
+    const mine = await publish(OWNER, "Mine");
+    const theirs = await publish(OTHER, "Theirs");
+    const plain = await publish(OTHER, "Plain");
+    await toggleBookmark(theirs, OWNER);
+    await toggleBookmark(mine, OTHER);
+
+    expect(await communityViewerFlags([mine, theirs, plain, theirs], OWNER)).toEqual({
+      [mine]: { bookmarked: false, isOwn: true },
+      [theirs]: { bookmarked: true, isOwn: false },
+      [plain]: { bookmarked: false, isOwn: false },
+    });
+  });
+
+  test("leaves out what is not a Community flow", async () => {
+    const privateFlow = await createFlow(OWNER, { name: "Private" });
+
+    expect(await communityViewerFlags([privateFlow!.id, "no-such-flow"], OWNER)).toEqual({});
+    expect(await communityViewerFlags([], OWNER)).toEqual({});
   });
 });
 
@@ -596,8 +950,8 @@ describe("getCommunityFlow", () => {
   test("a flow that is not published is not found, even for its owner", async () => {
     const created = await createFlow(OWNER, { name: "Private" });
 
-    await expect(getCommunityFlow(created!.id, OWNER)).rejects.toThrow("Flow not found");
-    await expect(getCommunityFlow("no-such-flow", undefined)).rejects.toThrow("Flow not found");
+    await expect(getCommunityFlow(created!.id)).rejects.toThrow("Flow not found");
+    await expect(getCommunityFlow("no-such-flow")).rejects.toThrow("Flow not found");
   });
 });
 
@@ -626,7 +980,7 @@ describe("a published flow whose document holds malformed edges", () => {
   test("the Community is given only the edges the app can use", async () => {
     const source = await publishedWithMalformedEdges();
 
-    const published = await getCommunityFlow(source, undefined);
+    const published = await getCommunityFlow(source);
 
     expect(published.edges).toEqual([edge("wired", "a", "b")]);
   });
@@ -654,7 +1008,7 @@ describe("getCommunityAuthor", () => {
       .insert(userSettings)
       .values({ id: "s1", userId: OWNER, collabColor: "#abcdef", collabIcon: "Fish" });
 
-    const profile = await getCommunityAuthor(OWNER, null, THIRD);
+    const profile = await getCommunityAuthor(OWNER, null);
 
     expect(profile.total).toBe(2);
     expect(profile.author).toMatchObject({
@@ -667,12 +1021,11 @@ describe("getCommunityAuthor", () => {
     expect(profile.author.createdAt).toBeInstanceOf(Date);
     // Most bookmarked first.
     expect(ids(profile.items)).toEqual([first, second]);
-    expect(profile.items.map((card) => card.bookmarked)).toEqual([true, false]);
     expect(profile.nextCursor).toBeNull();
   });
 
   test("a maker with nothing published has an empty profile, with the default identity", async () => {
-    const profile = await getCommunityAuthor(OTHER, null, undefined);
+    const profile = await getCommunityAuthor(OTHER, null);
 
     expect(profile.total).toBe(0);
     expect(profile.items).toEqual([]);
@@ -680,7 +1033,7 @@ describe("getCommunityAuthor", () => {
   });
 
   test("an unknown user is not found", async () => {
-    await expect(getCommunityAuthor("nobody", null, undefined)).rejects.toThrow("User not found");
+    await expect(getCommunityAuthor("nobody", null)).rejects.toThrow("User not found");
   });
 });
 
@@ -690,18 +1043,20 @@ describe("getCommunityAuthor", () => {
 
 describe("toggleBookmark", () => {
   const bookmarkCount = async (flowId: string) =>
-    (await getCommunityFlow(flowId, undefined)).bookmarkCount;
+    (await getCommunityFlow(flowId)).bookmarkCount;
 
   test("the first toggle bookmarks, the second removes it", async () => {
     const flowId = await publish(OWNER, "Blinky");
 
     expect(await toggleBookmark(flowId, OTHER)).toEqual({ bookmarked: true });
     expect(await bookmarkCount(flowId)).toBe(1);
-    expect((await getCommunityFlow(flowId, OTHER)).bookmarked).toBe(true);
+    expect(await communityViewerFlags([flowId], OTHER)).toEqual({
+      [flowId]: { bookmarked: true, isOwn: false },
+    });
 
     expect(await toggleBookmark(flowId, OTHER)).toEqual({ bookmarked: false });
     expect(await bookmarkCount(flowId)).toBe(0);
-    expect((await getCommunityFlow(flowId, OTHER)).bookmarked).toBe(false);
+    expect((await communityViewerFlags([flowId], OTHER))[flowId]!.bookmarked).toBe(false);
   });
 
   // Not a concurrency test: the in-process Postgres has one connection, so
@@ -731,7 +1086,7 @@ describe("toggleBookmark", () => {
     await toggleBookmark(flowId, OTHER);
 
     expect(await bookmarkCount(flowId)).toBe(1);
-    expect((await getCommunityFlow(flowId, THIRD)).bookmarked).toBe(true);
+    expect((await communityViewerFlags([flowId], THIRD))[flowId]!.bookmarked).toBe(true);
   });
 
   test("a flow that is not published cannot be bookmarked", async () => {
@@ -765,7 +1120,6 @@ describe("listBookmarkedFlows", () => {
     const mine = await listBookmarkedFlows(OTHER, null);
 
     expect(ids(mine.items)).toEqual([first, second]);
-    expect(mine.items.every((card) => card.bookmarked)).toBe(true);
     expect(mine.nextCursor).toBeNull();
   });
 });
@@ -805,7 +1159,7 @@ describe("forkCommunityFlow", () => {
     const fork = await forkCommunityFlow(source, OTHER);
 
     expect((await row(fork!.id))!.publishedAt).toBeNull();
-    expect(ids((await browseCommunity({ sort: "recent" }, undefined)).items)).toEqual([source]);
+    expect(ids((await browseCommunity({ sort: "recent" })).items)).toEqual([source]);
   });
 
   test("copies what was published, not what the author has done since", async () => {
@@ -829,12 +1183,12 @@ describe("forkCommunityFlow", () => {
     await forkCommunityFlow(source, OTHER);
     const thirdFork = await forkCommunityFlow(source, THIRD);
 
-    expect((await getCommunityFlow(source, undefined)).forkCount).toBe(3);
-    expect((await getCommunityFlow(unrelated, undefined)).forkCount).toBe(0);
+    expect((await getCommunityFlow(source)).forkCount).toBe(3);
+    expect((await getCommunityFlow(unrelated)).forkCount).toBe(0);
 
     // A deleted fork stops counting.
     await deleteFlow(thirdFork!.id);
-    expect((await getCommunityFlow(source, undefined)).forkCount).toBe(2);
+    expect((await getCommunityFlow(source)).forkCount).toBe(2);
   });
 
   test("the copy's name is cut to fit the 100-character limit", async () => {

@@ -9,6 +9,7 @@ import { requireFlowAccess, setFlowRole } from "./flow-access";
 import {
   createFlow,
   deleteFlow,
+  listFlowSummaries,
   listFlows,
   openFlow,
   publishFlow,
@@ -36,6 +37,12 @@ export const flowRouter = router({
    * List all flows the user owns or collaborates on
    */
   list: protectedProcedure.query(({ ctx }) => listFlows(ctx.session.user.id)),
+
+  /**
+   * The same flows as `list`, as id, name and colour only: what the sidebar
+   * and flow switcher show. Reads no flow document.
+   */
+  listSummaries: protectedProcedure.query(({ ctx }) => listFlowSummaries(ctx.session.user.id)),
 
   /**
    * Get a single flow by ID
@@ -108,7 +115,8 @@ export const flowRouter = router({
 
       await deleteFlow(input.id);
 
-      return flowRecord;
+      // Only what the client reads back (the name, for its toast).
+      return { id: flowRecord.id, name: flowRecord.name };
     }),
 
   /**

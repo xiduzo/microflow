@@ -1,6 +1,7 @@
 import { env } from "@microflow/env/server";
 import { polarClient } from "@microflow/auth/lib/payments";
 import { protectedProcedure, publicProcedure, router } from "../index";
+import { createSupporterStatusCache, NOT_A_SUPPORTER } from "./supporter-status";
 
 export type SupporterSource = "subscription" | "donation" | "github";
 
@@ -188,34 +189,47 @@ export async function getPublicSupportersCached(): Promise<PublicSupporter[]> {
   return cache.data;
 }
 
+/**
+ * Per-user Supporter status, so `myStatus` does not wait on Polar on every
+ * request. Nothing in this server hears about a subscription starting or
+ * ending (no Polar webhook is mounted), so an entry simply expires; a webhook
+ * added later should call `invalidateSupporterStatus`.
+ */
+const supporterStatus = createSupporterStatusCache({
+  async lookup(userId) {
+    const supporterProductId = env.POLAR_SUPPORTER_PRODUCT_ID;
+    if (!supporterProductId) return NOT_A_SUPPORTER;
+
+    let state;
+    try {
+      state = await polarClient.customers.getStateExternal({ externalId: userId });
+    } catch (error) {
+      // No Polar customer for this user is an answer, and worth remembering;
+      // any other failure is not (the cache forgets a lookup that throws).
+      if ((error as { statusCode?: number } | null)?.statusCode === 404) return NOT_A_SUPPORTER;
+      throw error;
+    }
+
+    const active = state.activeSubscriptions?.find((sub) => sub.productId === supporterProductId);
+    return {
+      isSupporter: Boolean(active),
+      since: active?.startedAt ? new Date(active.startedAt).toISOString() : null,
+    };
+  },
+});
+
+/** Drop a user's cached Supporter status; their next `myStatus` asks Polar. */
+export function invalidateSupporterStatus(userId: string): void {
+  supporterStatus.invalidate(userId);
+}
+
 export const supportersRouter = router({
   /**
    * Whether the current user has an active Supporter subscription.
    */
-  myStatus: protectedProcedure.query(async ({ ctx }) => {
-    const supporterProductId = env.POLAR_SUPPORTER_PRODUCT_ID;
-    if (!supporterProductId) {
-      return { isSupporter: false, since: null as string | null };
-    }
-
-    try {
-      const state = await polarClient.customers.getStateExternal({
-        externalId: ctx.session.user.id,
-      });
-
-      const active = state.activeSubscriptions?.find(
-        (sub) => sub.productId === supporterProductId,
-      );
-
-      return {
-        isSupporter: Boolean(active),
-        since: active?.startedAt
-          ? new Date(active.startedAt).toISOString()
-          : null,
-      };
-    } catch {
-      return { isSupporter: false, since: null as string | null };
-    }
+  myStatus: protectedProcedure.query(({ ctx }) => {
+    if (!env.POLAR_SUPPORTER_PRODUCT_ID) return NOT_A_SUPPORTER;
+    return supporterStatus.get(ctx.session.user.id);
   }),
 
   /**

@@ -15,6 +15,7 @@ import { HTTPException } from "hono/http-exception";
 import { logger } from "hono/logger";
 import { createBunWebSocket } from "hono/bun";
 import type { WSContext } from "hono/ws";
+import { compressJson } from "./compression";
 import { redactSecrets } from "./log-redaction";
 import { decideRoomAccess } from "./room-gate";
 import { installShutdownHook, type Drain } from "./shutdown";
@@ -81,12 +82,17 @@ app.on(["POST", "GET"], "/api/auth/*", async (c) => {
   return res;
 });
 
+// Gzip for the JSON routes only. Not `/*`: the `/yjs` upgrade below and the
+// auth handler above are never wrapped.
+app.use("/trpc/*", compressJson());
+app.use("/api/public/*", compressJson());
+
 app.use(
   "/trpc/*",
   trpcServer({
     router: appRouter,
-    createContext: (_opts, context) => {
-      return createContext({ context });
+    createContext: (opts, context) => {
+      return createContext({ context, resHeaders: opts.resHeaders });
     },
   }),
 );
@@ -110,7 +116,9 @@ app.get(
         }
 
         const decision = await decideRoomAccess({
-          getSession: () => auth.api.getSession({ headers }),
+          // Uncached: the socket outlives the request, so it is opened on what
+          // the database says now, not on a session cookie up to five minutes old.
+          getSession: () => auth.api.getSession({ headers, query: { disableCookieCache: true } }),
           requireAccess: (userId) => requireFlowAccess(flowId, userId, "viewer"),
           classifyDenial: (error) => (error instanceof FlowAccessDenied ? error.kind : null),
         });

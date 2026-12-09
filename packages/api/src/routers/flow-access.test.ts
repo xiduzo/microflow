@@ -132,6 +132,19 @@ describe("requireFlowAccess", () => {
 
     expect(role).toBe("owner");
     expect(found).toMatchObject({ id: FLOW, name: "Blinky", ownerId: OWNER });
+    // The row only: the check runs on every guarded call and must not read
+    // the flow's documents, nor hand the grant lookup back.
+    expect(Object.keys(found).sort()).toEqual([
+      "color",
+      "createdAt",
+      "description",
+      "forkedFromId",
+      "id",
+      "name",
+      "ownerId",
+      "publishedAt",
+      "updatedAt",
+    ]);
   });
 
   test("a collaborator gets the role on their grant", async () => {

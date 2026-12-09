@@ -84,33 +84,56 @@ export async function setFlowRole(
 }
 
 /**
+ * What the access check reads of a flow: the row without its documents.
+ * `ydoc` and `publishedYdoc` are whole encoded flows, and this runs on every
+ * guarded procedure and every websocket open; the callers that need a
+ * document read it themselves (see `openFlow`).
+ */
+const FLOW_RECORD_COLUMNS = {
+  id: true,
+  name: true,
+  description: true,
+  color: true,
+  ownerId: true,
+  forkedFromId: true,
+  publishedAt: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
+
+/** The flow row the access check returns: every column but the documents. */
+export type FlowRecord = Pick<typeof flow.$inferSelect, keyof typeof FLOW_RECORD_COLUMNS>;
+
+/**
  * Fetch a flow and enforce that `userId` has at least `minRole` on it.
  * Throws `FlowAccessDenied` ("Flow not found" / "Access denied") for a
- * decision, anything else for a failure to decide; returns the row + role.
+ * decision, anything else for a failure to decide; returns the row (without
+ * its documents) + role.
  */
 export async function requireFlowAccess(
   flowId: string,
   userId: string,
   minRole: FlowRole
-) {
-  const flowRecord = await db.query.flow.findFirst({
+): Promise<{ flow: FlowRecord; role: FlowRole }> {
+  // One round trip: the row and this user's grant on it, if any.
+  const found = await db.query.flow.findFirst({
     where: eq(flow.id, flowId),
+    columns: FLOW_RECORD_COLUMNS,
+    with: {
+      collaborators: {
+        where: eq(flowCollaborator.userId, userId),
+        columns: { role: true },
+        limit: 1,
+      },
+    },
   });
 
-  if (!flowRecord) {
+  if (!found) {
     throw new FlowAccessDenied("not-found");
   }
 
-  let collaboratorRole: FlowRole | undefined;
-  if (flowRecord.ownerId !== userId) {
-    const collaborator = await db.query.flowCollaborator.findFirst({
-      where: and(
-        eq(flowCollaborator.flowId, flowId),
-        eq(flowCollaborator.userId, userId)
-      ),
-    });
-    collaboratorRole = collaborator?.role as FlowRole | undefined;
-  }
+  const { collaborators, ...flowRecord } = found;
+  const collaboratorRole: FlowRole | undefined = collaborators[0]?.role;
 
   const role = assertFlowRole(
     resolveFlowRole(flowRecord, userId, collaboratorRole),

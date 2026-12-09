@@ -50,6 +50,13 @@
       "when": 1788185936520,
       "tag": "0006_workable_yellowjacket",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796802977186,
+      "tag": "0007_outgoing_jack_murdock",
+      "breakpoints": true
     }
   ]
 }

@@ -6,6 +6,7 @@ import {
   index,
   uniqueIndex,
   customType,
+  json,
 } from "drizzle-orm/pg-core";
 import { user } from "./auth";
 
@@ -25,6 +26,15 @@ const bytea = customType<{ data: Buffer; notNull: false; default: false }>({
   },
 });
 
+/**
+ * What `flow.preview` holds: the document's nodes and edges as plain JSON, so
+ * a reader that only draws the flow (the overview's thumbnails) never opens
+ * the Yjs document. `v` is the shape's version; a reader treats a version it
+ * does not know as no preview. The typed shape lives with the code that
+ * builds it (`flowPreviewOf`, `@microflow/collab`).
+ */
+export type StoredFlowPreview = { v: number; nodes: unknown[]; edges: unknown[] };
+
 export const flow = pgTable(
   "flow",
   {
@@ -33,6 +43,13 @@ export const flow = pgTable(
     color: text("color").default("#4338ca").notNull(),
     // Yjs document state stored as binary
     ydoc: bytea("ydoc"),
+    // The nodes and edges of `ydoc`, written with it on every save. NULL on a
+    // row saved before the column existed, until the first list fills it in.
+    preview: json("preview").$type<StoredFlowPreview>(),
+    // The `updatedAt` of the save `preview` was taken from. A save changes
+    // both; when they differ, something wrote the row without the preview
+    // (an older server instance during a deploy) and the preview is stale.
+    previewAt: timestamp("preview_at"),
     ownerId: text("owner_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
@@ -52,6 +69,8 @@ export const flow = pgTable(
   (table) => [
     index("flow_ownerId_idx").on(table.ownerId),
     index("flow_publishedAt_idx").on(table.publishedAt),
+    // Fork counts group by the source flow.
+    index("flow_forkedFromId_idx").on(table.forkedFromId),
   ]
 );
 
