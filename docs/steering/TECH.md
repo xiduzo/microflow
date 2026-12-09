@@ -26,7 +26,9 @@ Last updated: 2026-11-19
 - `mqtt-endpoint-tokio` (TLS + WS), `reqwest` (rustls), `dashmap`, `thiserror`
 - Dev: `proptest`
 
-**Server (`apps/server`):** Hono + tRPC + better-auth, Bun runtime, compiled with `tsdown` / `bun build --compile`.
+**Server (`apps/server`):** Hono + tRPC + better-auth, Bun runtime, compiled with `tsdown` / `bun build --compile`. JSON responses (`/trpc/*`, `/api/public/*`) are gzipped; the session lookup is cached in a cookie for five minutes ([ADR-0055](../adr/0055-the-session-is-cached-in-a-cookie-for-five-minutes.md)).
+
+**Web container (`apps/web/Dockerfile`):** `vite build`, then `bun run build:compress` (brotli and gzip variants of every compressible file, wasm included), served by `bun server/serve.ts` on port 3001 ([ADR-0056](../adr/0056-the-web-container-serves-a-precompressed-build.md)). `bun run preview` is `vite preview`, for checking a build locally.
 
 **Packages (`packages/*`):** `@microflow/api` (tRPC routers), `@microflow/auth` (better-auth + Polar), `@microflow/collab` (Yjs + y-protocols), `@microflow/db` (Drizzle + Postgres; `@microflow/db/testing` is the in-process Postgres for tests), `@microflow/env` (t3-oss env), `@microflow/config` (shared tsconfig).
 
@@ -120,7 +122,7 @@ Additional decisions captured here pending ADRs:
 - **T-stack monorepo (Turborepo + Bun workspaces).** All apps + packages share one repo; cross-package deps via `workspace:*`; shared versions via Bun `catalog`.
 - **Tauri 2, not Electron.** Rust runtime is the primary reason — co-locating the flow executor with the desktop shell beats an IPC bridge to a separate process.
 - **Yjs (CRDT) for collaboration.** Not OT. Last-writer-wins is acceptable for flow docs; chosen so collaboration also works offline.
-- **Drizzle + Postgres for server persistence.** Yjs doc snapshots stored via `@microflow/collab`; relational data (auth, billing) on the same Postgres.
+- **Drizzle + Postgres for server persistence.** Yjs doc snapshots stored via `@microflow/collab`, each with its nodes and edges as a JSON preview on the same row ([ADR-0053](../adr/0053-a-flow-row-carries-its-preview.md)); relational data (auth, billing) on the same Postgres.
 
 ## Known Pain Points
 

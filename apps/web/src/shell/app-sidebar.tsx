@@ -34,20 +34,24 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const user = session?.user ?? null;
   const activeFlowId = useActiveFlowStore((s) => s.activeFlowId);
 
+  // Id, name and colour only: the sidebar needs no flow documents, and
+  // `flow.list` decodes one per flow.
   const { data: cloudFlows } = useQuery({
-    ...trpc.flow.list.queryOptions(),
+    ...trpc.flow.listSummaries.queryOptions(),
     enabled: !!user,
   });
 
   const flows = useMemo(() => {
     const allFlows = [LOCAL_FLOW];
 
-    if (cloudFlows) {
+    // A disabled query still serves what it cached, so check the session too:
+    // signed out, the previous user's flows must not stay in the switcher.
+    if (user && cloudFlows) {
       allFlows.push(...cloudFlows.owned, ...cloudFlows.collaborated);
     }
 
     return allFlows;
-  }, [cloudFlows]);
+  }, [user, cloudFlows]);
 
   const activeFlow = useMemo(() => {
     return flows.find((f) => f.id === activeFlowId) ?? LOCAL_FLOW;

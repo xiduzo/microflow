@@ -16,7 +16,7 @@ import {
 } from "@/flows/flow-list";
 import {
   CommunityFlowCard,
-  type CommunityFlow,
+  useWithViewerFlags,
 } from "@/community/community-card";
 import { Button } from "@/ui/button";
 import { Input } from "@/ui/input";
@@ -92,9 +92,9 @@ function HomeComponent() {
     ),
     enabled: isSignedIn && scope === "bookmarked",
   });
-  const bookmarked = bookmarkedData?.pages.flatMap((page) => page.items) as
-    | CommunityFlow[]
-    | undefined;
+  const bookmarked = useWithViewerFlags(
+    bookmarkedData?.pages.flatMap((page) => page.items),
+  );
 
   const flows = useMemo<OverviewFlow[]>(() => {
     const cloud: OverviewFlow[] = [

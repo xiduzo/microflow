@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { Loader2, Plus } from "lucide-react";
 
 import { trpc } from "@/lib/trpc";
+import { invalidateFlowLists, seedCreatedFlow } from "@/lib/flow-cache";
 import { authClient } from "@/account/auth-client";
 import { useActiveFlowStore } from "@/flows/active-flow";
 import {
@@ -61,12 +62,14 @@ export function CreateFlowDialog({ trigger, onSuccess, open: controlledOpen, onO
   };
 
   const createMutation = useMutation(trpc.flow.create.mutationOptions({
-    onSuccess: (result) => {
+    onSuccess: (result, variables) => {
       track("flow_created");
       toast.success("Flow created", {
         description: `${result.name} has been created`,
       });
-      queryClient.invalidateQueries({ queryKey: trpc.flow.list.queryKey() });
+      // The new flow is listed at once; the refetch then confirms it.
+      seedCreatedFlow(queryClient, { ...result, color: variables.color });
+      void invalidateFlowLists(queryClient);
       setActiveFlowId(result.id);
       setOpen(false);
       form.reset();

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { ReactFlowProvider } from "@xyflow/react";
 import { formatDistanceToNow } from "date-fns";
 import type { FlowEdge, FlowNode } from "@microflow/collab";
@@ -14,7 +14,7 @@ import {
 
 import { FlowThumbnail } from "@/flows/flow-thumbnail";
 import { Badge } from "@/ui/badge";
-import { Button } from "@/ui/button";
+import { Button, buttonVariants } from "@/ui/button";
 import {
   Card,
   CardAction,
@@ -99,12 +99,6 @@ export function CollaboratorFaces({
   );
 }
 
-function useOpenFlow() {
-  const navigate = useNavigate();
-  return (flowId: string) =>
-    navigate({ to: "/flow/$flowId/graph", params: { flowId } });
-}
-
 /** The most recently edited flow, given its own row-width header. */
 export function FlowSpotlight({
   flow,
@@ -113,19 +107,22 @@ export function FlowSpotlight({
   flow: OverviewFlow;
   onExport: () => void;
 }) {
-  const openFlow = useOpenFlow();
   const [shareOpen, setShareOpen] = useState(false);
 
+  // Links, not click handlers: hovering or focusing one preloads the flow
+  // (`defaultPreload: "intent"`), and they open in a new tab like any link.
   return (
     <section className="grid md:grid-cols-2 gap-6 items-center">
-      <button
-        onClick={() => openFlow(flow.id)}
-        className="aspect-video rounded-xl border overflow-hidden bg-background shadow-sm hover:ring-2 ring-primary/40 transition"
+      <Link
+        to="/flow/$flowId/graph"
+        params={{ flowId: flow.id }}
+        aria-label={`Open ${flow.name}`}
+        className="block aspect-video rounded-xl border overflow-hidden bg-background shadow-sm hover:ring-2 ring-primary/40 transition"
       >
         <ReactFlowProvider>
           <FlowThumbnail nodes={flow.nodes} edges={flow.edges} />
         </ReactFlowProvider>
-      </button>
+      </Link>
       <div className="flex flex-col gap-4">
         <span className="text-xs uppercase tracking-wide text-muted-foreground">
           Continue where you left off
@@ -141,9 +138,13 @@ export function FlowSpotlight({
           </span>
         </div>
         <div className="flex gap-2">
-          <Button size="lg" onClick={() => openFlow(flow.id)}>
+          <Link
+            to="/flow/$flowId/graph"
+            params={{ flowId: flow.id }}
+            className={buttonVariants({ size: "lg" })}
+          >
             Open flow
-          </Button>
+          </Link>
           {flow.role !== "local" ? (
             <Button variant="outline" size="lg" onClick={() => setShareOpen(true)}>
               <Share2Icon className="size-4 mr-2" />
@@ -177,23 +178,28 @@ export function FlowCard({
   onExport: () => void;
 }) {
   const navigate = useNavigate();
-  const openFlow = useOpenFlow();
   const [shareOpen, setShareOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const isLocal = flow.role === "local";
 
   return (
-    <Card
-      onClick={() => openFlow(flow.id)}
-      className="pt-0 cursor-pointer hover:bg-muted/40 transition"
-    >
+    <Card className="relative pt-0 hover:bg-muted/40 transition">
+      {/* The whole card is the link, so hovering it preloads the flow; the
+          menu sits above it and keeps its own clicks. */}
+      <Link
+        to="/flow/$flowId/graph"
+        params={{ flowId: flow.id }}
+        aria-label={`Open ${flow.name}`}
+        className="absolute inset-0 z-10 rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      />
       <div className="aspect-video border-b bg-background">
         <ReactFlowProvider>
           <FlowThumbnail nodes={flow.nodes} edges={flow.edges} />
         </ReactFlowProvider>
       </div>
 
-      <CardHeader>
+      {/* Drawn over the link but transparent to the pointer, except the menu. */}
+      <CardHeader className="relative z-20 pointer-events-none">
         <CardTitle className="flex items-center gap-2 min-w-0">
           <Dot color={flow.color} />
           <span className="truncate">{flow.name}</span>
@@ -224,7 +230,7 @@ export function FlowCard({
         </CardDescription>
 
         <CardAction
-          className="flex items-center gap-1"
+          className="pointer-events-auto flex items-center gap-1"
           onClick={(event) => event.stopPropagation()}
         >
           <CollaboratorFaces people={flow.people} size={20} />

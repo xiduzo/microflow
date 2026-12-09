@@ -7,8 +7,8 @@ import { trpc } from "@/lib/trpc";
 import {
   CollabFace,
   CommunityFlowCard,
+  useWithViewerFlags,
   type CommunityAuthor,
-  type CommunityFlow,
 } from "@/community/community-card";
 import { FlowCardSkeleton } from "@/flows/flow-list";
 import { Button } from "@/ui/button";
@@ -33,6 +33,7 @@ function PublicProfilePage() {
       { getNextPageParam: (lastPage) => lastPage.nextCursor }
     )
   );
+  const flows = useWithViewerFlags(data?.pages.flatMap((page) => page.items));
 
   if (error) {
     return (
@@ -44,9 +45,6 @@ function PublicProfilePage() {
 
   const author = data?.pages[0]?.author as CommunityAuthor & { createdAt: string | Date };
   const total = data?.pages[0]?.total ?? 0;
-  const flows = data?.pages.flatMap((page) => page.items) as
-    | CommunityFlow[]
-    | undefined;
 
   return (
     <div className="h-full overflow-auto flex flex-col pb-16">

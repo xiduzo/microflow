@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { trpc } from "@/lib/trpc";
-import { getSession } from "@/account/auth-client";
+import { getSession, refetchAuthSession } from "@/account/auth-client";
 import { Label } from "@/ui/label";
 import { Input } from "@/ui/input";
 import { Button } from "@/ui/button";
@@ -74,6 +74,9 @@ function ProfilePage() {
     trpc.profile.updateName.mutationOptions({
       onSuccess: () => {
         queryClient.invalidateQueries({ queryKey: trpc.profile.get.queryKey() });
+        // The auth client holds the name too (the sidebar, the presence name
+        // of the next Flow Session) and learns it only by asking again.
+        refetchAuthSession();
       },
       onError: (error) => {
         toast.error(error.message);

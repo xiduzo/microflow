@@ -4,6 +4,7 @@ import { toast } from "sonner";
 
 import { reportError } from "@/lib/report-error";
 import { trpc } from "@/lib/trpc";
+import { invalidateFlowLists } from "@/lib/flow-cache";
 import { randomFlowColor } from "../flow-colors";
 import { useOpenFlow } from "../use-open-flow";
 import { openTemplate } from "./open-template";
@@ -47,7 +48,7 @@ export function useOpenTemplate(route: string): (template: Template) => Promise<
           toast[level](title, { description });
         }
         if (report.where === "account") {
-          queryClient.invalidateQueries({ queryKey: trpc.flow.list.queryKey() });
+          void invalidateFlowLists(queryClient);
         }
         return report.where !== undefined;
       } finally {

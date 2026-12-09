@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { queryClient, trpc } from "@/lib/trpc";
+import { flowChangeEdits, flowDetailOptions, invalidateFlowLists } from "@/lib/flow-cache";
+import { applyOptimistic, rollback } from "@/lib/optimistic";
 import { LoadingState } from "@/ui/states/loading-state";
 import { ErrorState } from "@/ui/states/error-state";
 import { Button } from "@/ui/button";
@@ -57,8 +59,11 @@ export const Route = createFileRoute("/flow/$flowId/settings")({
 function RouteComponent() {
     const { flowId } = Route.useParams();
 
+    // The layout above reads the same query to build the Flow Session. Read
+    // with the same options, opening this page or focusing the window does not
+    // download the flow's document again.
     const { data, isLoading, error } = useQuery({
-        ...trpc.flow.get.queryOptions({ id: flowId }),
+        ...flowDetailOptions(flowId),
         enabled: flowId !== "local",
     });
 
@@ -73,14 +78,21 @@ function RouteComponent() {
 
     const updateFlow = useMutation(
         trpc.flow.update.mutationOptions({
-            onSuccess: () => {
-                queryClient.invalidateQueries({ queryKey: trpc.flow.list.queryKey() });
-                queryClient.invalidateQueries({
+            // The new name or colour shows at once, here and in every list.
+            onMutate: ({ id, name, color }) =>
+                applyOptimistic(queryClient, flowChangeEdits(id, { name, color })),
+            onError: (error, _variables, snapshot) => {
+                rollback(queryClient, snapshot);
+                toast.error(error.message);
+            },
+            onSettled: () => {
+                // Renames arrive as the user types. Only the last one in flight
+                // refetches, so an earlier answer cannot overwrite a later edit.
+                if (queryClient.isMutating({ mutationKey: trpc.flow.update.mutationKey() }) > 1) return;
+                void invalidateFlowLists(queryClient);
+                void queryClient.invalidateQueries({
                     queryKey: trpc.flow.get.queryKey({ id: flowId }),
                 });
-            },
-            onError: (error) => {
-                toast.error(error.message);
             },
         })
     );

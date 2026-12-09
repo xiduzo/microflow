@@ -21,7 +21,16 @@ export {
 } from "./indexeddb-sync-adapter";
 export { RecordingSyncAdapter } from "./recording-sync-adapter";
 
-export { createLocalSession, createCloudSession, provideHandleSets } from "./flow-session";
+export {
+  createLocalSession,
+  createCloudSession,
+  provideHandleSets,
+  confirmCloudAccess,
+  seedCloudSession,
+  purgeLocalCopy,
+} from "./flow-session";
+export { purgeCachedFlow, purgeCachedFlowsOf } from "./cloud-flow-cache";
+export { useSessionContent } from "./use-session-content";
 export type { HandleSets } from "./handle-pruning";
 export { createPreviewSession } from "./preview-session";
 export { PreviewFlowSessionProvider } from "./preview-flow-session-provider";
@@ -31,13 +40,10 @@ export {
   acquireCloudSession,
   releaseSession,
   evictSession,
+  sessionsHoldUnsavedEdits,
 } from "./session-registry";
 
-export {
-  FlowSessionContext,
-  FlowSessionProvider,
-  RemountOnAccessChange,
-} from "./flow-session-context";
+export { FlowSessionContext, FlowSessionProvider } from "./flow-session-context";
 export { useFlowSession } from "./use-flow-session";
 export { useLocalSession } from "./use-local-session";
 export { useCloudSession } from "./use-cloud-session";

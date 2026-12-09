@@ -1,5 +1,5 @@
 import { env } from "@microflow/env/web";
-import { polarClient } from "@polar-sh/better-auth";
+import { polarClient } from "@polar-sh/better-auth/client";
 import { createAuthClient } from "better-auth/react";
 import { emailOTPClient } from "better-auth/client/plugins";
 import { isDesktop } from "@/platform/platform";
@@ -42,11 +42,24 @@ export async function getSession() {
   }
 }
 
-/** customer.state that resolves to null when the server is unreachable. */
-export async function getCustomerState() {
-  try {
-    return await authClient.customer.state();
-  } catch {
-    return { data: null };
-  }
+/**
+ * Have the auth client ask the server who is signed in, and tell every
+ * `useSession()` the answer. For a change the auth client did not make
+ * itself: a rename through the API, a request the server refused as signed
+ * out.
+ */
+export function refetchAuthSession(): void {
+  authClient.$store.notify("$sessionSignal");
+}
+
+/**
+ * Whether this tab already knows someone is signed in, without asking the
+ * server: the session the auth client holds for `useSession`. `false` while
+ * that is still loading, so use it to skip work, never to refuse access.
+ */
+export function isKnownSignedIn(): boolean {
+  const session = authClient.$store.atoms.session?.get() as
+    | { data?: { user?: unknown } | null }
+    | undefined;
+  return !!session?.data?.user;
 }

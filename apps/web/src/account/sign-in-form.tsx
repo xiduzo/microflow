@@ -4,9 +4,10 @@ import { Mail } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import z from "zod";
+import { z } from "zod";
 
 import { authClient } from "@/account/auth-client";
+import { queryClient, trpc } from "@/lib/trpc";
 import { cn } from "@/ui/utils";
 
 import { Button } from "@/ui/button";
@@ -97,6 +98,9 @@ export function SignInForm({
         { email, otp: code },
         {
           onSuccess: () => {
+            // Community cards cached while signed out know nothing of this
+            // account's bookmarks or which flows are its own.
+            void queryClient.invalidateQueries({ queryKey: trpc.community.pathKey() });
             navigate({ to: safeRedirect(redirectTo) });
             toast.success("Signed in successfully");
           },

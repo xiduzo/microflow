@@ -11,6 +11,7 @@ import { useFlowSession } from "@/session";
 import { track } from "@/lib/analytics";
 import { reportError } from "@/lib/report-error";
 import { trpc } from "@/lib/trpc";
+import { invalidateFlowLists } from "@/lib/flow-cache";
 import { randomFlowColor } from "./flow-colors";
 import { encodeFlowFile } from "./flow-file";
 import { importFlowFile } from "./import-flow";
@@ -92,7 +93,7 @@ export function useImportFlow(route: string): () => void {
       }
       if (report.imported) {
         if (report.imported.where === "account") {
-          queryClient.invalidateQueries({ queryKey: trpc.flow.list.queryKey() });
+          void invalidateFlowLists(queryClient);
         }
         track("flow_imported", {
           via: "overview",

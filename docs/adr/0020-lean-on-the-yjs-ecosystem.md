@@ -83,6 +83,7 @@ Every custom component in the collaboration path, and why it exists.
 | `flow-update-dispatcher.ts`, senders | — | **Keep.** The Tauri/wasm runtime seam; nothing to do with Yjs. |
 | `session-status.ts`, `use-remote-drag.ts`, hooks | — | **Keep.** App-specific React glue over the adapters. |
 | `local-storage-sync-adapter.ts` | **`y-indexeddb`** | **Replaced.** Deleted; see below. |
+| `cloud-flow-cache.ts` | **`y-indexeddb`** | **Thin wrapper.** The library stores and loads the document. Ours is what it has no notion of: one copy per user and flow, an index so a purge can find every copy, and the purge rules of [ADR-0051](0051-a-cloud-flow-opens-from-the-copy-on-this-device.md). |
 | `recording-sync-adapter.ts` | — | **Keep.** Test double. |
 
 ### `local-storage-sync-adapter.ts` — deleted
@@ -110,9 +111,10 @@ back empty — a stale snapshot must never clobber newer stored work — and the
 old key is deliberately left in place, because it is the only copy of a local
 user's flow and leaving it means a rollback still finds it.
 
-The same package would also give **cloud** flows offline durability across a
-reload, which we do not have today at all. That is a larger change (it
-interacts with the server's authority over the document) and is not done.
+The same package keeps a copy of each **cloud** flow on the device: a repeat
+open renders from it, and edits made offline survive a reload. The server keeps
+its authority over the document and over access; the rules are in
+[ADR-0051](0051-a-cloud-flow-opens-from-the-copy-on-this-device.md).
 
 ## Consequences
 

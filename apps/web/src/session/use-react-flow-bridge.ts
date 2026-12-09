@@ -8,12 +8,16 @@ import { ReactFlowBridge } from "./react-flow-bridge";
  * per mount via `useState` lazy init (Strict Mode-safe — the state slot
  * survives the double-mount cycle), torn down on unmount.
  *
- * `doc` is expected to be invariant across the hook's lifetime — held by
- * the surrounding `FlowSession`, which never swaps its underlying doc.
+ * `doc` is the surrounding `FlowSession`'s document for the lifetime of the
+ * hook. It and `readOnly` change together when the session's access does
+ * (`withLiveAccess`); the bridge follows that in place, so the canvas is not
+ * remounted for it.
  */
 export function useReactFlowBridge(doc: FlowDocument, options: { readOnly?: boolean } = {}) {
   const [bridge] = useState(() => new ReactFlowBridge(doc, options));
+  const readOnly = options.readOnly ?? false;
 
+  useEffect(() => bridge.setAccess(doc, readOnly), [bridge, doc, readOnly]);
   useEffect(() => () => bridge.destroy(), [bridge]);
 
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);

@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
+import { useDebouncedValue } from "@tanstack/react-pacer";
 import { createFileRoute } from "@tanstack/react-router";
 import { EarthIcon, SearchIcon } from "lucide-react";
 
 import { trpc } from "@/lib/trpc";
 import {
   CommunityFlowCard,
-  type CommunityFlow,
+  useWithViewerFlags,
 } from "@/community/community-card";
 import { FlowCardSkeleton } from "@/flows/flow-list";
 import { Button } from "@/ui/button";
@@ -28,17 +29,23 @@ type Sort = (typeof SORTS)[number]["key"];
 function CommunityPage() {
   const [sort, setSort] = useState<Sort>("popular");
   const [search, setSearch] = useState("");
+  // The input follows every keystroke; the server is asked once typing pauses.
+  const [debouncedSearch] = useDebouncedValue(search, { wait: 200 });
 
   const { data, isLoading, hasNextPage, fetchNextPage, isFetchingNextPage } =
     useInfiniteQuery(
       trpc.community.list.infiniteQueryOptions(
-        { sort, search: search || undefined },
-        { getNextPageParam: (lastPage) => lastPage.nextCursor }
+        { sort, search: debouncedSearch || undefined },
+        {
+          getNextPageParam: (lastPage) => lastPage.nextCursor,
+          // The previous results stay up while the next search or sort loads,
+          // instead of the grid collapsing to skeletons on every change.
+          placeholderData: keepPreviousData,
+        }
       )
     );
-  const flows = data?.pages.flatMap((page) => page.items) as
-    | CommunityFlow[]
-    | undefined;
+  // The cards are the same for everyone; the viewer's own bookmarks are merged in.
+  const flows = useWithViewerFlags(data?.pages.flatMap((page) => page.items));
 
   return (
     <div className="h-full overflow-auto flex flex-col pb-16">

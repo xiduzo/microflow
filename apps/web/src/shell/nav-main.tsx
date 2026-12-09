@@ -12,7 +12,7 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/ui/sidebar";
-import { useNavigate, useLocation } from "@tanstack/react-router";
+import { useNavigate, useLocation, useRouter } from "@tanstack/react-router";
 
 export function NavMain(props: Props) {
   const location = useLocation();
@@ -106,11 +106,21 @@ export function NavMain(props: Props) {
 
 function LinkOrAction({ item, isActive }: { item: Item; isActive?: boolean }) {
   const navigate = useNavigate();
+  const router = useRouter();
+
+  // What a `<Link>` does on hover and focus (`defaultPreload: "intent"`): the
+  // route's code is fetched and its loader runs, so the page is there on the
+  // click. The circuit tab's loader is what starts the circuit build.
+  const preload = () => {
+    if ("url" in item) void router.preloadRoute({ to: item.url }).catch(() => {});
+  };
 
   return (
     <SidebarMenuButton
       tooltip={item.title}
       isActive={isActive}
+      onMouseEnter={preload}
+      onFocus={preload}
       onClick={() => {
         if ("url" in item) {
           navigate({ to: item.url });

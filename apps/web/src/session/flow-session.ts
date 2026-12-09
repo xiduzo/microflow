@@ -1,6 +1,12 @@
 import * as Y from "yjs";
-import { FlowDocument, SyncProvider } from "@microflow/collab";
+import {
+  FlowDocument,
+  SyncProvider,
+  classifyClose,
+  type SyncProviderEvents,
+} from "@microflow/collab";
 import { reportError } from "@/lib/report-error";
+import { CloudFlowCache } from "./cloud-flow-cache";
 import { startHandlePruning, type HandleSets } from "./handle-pruning";
 import { IndexeddbSyncAdapter } from "./indexeddb-sync-adapter";
 import { readOnlyDocument } from "./read-only-document";
@@ -11,6 +17,7 @@ import {
   initialSessionStatusState,
   localSessionStatus,
   type FlowSessionStatus,
+  type SessionStatusSource,
   type SessionStatusStore,
 } from "./session-status";
 import type { RemoteSyncAdapter, SyncAdapter } from "./sync-adapter";
@@ -75,7 +82,74 @@ export type CreateCloudSessionOptions = {
   initialData?: Uint8Array;
   /** The local user's Flow Role, from `flow.get`. Viewers get a read-only session. */
   role?: FlowRole;
+  /**
+   * Open before the server has stated the user's access: the session is
+   * read-only until `confirmCloudAccess` (the role `flow.get` returned) or the
+   * room (its access message) says otherwise. Ignored when `role` is given.
+   */
+  awaitAccess?: boolean;
+  /**
+   * Keep a copy of the flow on this device (`CloudFlowCache`) and open from it:
+   * a repeat open has content before the network answers.
+   */
+  localCopy?: boolean;
 };
+
+/** Transaction origin of a server snapshot applied after the session was made. */
+const SEED_ORIGIN = "seed";
+
+/** What a cloud session offers beyond `FlowSession`, reached through the functions below. */
+type CloudSessionControls = {
+  content: ContentStore;
+  confirmAccess(role: FlowRole): void;
+  seed(snapshot: Uint8Array | undefined): void;
+  purgeLocalCopy(): Promise<void>;
+};
+
+const cloudControls = new WeakMap<FlowSession, CloudSessionControls>();
+
+/** Whether a session's document has something to show yet. */
+type ContentStore = {
+  getSnapshot(): boolean;
+  subscribe(listener: () => void): () => void;
+};
+
+const ALWAYS_HAS_CONTENT: ContentStore = { getSnapshot: () => true, subscribe: () => () => {} };
+
+/**
+ * Whether the session's document holds the flow, from any source: the copy on
+ * this device, a server snapshot, or the room's sync. `false` only for a cloud
+ * session still waiting on all three; the editor shows a loading state then,
+ * since an empty canvas would read as an empty flow.
+ */
+export function sessionContent(session: FlowSession): ContentStore {
+  return cloudControls.get(session)?.content ?? ALWAYS_HAS_CONTENT;
+}
+
+/**
+ * Tell a session opened with `awaitAccess` the role `flow.get` returned. The
+ * room's own statement wins: once it has spoken this does nothing.
+ */
+export function confirmCloudAccess(session: FlowSession, role: FlowRole): void {
+  cloudControls.get(session)?.confirmAccess(role);
+}
+
+/**
+ * Hand a session the server snapshot `flow.get` returned. Applied while no
+ * socket is open: with one, the room's sync carries the same state, and a
+ * snapshot applied then would be sent straight back to the room as an edit.
+ * A snapshot handed over while the socket is open and not in sync yet is held:
+ * it is applied when that socket closes before the sync, and dropped when the
+ * sync completes (`holdSeedWhileConnected`).
+ */
+export function seedCloudSession(session: FlowSession, snapshot: Uint8Array | undefined): void {
+  cloudControls.get(session)?.seed(snapshot);
+}
+
+/** Delete this session's copy on the device, and keep none from here on. */
+export function purgeLocalCopy(session: FlowSession): Promise<void> {
+  return cloudControls.get(session)?.purgeLocalCopy() ?? Promise.resolve();
+}
 
 /**
  * The session never writes flow meta on open. The server seeds `meta.name`
@@ -85,6 +159,19 @@ export type CreateCloudSessionOptions = {
  */
 export function createCloudSession(options: CreateCloudSessionOptions): FlowSession {
   const doc = FlowDocument.createEmpty();
+  // Registered before the provider's own listener, so that when the provider
+  // reports a change as a local edit, the origin of that change is known here.
+  let lastOrigin: unknown = null;
+  doc.doc.on("update", (_update: Uint8Array, origin: unknown) => {
+    lastOrigin = origin;
+  });
+  let hasContent = options.initialData !== undefined;
+  const contentListeners = new Set<() => void>();
+  const gotContent = () => {
+    if (hasContent) return;
+    hasContent = true;
+    for (const listener of contentListeners) listener();
+  };
   // Seed before the socket syncs, and keep the seed out of the undo history
   // so ctrl-Z cannot unwind into an empty document. A seed persisted before
   // ADR-0019 is deliberately NOT upgraded here: the server upgrades the room
@@ -107,12 +194,176 @@ export function createCloudSession(options: CreateCloudSessionOptions): FlowSess
   // compile-time proof.
   const sync: RemoteSyncAdapter = provider;
   const role = options.role ?? null;
-  const readOnly = role === "viewer";
+  const awaitingAccess = options.awaitAccess === true && options.role === undefined;
+  const readOnly = awaitingAccess || role === "viewer";
+
+  const cache = options.localCopy
+    ? new CloudFlowCache(doc.doc, options.user.id, options.flowId)
+    : null;
+
+  // The stored copy loading and a server snapshot are the document catching
+  // up, not edits the room is waiting for: the status must not count them.
+  const isCatchUp = (origin: unknown) => origin === SEED_ORIGIN || cache?.isOrigin(origin) === true;
+  const source: SessionStatusSource = {
+    get state() {
+      return provider.state;
+    },
+    get access() {
+      return provider.access;
+    },
+    on: (event, callback) => {
+      if (event !== "localUpdate") return provider.on(event, callback as never);
+      return provider.on("localUpdate", () => {
+        if (isCatchUp(lastOrigin)) return;
+        cache?.setUnsynced(true);
+        (callback as () => void)();
+      });
+    },
+  };
 
   const status = new SessionStatusMachine(initialSessionStatusState({ readOnly }));
-  const unbind = bindSessionStatus(status, provider);
+  const unbindStatus = bindSessionStatus(status, source);
 
-  return makeSession("cloud", options.flowId, doc, sync, readOnly, role, status, unbind);
+  const unbindCache = cache ? followLocalCopy(cache, provider, status, gotContent) : () => {};
+  const offSynced = provider.on("synced", gotContent);
+  const seeding = holdSeedWhileConnected(provider, (snapshot) => {
+    if (snapshot) Y.applyUpdate(doc.doc, snapshot, SEED_ORIGIN);
+    gotContent();
+  });
+
+  const session = makeSession("cloud", options.flowId, doc, sync, readOnly, role, status, () => {
+    unbindStatus();
+    unbindCache();
+    offSynced();
+    seeding.stop();
+    contentListeners.clear();
+    cache?.destroy();
+  });
+
+  cloudControls.set(session, {
+    content: {
+      getSnapshot: () => hasContent,
+      subscribe: (listener) => {
+        contentListeners.add(listener);
+        return () => contentListeners.delete(listener);
+      },
+    },
+    confirmAccess: (confirmed) => {
+      if (provider.access !== null) return;
+      status.dispatch({ type: "access", access: confirmed === "viewer" ? "read" : "write" });
+    },
+    seed: seeding.seed,
+    purgeLocalCopy: () => cache?.purge() ?? Promise.resolve(),
+  });
+  return session;
+}
+
+/** The slice of `SyncProvider` a held seed follows. A fake satisfies it in tests. */
+export type SeedSource = Pick<SyncProvider, "isSynced" | "isConnected"> & {
+  on(event: "state", callback: SyncProviderEvents["state"]): () => void;
+};
+
+/**
+ * Decide when a server snapshot may be applied to a session's document
+ * (`seedCloudSession`).
+ *
+ * - No socket is open: `apply` it now.
+ * - The room is in sync: the document has the room's state, which is newer
+ *   than any snapshot. The snapshot is dropped.
+ * - A socket is open and the sync has not completed: the snapshot is held.
+ *   Applied now it would go to the room as an edit. When the socket then
+ *   closes before the sync, the snapshot is all there is, and it is applied;
+ *   when the sync completes, it is dropped.
+ *
+ * `apply` is also called for an `undefined` snapshot: the server has no
+ * document for the flow, which is an answer too (an empty flow).
+ */
+export function holdSeedWhileConnected(
+  provider: SeedSource,
+  apply: (snapshot: Uint8Array | undefined) => void,
+): { seed(snapshot: Uint8Array | undefined): void; stop(): void } {
+  let held: { snapshot: Uint8Array | undefined } | null = null;
+  const settle = () => {
+    if (!held) return;
+    if (provider.isSynced) {
+      held = null;
+      return;
+    }
+    if (provider.isConnected()) return;
+    const { snapshot } = held;
+    held = null;
+    apply(snapshot);
+  };
+  const off = provider.on("state", settle);
+  return {
+    seed(snapshot) {
+      held = { snapshot };
+      settle();
+    },
+    stop() {
+      off();
+      held = null;
+    },
+  };
+}
+
+/** The slice of `SyncProvider` a local copy follows. A fake satisfies it in tests. */
+export type LocalCopySource = Pick<SyncProvider, "access" | "isSynced"> & {
+  on<K extends "accessDenied" | "access" | "ack">(
+    event: K,
+    callback: SyncProviderEvents[K],
+  ): () => void;
+};
+
+/**
+ * Keep a session's local copy honest about the server's authority (ADR-0051).
+ *
+ * - The copy has content: the session has something to show.
+ * - The room refuses the user for good (a terminal close): the copy is deleted.
+ * - The copy holds edits the room never confirmed, and the room grants read
+ *   access only: those edits will not be accepted, so the copy is deleted (a
+ *   reload shows the server's flow) and the status counts them as unsaved.
+ * - The room confirms it stored what this client sent: nothing is unconfirmed.
+ */
+export function followLocalCopy(
+  cache: CloudFlowCache,
+  provider: LocalCopySource,
+  status: SessionStatusMachine,
+  gotContent: () => void,
+): () => void {
+  let live = true;
+  void cache.whenRestored.then((restored) => {
+    if (!live || !restored) return;
+    gotContent();
+    // Edits from an earlier session that never reached the room are still
+    // only here. Count them, so "unsynced" is true until the room takes them.
+    if (cache.openedUnsynced) status.dispatch({ type: "local-update" });
+    if (provider.access === "read") dropUnconfirmed();
+  });
+
+  const dropUnconfirmed = () => {
+    if (cache.hasUnsynced) void cache.purge();
+  };
+  const unsubs = [
+    provider.on("accessDenied", (_reason, code) => {
+      if (classifyClose(code) === "terminal") void cache.purge();
+    }),
+    provider.on("access", (access) => {
+      if (access === "read") dropUnconfirmed();
+    }),
+    provider.on("ack", () => {
+      // The room acks on join too, before it has this client's edits, and it
+      // acks a reader whose edits it dropped. Neither confirms anything.
+      const { unsyncedChanges, readOnly } = status.getSnapshot();
+      if (provider.isSynced && provider.access === "write" && !readOnly && unsyncedChanges === 0) {
+        cache.setUnsynced(false);
+      }
+    }),
+  ];
+  return () => {
+    live = false;
+    unsubs.forEach((unsub) => unsub());
+  };
 }
 
 /** The writable document behind a session, for `withLiveAccess`. */

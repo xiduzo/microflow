@@ -217,7 +217,7 @@ export const PROBE_DB = "microflow-idb-probe";
  * browser's error otherwise. A blocked open stays pending; the adapter's
  * timeout then moves it to `stalled` while the probe keeps waiting.
  */
-function probeIndexedDb(): Promise<void> {
+export function probeIndexedDb(): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     try {
       const request = indexedDB.open(PROBE_DB);

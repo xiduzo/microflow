@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { FlowDocument, type FlowNode } from "@microflow/collab";
 import type { NodeChange } from "@xyflow/react";
 import { ReactFlowBridge } from "./react-flow-bridge";
+import { readOnlyDocument } from "./read-only-document";
 import { RecordingSyncAdapter } from "./recording-sync-adapter";
 
 // -------------------------------------------------------------------------
@@ -402,5 +403,57 @@ describe("ReactFlowBridge — classifyNodeChange", () => {
     expect(ReactFlowBridge.classifyNodeChange({ type: "select", id: "x", selected: true })).toBe(
       "ephemeral",
     );
+  });
+});
+
+// =========================================================================
+// Live access: the bridge follows it in place
+// =========================================================================
+describe("ReactFlowBridge — access changes without a new bridge", () => {
+  test("opened read-only and then granted write access, it writes, and keeps node identity and selection", async () => {
+    const doc = FlowDocument.createEmpty();
+    doc.addNode(mkNode("n1"));
+    doc.addNode(mkNode("n2"));
+    const bridge = new ReactFlowBridge(readOnlyDocument(doc), { readOnly: true });
+    bridge.applyNodeChanges([{ type: "select", id: "n1", selected: true }]);
+    const before = bridge.getSnapshot().nodes;
+
+    bridge.setAccess(doc, false);
+    expect(bridge.readOnly).toBe(false);
+    // The same objects: React Flow re-renders and remounts nothing.
+    expect(bridge.getSnapshot().nodes).toBe(before);
+    expect(before.find((n) => n.id === "n1")?.selected).toBe(true);
+
+    bridge.applyNodeChanges([{ type: "position", id: "n2", position: { x: 40, y: 50 }, dragging: false }]);
+    bridge.flush();
+    expect(doc.getNode("n2")?.position).toEqual({ x: 40, y: 50 });
+  });
+
+  test("demoted, it drops what was not written yet and shows the document", () => {
+    const doc = FlowDocument.createEmpty();
+    doc.addNode(mkNode("n1"));
+    const bridge = new ReactFlowBridge(doc);
+    bridge.applyNodeChanges([{ type: "select", id: "n1", selected: true }]);
+    bridge.applyNodeChanges([{ type: "position", id: "n1", position: { x: 9, y: 9 }, dragging: false }]);
+
+    bridge.setAccess(readOnlyDocument(doc), true);
+    bridge.flush();
+    expect(doc.getNode("n1")?.position).toEqual({ x: 0, y: 0 });
+    const shown = bridge.getSnapshot().nodes.find((n) => n.id === "n1");
+    expect(shown?.position).toEqual({ x: 0, y: 0 });
+    expect(shown?.selected).toBe(true);
+
+    // And accepts nothing from here on.
+    bridge.applyNodeChanges([{ type: "remove", id: "n1" }]);
+    bridge.flush();
+    expect(doc.hasNode("n1")).toBe(true);
+  });
+
+  test("a peer's change still reaches the snapshot after the access changed", () => {
+    const doc = FlowDocument.createEmpty();
+    const bridge = new ReactFlowBridge(readOnlyDocument(doc), { readOnly: true });
+    bridge.setAccess(doc, false);
+    doc.addNode(mkNode("n1"));
+    expect(bridge.getSnapshot().nodes.map((n) => n.id)).toEqual(["n1"]);
   });
 });

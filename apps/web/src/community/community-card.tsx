@@ -1,4 +1,4 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link } from "@tanstack/react-router";
 import { ReactFlowProvider } from "@xyflow/react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { BookmarkIcon, GitForkIcon } from "lucide-react";
@@ -6,6 +6,13 @@ import { toast } from "sonner";
 import type { FlowEdge, FlowNode } from "@microflow/collab";
 
 import { trpc } from "@/lib/trpc";
+import { applyOptimistic, cacheEdit, rollback } from "@/lib/optimistic";
+import {
+  bookmarkedIn,
+  withBookmarkCountMoved,
+  withBookmarkSet,
+  type ViewerFlags,
+} from "./bookmark-cache";
 import { authClient } from "@/account/auth-client";
 import { FlowThumbnail } from "@/flows/flow-thumbnail";
 import { Button } from "@/ui/button";
@@ -26,7 +33,14 @@ export type CommunityAuthor = {
   collabIcon: string;
 };
 
-/** A published flow as the community endpoints return it. */
+// The one public entry of this vertical: routes take the flags hook from here.
+export { useWithViewerFlags } from "./viewer-flags";
+
+/**
+ * A published flow as a card shows it: what the community endpoints return,
+ * plus the viewer's own flags (`isOwn`, `bookmarked`), which come from
+ * `community.viewerFlags` and are merged in by `useWithViewerFlags`.
+ */
 export type CommunityFlow = {
   id: string;
   name: string;
@@ -42,18 +56,67 @@ export type CommunityFlow = {
   bookmarked: boolean;
 };
 
-/** Invalidate every query that renders bookmark state. */
+/**
+ * Toggle a bookmark. The viewer's flag for the flow flips at once and every
+ * cached card of it counts one up or down; a failure puts both back. Only the
+ * viewer's bookmark list is refetched, since which flows are in it is the one
+ * thing the flip cannot show.
+ */
 export function useToggleBookmark() {
   const queryClient = useQueryClient();
   const { data: session } = authClient.useSession();
   const isSignedIn = !!session?.user;
 
+  /** What each cached flags query that covers the flow says about its bookmark. */
+  const shownBookmarked = (flowId: string) =>
+    queryClient
+      .getQueriesData({ queryKey: trpc.community.viewerFlags.pathKey() })
+      .map(([, flags]) => bookmarkedIn(flags, flowId))
+      .filter((shown) => shown !== undefined);
+
   const mutation = useMutation(
     trpc.community.toggleBookmark.mutationOptions({
-      onSuccess: () => {
-        queryClient.invalidateQueries({ queryKey: trpc.community.pathKey() });
+      onMutate: ({ flowId }) => {
+        // Where the bookmark stands, as far as the cached flags know. Flags
+        // that have not loaded read as "not bookmarked"; `onSuccess` corrects
+        // that from the server's answer.
+        const bookmarked = !shownBookmarked(flowId).some(Boolean);
+        const by = bookmarked ? 1 : -1;
+        return applyOptimistic(queryClient, [
+          cacheEdit<ViewerFlags>(trpc.community.viewerFlags.pathKey(), (flags) =>
+            withBookmarkSet(flags, flowId, bookmarked),
+          ),
+          // Each query that carries cards, by name: `viewerFlags` shares the
+          // `community` path and holds no cards.
+          ...[
+            trpc.community.list.pathKey(),
+            trpc.community.get.pathKey(),
+            trpc.community.byAuthor.pathKey(),
+            trpc.community.bookmarks.pathKey(),
+          ].map((queryKey) =>
+            cacheEdit(queryKey, (data) => withBookmarkCountMoved(data, flowId, by)),
+          ),
+        ]);
       },
-      onError: (error) => toast.error(error.message),
+      onSuccess: (result, { flowId }) => {
+        // The flip assumed the cached flags were right about where the
+        // bookmark stood. When they did not cover the flow, or the server
+        // ended up elsewhere, ask it for the flags and every card again.
+        const shown = shownBookmarked(flowId);
+        if (shown.length === 0 || shown.some((flag) => flag !== result.bookmarked)) {
+          queryClient.invalidateQueries({ queryKey: trpc.community.pathKey() });
+        }
+      },
+      onError: (error, _variables, snapshot) => {
+        rollback(queryClient, snapshot);
+        // A flags fetch the edit cancelled before it had data has nothing to
+        // roll back to: ask again.
+        queryClient.invalidateQueries({ queryKey: trpc.community.viewerFlags.pathKey() });
+        toast.error(error.message);
+      },
+      onSettled: () => {
+        queryClient.invalidateQueries({ queryKey: trpc.community.bookmarks.pathKey() });
+      },
     })
   );
 
@@ -138,22 +201,24 @@ export function AuthorLink({
 }
 
 export function CommunityFlowCard({ flow }: { flow: CommunityFlow }) {
-  const navigate = useNavigate();
-
   return (
-    <Card
-      onClick={() =>
-        navigate({ to: "/community/$flowId", params: { flowId: flow.id } })
-      }
-      className="pt-0 cursor-pointer hover:bg-muted/40 transition"
-    >
+    <Card className="relative pt-0 hover:bg-muted/40 transition">
+      {/* The whole card is the link (so hovering it preloads the flow); the
+          author and bookmark controls sit above it and keep their own clicks. */}
+      <Link
+        to="/community/$flowId"
+        params={{ flowId: flow.id }}
+        aria-label={flow.name}
+        className="absolute inset-0 z-10 rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      />
       <div className="aspect-video border-b bg-background">
         <ReactFlowProvider>
           <FlowThumbnail nodes={flow.nodes} edges={flow.edges} />
         </ReactFlowProvider>
       </div>
 
-      <CardHeader>
+      {/* Drawn over the link but transparent to the pointer, except the controls. */}
+      <CardHeader className="relative z-20 pointer-events-none">
         <CardTitle className="flex items-center gap-2 min-w-0">
           <span
             style={{ backgroundColor: flow.color ?? "var(--foreground)" }}
@@ -169,7 +234,7 @@ export function CommunityFlowCard({ flow }: { flow: CommunityFlow }) {
         )}
 
         <div
-          className="flex items-center gap-3 text-sm text-muted-foreground pt-1"
+          className="pointer-events-auto flex items-center gap-3 text-sm text-muted-foreground pt-1"
           onClick={(event) => event.stopPropagation()}
         >
           <AuthorLink author={flow.author} className="mr-auto" />

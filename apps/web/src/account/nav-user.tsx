@@ -12,12 +12,15 @@ import {
   User,
   User2Icon,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { authClient } from "@/account/auth-client";
+import { createSessionEndTracker, noteSigningOut } from "@/account/session-end";
 import { trpc } from "@/lib/trpc";
+import { purgeCachedFlowsOf } from "@/session";
 import { useActiveFlowStore } from "@/flows/active-flow";
 import { isDesktop } from "@/platform/platform";
 import { Avatar, AvatarFallback, AvatarImage } from "@/ui/avatar";
@@ -49,10 +52,41 @@ type Props = {
   user: User;
 };
 
+/**
+ * Nothing of an account stays cached for the next one on this device: its
+ * flows and profile go, the copies of its flows kept on this device (ADR-0051)
+ * go, and the Community is asked again for the cards it marked as theirs or
+ * bookmarked.
+ */
+function forgetAccount(queryClient: QueryClient, userId: string): void {
+  void purgeCachedFlowsOf(userId);
+  queryClient.removeQueries({ queryKey: trpc.flow.pathKey() });
+  queryClient.removeQueries({ queryKey: trpc.profile.pathKey() });
+  void queryClient.invalidateQueries({ queryKey: trpc.community.pathKey() });
+}
+
+/**
+ * Forget an account whose sign-in ended without the "Log out" below: the
+ * session expired, or the user signed out in another tab. Only on the
+ * server's word (`isSignedOut`); a server that cannot be reached ends nothing.
+ */
+function useForgetAccountOnSessionEnd(queryClient: QueryClient): void {
+  const auth = authClient.useSession();
+  const [endedUser] = useState(createSessionEndTracker);
+  const { data, error, isPending } = auth;
+  useEffect(() => {
+    const userId = endedUser({ data, error, isPending });
+    if (userId === null) return;
+    forgetAccount(queryClient, userId);
+    noteSigningOut(false);
+  }, [endedUser, queryClient, data, error, isPending]);
+}
+
 export function NavUser({ user }: Props) {
   const { isMobile } = useSidebar();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  useForgetAccountOnSessionEnd(queryClient);
   const setActiveFlowId = useActiveFlowStore((s) => s.setActiveFlowId);
 
   // Fetch user profile settings if signed in
@@ -188,23 +222,29 @@ export function NavUser({ user }: Props) {
             <DropdownMenuSeparator />
             <DropdownMenuItem
               onClick={async () => {
-                await authClient.signOut({
-                  fetchOptions: {
-                    onSuccess: () => {
-                      if (isDesktop()) {
-                        localStorage.removeItem("bearer_token");
-                      }
-                      queryClient.removeQueries({
-                        queryKey: trpc.flow.list.queryOptions().queryKey,
-                      });
-                      setActiveFlowId("local");
-                      navigate({ to: "/" });
+                // This sign-out leaves the page by itself, below.
+                noteSigningOut(true);
+                try {
+                  await authClient.signOut({
+                    fetchOptions: {
+                      onSuccess: () => {
+                        if (isDesktop()) {
+                          localStorage.removeItem("bearer_token");
+                        }
+                        forgetAccount(queryClient, user.id);
+                        setActiveFlowId("local");
+                        navigate({ to: "/" });
+                      },
+                      onError: (error) => {
+                        noteSigningOut(false);
+                        toast.error(error.error.message || "Failed to sign out");
+                      },
                     },
-                    onError: (error) => {
-                      toast.error(error.error.message || "Failed to sign out");
-                    },
-                  },
-                });
+                  });
+                } catch (error) {
+                  noteSigningOut(false);
+                  throw error;
+                }
               }}
             >
               <LogOut />

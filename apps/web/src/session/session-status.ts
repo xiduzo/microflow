@@ -51,8 +51,9 @@ export type FlowSessionStatus = {
   readonly readOnly: boolean;
   /**
    * Local edits the room has not received yet — made while offline (or after
-   * access was lost). Cloud flows have no local persistence (ADR-0020), so a
-   * reload loses these; the number exists so that is visible.
+   * access was lost). The copy on this device keeps them across a reload
+   * (ADR-0051) and the next sync delivers them, unless the room then grants
+   * read access only; the number exists so that they are visible.
    */
   readonly unsyncedChanges: number;
   /** Persist time from the room's last ack, when one carried a time. */

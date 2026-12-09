@@ -4,6 +4,9 @@ import { useNavigate } from "@tanstack/react-router";
 import { Loader2, Trash2, WaypointsIcon } from "lucide-react";
 
 import { trpc } from "@/lib/trpc";
+import { flowRemovalEdits, invalidateFlowLists } from "@/lib/flow-cache";
+import { applyOptimistic, rollback } from "@/lib/optimistic";
+import { purgeCachedFlow } from "@/session";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -48,8 +51,19 @@ export function DeleteFlowDialog({ flow, trigger, onSuccess, open: controlledOpe
 
   const deleteMutation = useMutation(
     trpc.flow.delete.mutationOptions({
+      // The flow leaves every list at once. On the overview that also takes
+      // this dialog away with its card; the callbacks below still run.
+      onMutate: ({ id }) => applyOptimistic(queryClient, flowRemovalEdits(id)),
+      onError: (error, _variables, snapshot) => {
+        rollback(queryClient, snapshot);
+        toast.error("Failed to delete flow", { description: error.message });
+      },
+      onSettled: () => {
+        void invalidateFlowLists(queryClient);
+      },
       onSuccess: (result) => {
-        queryClient.invalidateQueries({ queryKey: trpc.flow.list.queryKey() });
+        // Nobody on this device keeps a copy of a flow that no longer exists.
+        void purgeCachedFlow(result.id);
         setOpen(false);
         form.reset();
         navigate({ to: "/" });

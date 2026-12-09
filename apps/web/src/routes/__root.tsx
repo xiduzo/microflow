@@ -1,4 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
+import { lazy, Suspense } from "react";
 
 import {
   HeadContent,
@@ -27,7 +28,6 @@ import { TanStackRouterDevtools } from "@tanstack/react-router-devtools";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
 import { MicroflowDevtools } from "@/devtools/microflow-devtools";
 import { useBackendLogs } from "@/devtools/use-backend-logs";
-import ReactConfetti from "react-confetti";
 import { useFirstArduinoConnection } from "@/board/use-first-arduino-connection";
 import { useSidebarStore } from "@/shell/sidebar";
 import { RootErrorComponent } from "@/shell/failure-screens";
@@ -61,6 +61,9 @@ export const Route = createRootRouteWithContext<RouterAppContext>()({
   }),
 });
 
+// Shown once, at the first board connection: fetched then.
+const ReactConfetti = lazy(() => import("react-confetti"));
+
 function RootComponent() {
   const showConfetti = useFirstArduinoConnection();
   const sidebarOpen = useSidebarStore((s) => s.sidebarOpen);
@@ -71,13 +74,15 @@ function RootComponent() {
       <HeadContent />
       <Board />
       {showConfetti && (
-        <ReactConfetti
-          style={{ position: "fixed", inset: 0, zIndex: 9999, pointerEvents: "none" }}
-          width={window.innerWidth}
-          height={window.innerHeight}
-          recycle={false}
-          numberOfPieces={500}
-        />
+        <Suspense fallback={null}>
+          <ReactConfetti
+            style={{ position: "fixed", inset: 0, zIndex: 9999, pointerEvents: "none" }}
+            width={window.innerWidth}
+            height={window.innerHeight}
+            recycle={false}
+            numberOfPieces={500}
+          />
+        </Suspense>
       )}
       <ThemeProvider
         attribute="class"

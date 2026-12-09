@@ -1,21 +1,5 @@
-import { createFileRoute, redirect } from "@tanstack/react-router";
-import { getSession } from "@/account/auth-client";
+import { createFileRoute } from "@tanstack/react-router";
 
-export const Route = createFileRoute("/flow/$flowId/code")({
-    beforeLoad: async ({ params }) => {
-        const session = await getSession();
-
-        if (params.flowId === "local") {
-            return { session };
-        }
-
-        if (!session.data) {
-            throw redirect({
-                to: "/login",
-                search: { redirect: `/flow/${params.flowId}/code` },
-            });
-        }
-
-        return { session };
-    },
-});
+// Who may open a flow is the parent `/flow/$flowId` route's business; this
+// route adds nothing to wait on. Its component is in `code.lazy.tsx`.
+export const Route = createFileRoute("/flow/$flowId/code")({});

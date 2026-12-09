@@ -10,8 +10,12 @@ import {
   acquireSession,
   peekSession,
   releaseSession,
+  sessionsHoldUnsavedEdits,
 } from "./session-registry";
-import { createLocalSession, provideHandleSets } from "./flow-session";
+import { FlowDocument } from "@microflow/collab";
+import { createLocalSession, makeSession, provideHandleSets } from "./flow-session";
+import { RecordingSyncAdapter } from "./recording-sync-adapter";
+import { constantSessionStatus, type FlowSessionStatus } from "./session-status";
 
 afterEach(() => {
   __resetRegistry();
@@ -120,5 +124,41 @@ describe("SessionRegistry render-time peek", () => {
     releaseSession("local");
     expect(__peekRegistry("local")?.refs).toBe(0);
     expect(__peekRegistry("local")?.pendingDestroy).not.toBeNull();
+  });
+});
+
+describe("whether an open session holds edits a reload could lose", () => {
+  /** A session whose status is `status`, whatever its document holds. */
+  function sessionWith(flowId: string, status: Partial<FlowSessionStatus>) {
+    const base = constantSessionStatus(false).getSnapshot();
+    const snapshot = { ...base, ...status };
+    const doc = FlowDocument.createEmpty();
+    return makeSession(
+      "cloud",
+      flowId,
+      doc,
+      new RecordingSyncAdapter({ doc, user: { id: "u1", name: "Tester" } }),
+      false,
+      "editor",
+      { getSnapshot: () => snapshot, subscribe: () => () => {} },
+    );
+  }
+
+  test("no session, or sessions with everything delivered: nothing is held", () => {
+    expect(sessionsHoldUnsavedEdits()).toBe(false);
+    acquireSession("a", () => sessionWith("a", { kind: "saved" }));
+    acquireSession("b", () => sessionWith("b", { kind: "saving" }));
+    expect(sessionsHoldUnsavedEdits()).toBe(false);
+  });
+
+  test("a cloud flow with edits the room has not received holds them", () => {
+    acquireSession("a", () => sessionWith("a", { kind: "saved" }));
+    acquireSession("b", () => sessionWith("b", { kind: "offline", unsyncedChanges: 2 }));
+    expect(sessionsHoldUnsavedEdits()).toBe(true);
+  });
+
+  test("a local flow whose storage failed holds its edits", () => {
+    acquireSession("local", () => sessionWith("local", { kind: "local-unsaved" }));
+    expect(sessionsHoldUnsavedEdits()).toBe(true);
   });
 });

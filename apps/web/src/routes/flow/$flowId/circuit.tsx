@@ -1,21 +1,12 @@
-import { createFileRoute, redirect } from "@tanstack/react-router";
-import { getSession } from "@/account/auth-client";
+import { createFileRoute } from "@tanstack/react-router";
+import { useCircuitStore } from "@/circuit/circuit-store";
 
+// Who may open a flow is the parent `/flow/$flowId` route's business; this
+// route adds nothing to wait on. Its component is in `circuit.lazy.tsx`.
 export const Route = createFileRoute("/flow/$flowId/circuit")({
-    beforeLoad: async ({ params }) => {
-        const session = await getSession();
-
-        if (params.flowId === "local") {
-            return { session };
-        }
-
-        if (!session.data) {
-            throw redirect({
-                to: "/login",
-                search: { redirect: `/flow/${params.flowId}/circuit` },
-            });
-        }
-
-        return { session };
-    },
+  // The circuit is built on demand. The router runs this when the tab is
+  // opened and when a link to it is hovered or focused (`defaultPreload:
+  // "intent"`), so the build starts then, and not for a flow nobody asks the
+  // circuit of. Not awaited.
+  loader: () => useCircuitStore.getState().want(),
 });

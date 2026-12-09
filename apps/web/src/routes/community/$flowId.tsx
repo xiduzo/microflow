@@ -6,6 +6,8 @@ import { GitForkIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { trpc } from "@/lib/trpc";
+import { PREFETCH_META } from "@/lib/query-error-toast";
+import { invalidateFlowLists } from "@/lib/flow-cache";
 import { track } from "@/lib/analytics";
 import { reportError } from "@/lib/report-error";
 import { useOpenFlow } from "@/flows/use-open-flow";
@@ -13,13 +15,21 @@ import { FlowThumbnail } from "@/flows/flow-thumbnail";
 import {
   AuthorLink,
   BookmarkButton,
-  type CommunityFlow,
+  useWithViewerFlags,
 } from "@/community/community-card";
 import { Button } from "@/ui/button";
 import { Skeleton } from "@/ui/skeleton";
 
 export const Route = createFileRoute("/community/$flowId")({
   component: CommunityFlowPage,
+  // Not awaited: the flow starts loading on hover (`defaultPreload: "intent"`)
+  // and on navigation, while the page shows its skeleton.
+  loader: ({ params, context }) => {
+    void context.queryClient.prefetchQuery({
+      ...trpc.community.get.queryOptions({ id: params.flowId }),
+      meta: PREFETCH_META,
+    });
+  },
 });
 
 function CommunityFlowPage() {
@@ -30,7 +40,7 @@ function CommunityFlowPage() {
   const { data, isLoading, error } = useQuery(
     trpc.community.get.queryOptions({ id: flowId })
   );
-  const flow = data as CommunityFlow | undefined;
+  const flow = useWithViewerFlags(data ? [data] : undefined)?.[0];
 
   const forkMutation = useMutation(trpc.community.fork.mutationOptions());
 
@@ -58,7 +68,7 @@ function CommunityFlowPage() {
     if (opened.where === "account") {
       toast.success("Copied to your flows", { description: opened.name });
       track("community_flow_forked", { flow: flowId });
-      queryClient.invalidateQueries({ queryKey: trpc.flow.list.queryKey() });
+      void invalidateFlowLists(queryClient);
       queryClient.invalidateQueries({ queryKey: trpc.community.pathKey() });
     } else {
       track("community_flow_forked", { flow: flowId, local: true });

@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as Y from "yjs";
 import { FlowDocument } from "@microflow/collab";
-import { createCloudSession, makeSession, provideHandleSets } from "./flow-session";
+import type { SyncState } from "@microflow/collab";
+import {
+  createCloudSession,
+  holdSeedWhileConnected,
+  makeSession,
+  provideHandleSets,
+  type SeedSource,
+} from "./flow-session";
 import { constantSessionStatus } from "./session-status";
 import type { SyncAdapter } from "./sync-adapter";
 
@@ -135,5 +142,87 @@ describe("dangling-edge pruning belongs to the session", () => {
     expect(stopped).toBe(1);
     lateEdgeToDeleted(doc);
     expect(doc.hasEdge("late")).toBe(true);
+  });
+});
+
+describe("a server snapshot handed to a session", () => {
+  /** A transport whose state the test sets. */
+  function transport(initial: SyncState) {
+    let state = initial;
+    const listeners = new Set<(state: SyncState) => void>();
+    const source: SeedSource = {
+      get isSynced() {
+        return state === "synced";
+      },
+      isConnected: () => state === "synced" || state === "syncing",
+      on: (_event, callback) => {
+        listeners.add(callback);
+        return () => listeners.delete(callback);
+      },
+    };
+    const to = (next: SyncState) => {
+      state = next;
+      for (const listener of listeners) listener(next);
+    };
+    return { source, to, listeners };
+  }
+  const SNAPSHOT = new Uint8Array([1, 2, 3]);
+
+  test("is applied at once while no socket is open", () => {
+    for (const state of ["connecting", "disconnected"] as const) {
+      const applied: unknown[] = [];
+      holdSeedWhileConnected(transport(state).source, (s) => applied.push(s)).seed(SNAPSHOT);
+      expect(applied).toEqual([SNAPSHOT]);
+    }
+  });
+
+  test("is applied when the socket closes before the sync completes", () => {
+    const { source, to } = transport("syncing");
+    const applied: unknown[] = [];
+    holdSeedWhileConnected(source, (s) => applied.push(s)).seed(SNAPSHOT);
+    // Applied now, it would be sent to the room as an edit.
+    expect(applied).toEqual([]);
+
+    to("disconnected");
+    expect(applied).toEqual([SNAPSHOT]);
+    // Once: the reconnect that follows applies nothing again.
+    to("connecting");
+    to("syncing");
+    to("disconnected");
+    expect(applied).toEqual([SNAPSHOT]);
+  });
+
+  test("is dropped when the sync completes", () => {
+    const { source, to } = transport("syncing");
+    const applied: unknown[] = [];
+    holdSeedWhileConnected(source, (s) => applied.push(s)).seed(SNAPSHOT);
+    to("synced");
+    to("disconnected");
+    expect(applied).toEqual([]);
+  });
+
+  test("is never applied to a session in sync", () => {
+    const applied: unknown[] = [];
+    holdSeedWhileConnected(transport("synced").source, (s) => applied.push(s)).seed(SNAPSHOT);
+    expect(applied).toEqual([]);
+  });
+
+  test("an empty answer counts: the flow has no document yet", () => {
+    const { source, to } = transport("syncing");
+    const applied: unknown[] = [];
+    holdSeedWhileConnected(source, (s) => applied.push(s)).seed(undefined);
+    to("disconnected");
+    expect(applied).toEqual([undefined]);
+  });
+
+  test("a stopped hold applies nothing and listens to nothing", () => {
+    const { source, to, listeners } = transport("syncing");
+    const applied: unknown[] = [];
+    const hold = holdSeedWhileConnected(source, (s) => applied.push(s));
+    hold.seed(SNAPSHOT);
+    hold.stop();
+    to("disconnected");
+    expect(applied).toEqual([]);
+    expect(listeners.size).toBe(0);
   });
 });

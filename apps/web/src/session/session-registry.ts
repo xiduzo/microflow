@@ -98,6 +98,22 @@ export function evictSession(flowId: string): void {
   entry.session.destroy();
 }
 
+/**
+ * Whether a session that is open holds edits a page reload could lose: a
+ * cloud flow with edits the room has not received, or a local flow whose
+ * storage on this device failed. The copy of a cloud flow on this device
+ * (ADR-0051) usually has such edits, but not where it could not be kept
+ * (storage blocked) and not after it was purged, and a session does not say
+ * which; so they count as held here only.
+ */
+export function sessionsHoldUnsavedEdits(): boolean {
+  for (const { session } of sessions.values()) {
+    const status = session.status.getSnapshot();
+    if (status.unsyncedChanges > 0 || status.kind === "local-unsaved") return true;
+  }
+  return false;
+}
+
 // ----- Test helpers (not exported via barrel) -----
 
 export function __resetRegistry(): void {

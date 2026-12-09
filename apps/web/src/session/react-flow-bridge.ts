@@ -188,7 +188,12 @@ export class ReactFlowBridge {
   // Instance state
   // -------------------------------------------------------------------------
 
-  readonly doc: FlowDocument;
+  /** The session's document as the bridge may use it now: see {@link setAccess}. */
+  private currentDoc: FlowDocument;
+
+  get doc(): FlowDocument {
+    return this.currentDoc;
+  }
 
   private currentSnapshot: { nodes: FlowNode[]; edges: FlowEdge[] };
   private readonly listeners = new Set<() => void>();
@@ -214,18 +219,50 @@ export class ReactFlowBridge {
    * When true, structural changes update the React snapshot but never reach
    * the Y.Doc. The backstop behind the canvas's own read-only props: a
    * Viewer's writes are dropped by the Yjs room, so accepting them locally
-   * would diverge the two documents in silence.
+   * would diverge the two documents in silence. Follows the session's live
+   * access through {@link setAccess}.
    */
-  readonly readOnly: boolean;
+  private writesBlocked: boolean;
+
+  get readOnly(): boolean {
+    return this.writesBlocked;
+  }
 
   constructor(doc: FlowDocument, options: { readOnly?: boolean } = {}) {
-    this.readOnly = options.readOnly ?? false;
-    this.doc = doc;
+    this.writesBlocked = options.readOnly ?? false;
+    this.currentDoc = doc;
     // Dangling-edge pruning is not started here: the editor session runs it
     // for the session's whole life, canvas or no canvas (`makeSession`).
     this.currentSnapshot = { nodes: doc.getNodes(), edges: doc.getEdges() };
     this.unobserveNodes = doc.onNodesChange(this.handleYjsNodesChange);
     this.unobserveEdges = doc.onEdgesChange(this.handleYjsEdgesChange);
+  }
+
+  /**
+   * Follow the session's access as it changes (the server states it, a
+   * demotion, a promotion): `doc` is the session's document for that access
+   * (the same document, behind a write guard while read-only) and `readOnly`
+   * says whether structural changes may reach it.
+   *
+   * The bridge stays the same bridge, so the canvas keeps its nodes mounted
+   * and what is local to them (selection, pan and zoom). Going read-only,
+   * what was not written yet never will be: the pending intent is dropped
+   * and the snapshot shows the document again.
+   */
+  setAccess(doc: FlowDocument, readOnly: boolean): void {
+    if (this.destroyed) return;
+    this.currentDoc = doc;
+    if (this.writesBlocked === readOnly) return;
+    this.writesBlocked = readOnly;
+    if (!readOnly) return;
+    if (this.pendingFrame !== null) {
+      cancelAnimationFrame(this.pendingFrame);
+      this.pendingFrame = null;
+    }
+    this.nodeIntents.clear();
+    this.edgeIntents.clear();
+    this.handleYjsNodesChange();
+    this.handleYjsEdgesChange();
   }
 
   // -------------------------------------------------------------------------
