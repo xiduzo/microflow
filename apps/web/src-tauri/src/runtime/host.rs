@@ -9,11 +9,22 @@
 //! spawn boundary — only `Send` handles (services, the Tokio handle, the channel)
 //! do.
 //!
+//! **Inbound serial.** A board session reads its port on a **reader thread**
+//! of its own (a second handle on the port) that posts what arrives into the
+//! actor's channel as [`ActorMsg::Bytes`]. The actor then only ever waits on
+//! its channel: a message is taken up the moment it arrives, and the board's
+//! bytes take their turn in arrival order with everything else, so neither a
+//! quiet board nor a busy flow holds the other up. A port that cannot give a
+//! second handle to read from — every port on Windows, see
+//! [`SerialIo::reader`] — is read by the actor itself, between messages (see
+//! `Actor::run`).
+//!
 //! Each message maps to one core entry point whose returned [`Effects`] the actor
-//! applies: write `outbound_bytes` to the port, `emit("component-events", …)`
-//! once with the turn's whole event batch, arm Tokio timers for `wakeups`
-//! (firing `ActorMsg::Wake`), abort them on
-//! `cancellations`. On `Connect` the runtime is rebuilt fresh and the last flow
+//! applies: write `outbound_bytes` to the port, arm Tokio timers for `wakeups`
+//! (firing `ActorMsg::Wake`), abort them on `cancellations`, and hand the
+//! turn's component events to the [`EventBatch`], which sends the webview at
+//! most one `component-events` message per frame interval (see
+//! [`event_batch`](crate::runtime::event_batch)). On `Connect` the runtime is rebuilt fresh and the last flow
 //! re-applied, so a (re)connected board gets clean pin-mode/reporting init — the
 //! same model the browser reactor uses (a fresh runtime per connection).
 //!
@@ -29,6 +40,7 @@
 
 use crate::hardware::SessionId;
 use crate::runtime::cloud_performer::{CloudPerformer, Reconciled};
+use crate::runtime::event_batch::{EventBatch, Offer};
 use crate::runtime::supervisor::{self, CrashGuard, Fault, RuntimeCrash, RuntimeStatus, Verdict};
 use microflow_core::flow::FlowUpdate;
 use microflow_core::runtime::{
@@ -40,6 +52,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,9 +62,13 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-/// The serial read timeout the actor sets once it owns the port. Short so the
-/// loop cycles back to drain pending `ActorMsg`s promptly (command latency
-/// ≈ this) without spinning hot when there's no inbound serial traffic.
+/// The serial read timeout the actor sets once it owns the port: how long one
+/// read of a silent port waits. On the reader thread that is how soon it
+/// notices its session ended. For a port the actor reads itself it is short so
+/// the idle loop cycles back to drain pending `ActorMsg`s promptly (the latency
+/// of a message that arrives during an idle read ≈ this) without spinning hot;
+/// only the idle read waits it out — between queued messages such a port is
+/// read only when it has bytes (see `Actor::run`).
 const READ_TIMEOUT_MS: u64 = 10;
 
 /// A message the actor thread processes; each carries only `Send` data and maps
@@ -94,6 +111,12 @@ pub enum ActorMsg {
     /// delivers it to the `Midi` in-nodes listening to that port
     /// (`FlowRuntime::dispatch_midi_message`).
     MidiMessage { port_name: String, bytes: Vec<u8> },
+    /// Bytes the board sent, read by `session`'s reader thread. Bytes of a
+    /// session that is no longer the live one are dropped.
+    Bytes { session: SessionId, bytes: Vec<u8> },
+    /// `session`'s reader thread hit a real I/O failure and stopped: the
+    /// session is over, and the actor reports it as it reports a failed write.
+    ReadFailed { session: SessionId, error: std::io::Error },
     /// An async cloud-node result re-entering the runtime (the `CloudEmitter`
     /// path) — folded in via `FlowRuntime::inject_event`.
     Inject {
@@ -111,6 +134,10 @@ pub enum ActorMsg {
         node_id: String,
         method: String,
     },
+    /// The flush timer of the held `component-events` batch fired. `batch`
+    /// names the batch it was armed for: one that already went out (it filled
+    /// up, or something flushed it) is not this timer's to send.
+    FlushEvents { batch: u64 },
     /// Leave a crash-loop halt (`runtime_restart`): forget the recorded panics
     /// and respawn the runtime. A no-op beyond the reset when not halted.
     Restart,
@@ -132,8 +159,11 @@ impl ActorMsg {
             Self::Key { .. } => "keyEvent",
             Self::Deliver { .. } => "deliverMessage",
             Self::MidiMessage { .. } => "midiMessage",
+            Self::Bytes { .. } => "feedBytes",
+            Self::ReadFailed { .. } => "serialRead",
             Self::Inject { .. } => "injectEvent",
             Self::Wake { .. } => "wake",
+            Self::FlushEvents { .. } => "flushEvents",
             Self::Restart => "restart",
             Self::Status { .. } => "status",
             Self::Shutdown => "shutdown",
@@ -149,8 +179,26 @@ impl ActorMsg {
                 | Self::Key { .. }
                 | Self::Deliver { .. }
                 | Self::MidiMessage { .. }
+                | Self::Bytes { .. }
                 | Self::Inject { .. }
                 | Self::Wake { .. }
+        )
+    }
+
+    /// A message after which the webview must be up to date: the held
+    /// `component-events` go out as soon as it is handled, without waiting for
+    /// their interval. These are the edges of a run of flow turns — the flow
+    /// changed or stopped, the board came or went, the runtime restarts, the
+    /// app is closing.
+    fn ends_event_batch(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect { .. }
+                | Self::Disconnect
+                | Self::FlowUpdate { .. }
+                | Self::ReadFailed { .. }
+                | Self::Restart
+                | Self::Shutdown
         )
     }
 }
@@ -218,7 +266,8 @@ fn spawn_actor<E: HostEvents + 'static>(
 }
 
 /// How long app exit waits for the actor to stop. The actor notices
-/// `Shutdown` within one serial read timeout; the rest is the safe-state write.
+/// `Shutdown` at once (within one serial read timeout when it reads the port
+/// itself); the rest is the safe-state write.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 /// The actor thread's "I have stopped" signal. Tauri exits the process as soon
@@ -270,8 +319,119 @@ impl ActorLink {
 
 /// The serial byte stream the actor needs from a port. `Box<dyn SerialPort>`
 /// is one; a test stands in a fake.
-pub trait SerialIo: Read + Write + Send {}
-impl<T: Read + Write + Send + ?Sized> SerialIo for T {}
+pub trait SerialIo: Read + Write + Send {
+    /// How many inbound bytes a `read` would return without waiting.
+    ///
+    /// # Errors
+    /// Whatever the port reports when it cannot tell (a gone device, usually).
+    fn bytes_to_read(&mut self) -> std::io::Result<u32>;
+
+    /// A second handle on the same port for the session's reader thread to
+    /// read from, while this one stays with the actor for writing. Its reads
+    /// must give up after [`READ_TIMEOUT_MS`] like this one's. `None` when the
+    /// port cannot give one: the actor then reads this handle itself.
+    fn reader(&mut self) -> Option<Box<dyn Read + Send>>;
+}
+
+impl SerialIo for Box<dyn serialport::SerialPort> {
+    fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+        serialport::SerialPort::bytes_to_read(self.as_ref()).map_err(Into::into)
+    }
+
+    fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+        // Windows: `serialport` opens a COM port for synchronous I/O, and a
+        // cloned handle is the same file object, on which the system runs one
+        // operation at a time. A reader waiting in its read would hold every
+        // write of the actor's back for up to the read timeout — so there the
+        // actor reads the port itself, which never waits on a silent board
+        // between messages.
+        if cfg!(windows) {
+            return None;
+        }
+        let mut clone = match self.try_clone() {
+            Ok(clone) => clone,
+            Err(e) => {
+                log::warn!("[actor] the serial port gives no second handle ({e}); reading it from the actor");
+                return None;
+            }
+        };
+        // A reader that could wait forever would never see its session end.
+        if let Err(e) = clone.set_timeout(Duration::from_millis(READ_TIMEOUT_MS)) {
+            log::warn!("[actor] the serial port's second handle takes no timeout ({e}); reading it from the actor");
+            return None;
+        }
+        Some(Box::new(clone))
+    }
+}
+
+/// A board session's reader thread, as the session holds it. Dropping it asks
+/// the thread to stop and waits for it to let go of its handle on the port —
+/// which it does within one read timeout — so a dropped session has released
+/// the port. The wait is bounded ([`READER_STOP_GRACE`]): a session ends
+/// without depending on a read returning.
+struct SerialReader {
+    stop: Arc<AtomicBool>,
+    /// Disconnects when the thread has dropped its handle on the port.
+    released: std::sync::mpsc::Receiver<()>,
+}
+
+/// How long a dropped session waits for its reader thread to release the
+/// port: a few read timeouts. A reader that has not stopped by then is left
+/// to stop on its own.
+const READER_STOP_GRACE: Duration = Duration::from_millis(READ_TIMEOUT_MS * 5);
+
+impl SerialReader {
+    /// Read `port` until the session ends, posting what arrives to `actor` as
+    /// `session`'s bytes, in the order read. A real I/O failure is posted too,
+    /// and ends the thread; a timeout is a silent board.
+    fn spawn(
+        session: SessionId,
+        mut port: Box<dyn Read + Send>,
+        actor: UnboundedSender<ActorMsg>,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let (releasing, released) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new().name("microflow-serial-reader".into()).spawn(move || {
+            let mut buf = [0u8; 256];
+            while !stopped.load(Ordering::Acquire) {
+                let message = match port.read(&mut buf) {
+                    // Nothing, without the wait a timeout is: do not spin on it.
+                    Ok(0) => {
+                        std::thread::sleep(Duration::from_millis(READ_TIMEOUT_MS));
+                        continue;
+                    }
+                    Ok(n) => ActorMsg::Bytes { session, bytes: buf[..n].to_vec() },
+                    Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => continue,
+                    Err(error) => {
+                        // A session that already ended does not fail again.
+                        if !stopped.load(Ordering::Acquire) {
+                            let _ = actor.send(ActorMsg::ReadFailed { session, error });
+                        }
+                        break;
+                    }
+                };
+                if stopped.load(Ordering::Acquire) || actor.send(message).is_err() {
+                    break;
+                }
+            }
+            drop(port);
+            drop(releasing);
+            log::debug!("[actor] serial reader of session {session} stopped");
+        })?;
+        Ok(Self { stop, released })
+    }
+}
+
+impl Drop for SerialReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Nothing is ever sent: this returns when the thread drops its end.
+        if self.released.recv_timeout(READER_STOP_GRACE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            log::warn!("[actor] a serial reader thread has not stopped; its session ended without it");
+        }
+    }
+}
 
 /// A serial I/O failure ended the session (already reported).
 #[derive(Debug)]
@@ -281,6 +441,12 @@ pub struct SessionEnded;
 /// session id the board link minted for it. The first real I/O failure is
 /// reported — once, by id — to the board link, which decides what it means;
 /// the caller drops the session.
+///
+/// A session whose port gives a second handle reads it on a thread of its own
+/// ([`BoardSession::with_reader`]), which posts the bytes — and a read failure
+/// — to the actor; the session stays the one place a failure is reported from
+/// ([`BoardSession::read_failed`]), and the one writer. The thread is told to
+/// stop when the session is dropped, whatever ends it.
 ///
 /// Dropping a healthy session writes the board's **safe state** first
 /// ([`microflow_core::firmata::encode_safe_state`], the encoder the browser
@@ -301,12 +467,42 @@ pub struct BoardSession {
     safe_state: Vec<u8>,
     /// An I/O failure was reported; the port is not written again.
     failed: bool,
+    /// The thread reading the port, when the port gave it a handle of its
+    /// own; `None` = the actor reads `port` itself. Stops with the session.
+    reader: Option<SerialReader>,
 }
 
 impl BoardSession {
     #[must_use]
     pub fn new(id: SessionId, port: Box<dyn SerialIo>, ended: Sender<SessionId>) -> Self {
-        Self { id, port, ended, safe_state: Vec::new(), failed: false }
+        Self { id, port, ended, safe_state: Vec::new(), failed: false, reader: None }
+    }
+
+    /// Start reading the port on a thread of the session's own, posting what
+    /// arrives to `actor` as [`ActorMsg::Bytes`]. A port with no second handle
+    /// to give (or a thread that will not start) leaves the session as it is,
+    /// for the actor to read.
+    #[must_use]
+    pub fn with_reader(mut self, actor: &UnboundedSender<ActorMsg>) -> Self {
+        if let Some(port) = self.port.reader() {
+            match SerialReader::spawn(self.id, port, actor.clone()) {
+                Ok(reader) => self.reader = Some(reader),
+                Err(e) => log::warn!("[actor] no serial reader thread ({e}); reading the port from the actor"),
+            }
+        }
+        self
+    }
+
+    /// Whether the session reads its port on its own thread.
+    #[must_use]
+    pub fn has_reader(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// The reader thread's read failed with `error`: report the session's end,
+    /// as a failed [`Self::read`] does.
+    pub fn read_failed(&mut self, error: &std::io::Error) {
+        let _ = self.end("read", error);
     }
 
     /// Write `bytes` (the board's safe state) when this session is dropped
@@ -327,6 +523,14 @@ impl BoardSession {
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Ok(0),
             Err(e) => Err(self.end("read", &e)),
         }
+    }
+
+    /// Whether a [`Self::read`] is worth making right now without waiting out
+    /// the port timeout: the port holds inbound bytes, or cannot say. A port
+    /// that fails to answer counts as "yes" on purpose — the read that follows
+    /// is what finds (and reports) a dead link.
+    pub fn has_pending_input(&mut self) -> bool {
+        !matches!(self.port.bytes_to_read(), Ok(0))
     }
 
     /// Write `bytes` in full. No `flush()`: on macOS it blocks (`tcdrain`) until
@@ -427,6 +631,13 @@ struct Actor<E: HostEvents> {
     /// Open `midir` connections; inputs reconciled per flow update, outputs
     /// opened lazily per `MidiSend`. Thread-confined like the runtime.
     midi: crate::runtime::midi::MidiManager,
+    /// The component events held for the next `component-events` message.
+    ui_events: EventBatch,
+    /// Counts the batches sent, so a [`ActorMsg::FlushEvents`] can tell
+    /// whether the batch it was armed for is still the one held.
+    ui_batch: u64,
+    /// The armed flush timer; `None` whenever `ui_events` is empty.
+    flush_timer: Option<tokio::task::AbortHandle>,
 }
 
 impl<E: HostEvents> Actor<E> {
@@ -459,6 +670,9 @@ impl<E: HostEvents> Actor<E> {
             timers: HashMap::new(),
             cloud,
             midi: crate::runtime::midi::MidiManager::new(),
+            ui_events: EventBatch::default(),
+            ui_batch: 0,
+            flush_timer: None,
         }
     }
 
@@ -468,6 +682,12 @@ impl<E: HostEvents> Actor<E> {
     }
 
     fn run(mut self, mut rx: UnboundedReceiver<ActorMsg>) {
+        self.run_until_stopped(&mut rx);
+        // Whatever ended the loop, nothing held is left behind.
+        self.flush_events();
+    }
+
+    fn run_until_stopped(&mut self, rx: &mut UnboundedReceiver<ActorMsg>) {
         loop {
             // Drain queued messages — but read the serial port after EACH one so a
             // relentless outbound wake loop can never starve inbound reads. A 60fps
@@ -475,25 +695,47 @@ impl<E: HostEvents> Actor<E> {
             // before reading (as this once did) and processing a wake takes longer
             // than that period, the queue never empties, `pump_port` never runs,
             // and every input (buttons, I2C, NFC) goes silent while outbound floods.
+            //
+            // The read between messages happens only when the port holds bytes:
+            // a read on a silent port waits out `READ_TIMEOUT_MS`, which put that
+            // wait behind every queued message (a 60fps timer could not keep its
+            // period on a quiet board). Bytes that are there are still read after
+            // every message; the wait for bytes that are not belongs to the idle
+            // read below.
+            //
+            // All of that is for a session the actor reads itself. A session with
+            // a reader thread has its bytes in this queue already, as
+            // `ActorMsg::Bytes` in arrival order between the wakes — the queue's
+            // order is what keeps them from being starved — and the actor never
+            // touches its port to read.
+            //
+            // Held `component-events` are sent by their flush timer, which
+            // posts to this queue like any other timer. Under a backlog that
+            // message waits its turn, so the deadline is also checked after
+            // each message: a busy queue cannot hold the webview's events
+            // back, and the check is one clock read.
             loop {
                 match rx.try_recv() {
                     Ok(msg) => {
                         if !self.step(msg) {
                             return;
                         }
-                        if self.session.is_some() {
+                        if self.polled_session().is_some_and(BoardSession::has_pending_input) {
                             self.supervised_pump();
                         }
+                        self.flush_events_if_due();
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
 
-            // Idle: keep reading while connected; block for the next message when
-            // disconnected (no busy spin).
-            if self.session.is_some() {
+            // Idle: keep reading a port the actor reads itself; otherwise block
+            // for the next message — from a command, a timer, or the session's
+            // reader thread (no polling, no busy spin).
+            if self.polled_session().is_some() {
                 self.supervised_pump();
+                self.flush_events_if_due();
             } else {
                 match rx.blocking_recv() {
                     Some(msg) => {
@@ -511,6 +753,11 @@ impl<E: HostEvents> Actor<E> {
     fn step(&mut self, msg: ActorMsg) -> bool {
         let op = msg.op();
         self.supervised(op, |actor| actor.handle(msg))
+    }
+
+    /// The live session, when the actor is the one reading its port.
+    fn polled_session(&mut self) -> Option<&mut BoardSession> {
+        self.session.as_mut().filter(|session| !session.has_reader())
     }
 
     /// One serial read as a supervised turn.
@@ -549,7 +796,7 @@ impl<E: HostEvents> Actor<E> {
                 fault.fingerprint
             );
             let crash = fault.event(verdict == Verdict::Respawn, self.guard.recent());
-            self.events.emit("runtime-crashed", crash.clone());
+            self.emit_in_order("runtime-crashed", crash.clone());
             // The panicked runtime's state is indeterminate (ADR-0017 D3): it
             // never drives the board again, and neither do its timers.
             self.rebuild_runtime(false);
@@ -646,12 +893,15 @@ impl<E: HostEvents> Actor<E> {
         // pin 14 on this board" (some other pin carries the analog flag).
         log::info!("[actor] seeded pins_json: {pins_json}");
         // Replacing a live session drops it, which writes its safe state.
-        self.session = Some(
-            BoardSession::new(session, port, self.session_ended.clone())
-                .with_safe_state(safe_state_for(&pins_json)),
-        );
+        // The old session's reader is stopping by the time the new one's starts.
+        self.session = None;
+        let board = BoardSession::new(session, port, self.session_ended.clone())
+            .with_safe_state(safe_state_for(&pins_json))
+            .with_reader(&self.self_tx);
+        let reading = if board.has_reader() { "read on its own thread" } else { "read by the actor" };
+        self.session = Some(board);
         self.pins_json = Some(pins_json);
-        log::info!("[actor] board connected (session {session})");
+        log::info!("[actor] board connected (session {session}, {reading})");
         if self.halted {
             return;
         }
@@ -665,6 +915,17 @@ impl<E: HostEvents> Actor<E> {
         if self.halted && msg.drives_runtime() {
             return true;
         }
+        let ends_event_batch = msg.ends_event_batch();
+        let had_session = self.session.is_some();
+        let keep_running = self.handle_message(msg);
+        // A session a failed write ended mid-turn counts like a disconnect.
+        if ends_event_batch || (had_session && self.session.is_none()) {
+            self.flush_events();
+        }
+        keep_running
+    }
+
+    fn handle_message(&mut self, msg: ActorMsg) -> bool {
         match msg {
             ActorMsg::Connect { port, pins_json, session } => {
                 let mut port = port;
@@ -687,6 +948,9 @@ impl<E: HostEvents> Actor<E> {
                 self.set_now();
                 let effects = self.rt.update_flow(flow);
                 self.apply(effects);
+                // The webview has every event up to and including this update's
+                // on its way before the command resolves.
+                self.flush_events();
                 // The reply carries the reconcile it is answered for: what the
                 // command waits on cannot be anything older.
                 let reconciled = self.cloud.reconcile(self.rt.collect_subscriber_wirings());
@@ -714,6 +978,21 @@ impl<E: HostEvents> Actor<E> {
                 let effects = self.rt.dispatch_midi_message(&port_name, &bytes);
                 self.apply(effects);
             }
+            ActorMsg::Bytes { session, bytes } => {
+                // A reader outlives its session by up to one read: what it
+                // posts after that belongs to no board the runtime knows.
+                if self.session.as_ref().is_some_and(|live| live.id == session) {
+                    self.set_now();
+                    let effects = self.rt.feed_bytes(&bytes);
+                    self.apply(effects);
+                }
+            }
+            ActorMsg::ReadFailed { session, error } => {
+                if let Some(live) = self.session.as_mut().filter(|live| live.id == session) {
+                    live.read_failed(&error);
+                    self.session = None;
+                }
+            }
             ActorMsg::Inject { source, handle, value } => {
                 self.set_now();
                 let effects = self.rt.inject_event(&source, &handle, value);
@@ -727,6 +1006,11 @@ impl<E: HostEvents> Actor<E> {
                 self.set_now();
                 let effects = self.rt.wake(&node_id, &method);
                 self.apply(effects);
+            }
+            ActorMsg::FlushEvents { batch } => {
+                if batch == self.ui_batch {
+                    self.flush_events();
+                }
             }
             ActorMsg::Status { reply } => {
                 let _ = reply.send(RuntimeStatus { halted: self.halted, crash: self.halt_crash.clone() });
@@ -743,11 +1027,13 @@ impl<E: HostEvents> Actor<E> {
         true
     }
 
-    /// Read available serial bytes into the codec and apply the resulting turn.
-    /// Halted, the bytes are read (so a dead port is still noticed) and dropped.
+    /// Read available serial bytes into the codec and apply the resulting turn
+    /// — for a session the actor reads itself; one with a reader thread is
+    /// never read here. Halted, the bytes are read (so a dead port is still
+    /// noticed) and dropped.
     fn pump_port(&mut self) {
         let mut buf = [0u8; 256];
-        let Some(session) = self.session.as_mut() else { return };
+        let Some(session) = self.polled_session() else { return };
         match session.read(&mut buf) {
             Ok(0) => {}
             Ok(_) if self.halted => {}
@@ -756,7 +1042,10 @@ impl<E: HostEvents> Actor<E> {
                 let effects = self.rt.feed_bytes(&buf[..n]);
                 self.apply(effects);
             }
-            Err(SessionEnded) => self.session = None,
+            Err(SessionEnded) => {
+                self.session = None;
+                self.flush_events();
+            }
         }
     }
 
@@ -766,10 +1055,57 @@ impl<E: HostEvents> Actor<E> {
     fn apply(&mut self, effects: Effects) {
         effects.apply(self);
     }
+
+    /// Send the held component events now, as one `component-events` message,
+    /// and drop their flush timer. Nothing held: nothing sent.
+    fn flush_events(&mut self) {
+        let events = &self.events;
+        if !self.ui_events.flush(Instant::now(), |held| events.emit("component-events", held)) {
+            return;
+        }
+        self.ui_batch += 1;
+        if let Some(timer) = self.flush_timer.take() {
+            timer.abort();
+        }
+    }
+
+    /// [`Self::flush_events`] once the held events' interval is over.
+    fn flush_events_if_due(&mut self) {
+        if self.ui_events.is_due(Instant::now()) {
+            self.flush_events();
+        }
+    }
+
+    /// Arm the flush timer for the batch now held: after `due_in` it posts
+    /// [`ActorMsg::FlushEvents`] to the actor's own queue, which wakes an idle
+    /// actor out of its blocking receive. One timer per batch, armed when the
+    /// batch gets its first events — an empty batch has none.
+    fn arm_flush_timer(&mut self, due_in: Duration) {
+        let tx = self.self_tx.clone();
+        let batch = self.ui_batch;
+        let join = self.rt_handle.spawn(async move {
+            tokio::time::sleep(due_in).await;
+            let _ = tx.send(ActorMsg::FlushEvents { batch });
+        });
+        if let Some(stale) = self.flush_timer.replace(join.abort_handle()) {
+            stale.abort();
+        }
+    }
+
+    /// Emit `event` to the webview in its place among the component events:
+    /// the ones held were emitted by the runtime before it, so they leave
+    /// first. Every webview event of the actor's other than `component-events`
+    /// goes through here, which keeps the order the webview sees the order
+    /// the turns produced (ADR-0008) whatever was held at the time.
+    fn emit_in_order<S: Serialize + Clone>(&mut self, event: &str, payload: S) {
+        self.flush_events();
+        self.events.emit(event, payload);
+    }
 }
 
 /// The desktop platform primitives behind the ADR-0008 [`EffectsSink`] hooks:
-/// serial write + flush, Tauri `emit`, and Tokio timer arm/abort. The canonical
+/// serial write, Tokio timer arm/abort, cloud calls, and Tauri `emit` — at
+/// once for everything but the component events, which leave batched. The canonical
 /// *order* these fire in is owned by `Effects::apply`, not here.
 impl<E: HostEvents> EffectsSink for Actor<E> {
     fn write_bytes(&mut self, bytes: &[u8]) {
@@ -817,7 +1153,7 @@ impl<E: HostEvents> EffectsSink for Actor<E> {
         // instead of linking an audio backend here. The webview resolves the
         // node's `src` (see `desktop-runtime-host.ts`).
         if matches!(request.kind, CloudRequestKind::AudioPlay { .. } | CloudRequestKind::AudioStop) {
-            self.events.emit("audio-request", request);
+            self.emit_in_order("audio-request", request);
             return;
         }
         // LLM generation runs in the webview too, for the same reason and with
@@ -831,7 +1167,7 @@ impl<E: HostEvents> EffectsSink for Actor<E> {
         // on CORS; the frontend performs it over `@tauri-apps/plugin-http`,
         // which requests from Rust exactly as this host used to.
         if matches!(request.kind, CloudRequestKind::LlmGenerate { .. }) {
-            self.events.emit("llm-request", request);
+            self.emit_in_order("llm-request", request);
             return;
         }
         self.cloud.perform(request);
@@ -841,15 +1177,23 @@ impl<E: HostEvents> EffectsSink for Actor<E> {
         self.dispatch_events(std::slice::from_ref(event));
     }
 
-    /// One Tauri IPC message per turn: event name `component-events`, payload a
-    /// `ComponentEvent[]` in emission order. Every event of a turn costs one
-    /// serialize + one IPC hop + one webview `JSON.parse` together, not each.
+    /// The turn's events, for the webview's `component-events` listener: a
+    /// `ComponentEvent[]` in emission order. They go through the
+    /// [`EventBatch`] — sent now when the last message is a frame interval
+    /// old, otherwise held with the turns before them and sent as one message
+    /// when the interval is over (or the batch is full). Display only: nothing
+    /// the runtime does next depends on when they leave.
     fn dispatch_events(&mut self, events: &[ComponentEvent]) {
-        self.events.emit("component-events", events);
+        match self.ui_events.offer(events, Instant::now()) {
+            Offer::Send => self.events.emit("component-events", events),
+            Offer::Held { due_in: Some(due_in) } => self.arm_flush_timer(due_in),
+            Offer::Held { due_in: None } => {}
+            Offer::Full => self.flush_events(),
+        }
     }
 
     fn report_diagnostic(&mut self, diagnostic: &NodeDiagnostic) {
-        self.events.emit("node-diagnostic", diagnostic);
+        self.emit_in_order("node-diagnostic", diagnostic);
     }
 }
 
@@ -896,6 +1240,20 @@ mod tests {
                 Some(Err(e)) => Err(e),
                 None => Err(ErrorKind::TimedOut.into()),
             }
+        }
+    }
+
+    impl SerialIo for ScriptedPort {
+        /// The next scripted read's size; an error is "cannot tell".
+        fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+            match self.reads.front() {
+                Some(Ok(bytes)) => Ok(u32::try_from(bytes.len()).unwrap()),
+                Some(Err(e)) => Err(e.kind().into()),
+                None => Ok(0),
+            }
+        }
+        fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+            None
         }
     }
 
@@ -1073,6 +1431,17 @@ mod tests {
         fn crashes(&self) -> Vec<serde_json::Value> {
             self.named("runtime-crashed")
         }
+
+        /// Every component event sent so far, in order, whatever message
+        /// carried it.
+        fn component_events(&self) -> Vec<serde_json::Value> {
+            self.named("component-events").iter().flat_map(|batch| batch.as_array().unwrap().clone()).collect()
+        }
+
+        /// How many of the component events sent so far came from `source`.
+        fn events_from(&self, source: &str) -> usize {
+            self.component_events().iter().filter(|event| event["source"] == source).count()
+        }
     }
 
     /// A port that never has input and records every byte written to it.
@@ -1081,6 +1450,15 @@ mod tests {
     impl Read for RecordingPort {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             Err(ErrorKind::TimedOut.into())
+        }
+    }
+
+    impl SerialIo for RecordingPort {
+        fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+            Ok(0)
+        }
+        fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+            None
         }
     }
 
@@ -1144,6 +1522,11 @@ mod tests {
         brokers: Arc<RecordingMqttBrokers>,
         /// Never running on its own: [`Rig::subscriptions`] drives it.
         tokio: tokio::runtime::Runtime,
+        /// The actor's own channel: what its timers and a session's reader
+        /// thread post to it. A test takes a message and steps it.
+        inbox: UnboundedReceiver<ActorMsg>,
+        /// The sessions that reported their own end.
+        ended: std::sync::mpsc::Receiver<SessionId>,
     }
 
     impl Rig {
@@ -1180,8 +1563,8 @@ mod tests {
                 rt
             });
             let events = RecordingEvents::default();
-            let (self_tx, _self_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (ended_tx, _ended_rx) = std::sync::mpsc::channel();
+            let (self_tx, inbox) = tokio::sync::mpsc::unbounded_channel();
+            let (ended_tx, ended) = std::sync::mpsc::channel();
             let (cloud, brokers) = CloudPerformer::on_recording_pool(self_tx.clone(), tokio.handle().clone());
             let mut actor = Actor::new(
                 events.clone(),
@@ -1192,7 +1575,7 @@ mod tests {
                 make_runtime,
             );
             actor.connect(Box::new(RecordingPort(Arc::clone(&written))), analog_pins_json(), 7);
-            Self { actor, events, written, starts, cloud, brokers, tokio }
+            Self { actor, events, written, starts, cloud, brokers, tokio, inbox, ended }
         }
 
         fn flow(&mut self, panic_on_start: bool) -> Result<FlowReply, oneshot::error::TryRecvError> {
@@ -1254,6 +1637,9 @@ mod tests {
     /// `REPORT_ANALOG` on channel 0: only a runtime whose pin table says pin 14
     /// is analog sends it for the Sensor on A0.
     const REPORT_A0: [u8; 2] = [0xC0, 1];
+
+    /// The component events one analog report makes the Sensor on A0 emit.
+    const EVENTS_PER_REPORT: usize = 1;
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
@@ -1540,6 +1926,443 @@ mod tests {
         assert_eq!(rig.events.crashes().len(), 1, "a current one is delivered");
     }
 
+    // --- The serial read between queued messages ----------------------------
+
+    use std::sync::atomic::AtomicUsize;
+
+    /// A silent port as the OS presents one: it holds no bytes, and a read
+    /// waits out the port timeout before saying so. Counts its reads.
+    struct SilentPort(Arc<AtomicUsize>);
+
+    impl Read for SilentPort {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(READ_TIMEOUT_MS));
+            Err(ErrorKind::TimedOut.into())
+        }
+    }
+
+    impl SerialIo for SilentPort {
+        fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+            Ok(0)
+        }
+        fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+            None
+        }
+    }
+
+    impl Write for SilentPort {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A board that keeps talking: `0` holds how many analog reports for A0 it
+    /// still has to send, each a read of its own with a different value.
+    struct ChattyPort(Arc<AtomicUsize>);
+
+    impl Read for ChattyPort {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.0.load(Ordering::SeqCst);
+            if left == 0 {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.0.store(left - 1, Ordering::SeqCst);
+            // ANALOG_MESSAGE on channel 0, a 14-bit value in two 7-bit bytes.
+            let value = u8::try_from(left).unwrap() * 4;
+            buf[..3].copy_from_slice(&[0xE0, value & 0x7F, value >> 7]);
+            Ok(3)
+        }
+    }
+
+    impl SerialIo for ChattyPort {
+        fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+            Ok(if self.0.load(Ordering::SeqCst) == 0 { 0 } else { 3 })
+        }
+        fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+            None
+        }
+    }
+
+    impl Write for ChattyPort {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `count` wakeups for the rig's current runtime, then `Shutdown`, queued
+    /// before the actor runs: the actor never goes idle, so every serial read
+    /// it makes is one made between two queued messages.
+    fn queued_wakes(rig: &Rig, count: u64) -> UnboundedReceiver<ActorMsg> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for id in 0..count {
+            let wake = ActorMsg::Wake { id, epoch: rig.actor.epoch, node_id: "p".into(), method: "_fine".into() };
+            tx.send(wake).unwrap();
+        }
+        tx.send(ActorMsg::Shutdown).unwrap();
+        rx
+    }
+
+    #[test]
+    fn queued_wakes_do_not_wait_on_a_silent_port() {
+        // Each read of a silent port costs `READ_TIMEOUT_MS`. Made after every
+        // message, that wait sat behind every queued wakeup: 50 of them took
+        // half a second, and a 60fps timer could not keep its period.
+        const WAKES: u64 = 50;
+        let mut rig = Rig::connected();
+        rig.flow(false).expect("replied").expect("the flow applied");
+        let reads = Arc::new(AtomicUsize::new(0));
+        rig.actor.connect(Box::new(SilentPort(Arc::clone(&reads))), analog_pins_json(), 8);
+        let rx = queued_wakes(&rig, WAKES);
+
+        let started = Instant::now();
+        rig.actor.run(rx);
+        let elapsed = started.elapsed();
+
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "a port with no bytes is not read between messages");
+        // Well under one read timeout per wakeup; the old loop took all of them.
+        let budget = Duration::from_millis(WAKES * READ_TIMEOUT_MS / 5);
+        assert!(elapsed < budget, "{WAKES} queued wakeups took {elapsed:?} (budget {budget:?})");
+    }
+
+    #[test]
+    fn inbound_bytes_are_read_under_a_continuous_stream_of_wakes() {
+        // The starvation guard (see `Actor::run`): with the queue never empty,
+        // the board's bytes are still read — one read after each message —
+        // and reach the flow. The actor shuts down without ever going idle.
+        const REPORTS: usize = 20;
+        let mut rig = Rig::connected();
+        rig.flow(false).expect("replied").expect("the flow applied");
+        let left = Arc::new(AtomicUsize::new(REPORTS));
+        rig.actor.connect(Box::new(ChattyPort(Arc::clone(&left))), analog_pins_json(), 8);
+        let before = rig.events.events_from("pot");
+        let events = rig.events.clone();
+        let rx = queued_wakes(&rig, REPORTS as u64);
+
+        rig.actor.run(rx);
+
+        assert_eq!(left.load(Ordering::SeqCst), 0, "every report was read while wakeups were still queued");
+        let from_sensor = events.events_from("pot") - before;
+        assert_eq!(from_sensor, REPORTS * EVENTS_PER_REPORT, "each report was a turn of the flow, and reached the webview");
+    }
+
+    #[test]
+    fn a_port_that_cannot_count_its_bytes_is_read_so_its_end_is_noticed() {
+        // An unplugged board fails the byte count before it fails a read; the
+        // read is what reports the session's end, so the count failing must
+        // not skip it.
+        let (mut s, ended) = session(ScriptedPort::new(vec![Err(ErrorKind::BrokenPipe.into())], None));
+        assert!(s.has_pending_input());
+        assert!(s.read(&mut [0u8; 8]).is_err());
+        assert_eq!(ended.try_iter().collect::<Vec<_>>(), vec![7]);
+
+        let (mut silent, _ended) = session(ScriptedPort::new(vec![], None));
+        assert!(!silent.has_pending_input(), "no bytes, nothing to read");
+    }
+
+    // --- A session read on its own thread ------------------------------------
+
+    /// What a test hands a [`PipePort`]'s reader: bytes the board sent, or the
+    /// error its next read ends in.
+    type Inbound = std::sync::mpsc::Sender<std::io::Result<Vec<u8>>>;
+
+    /// A port with a second handle to give, as a real serial port has: the
+    /// reader thread's reads come from a pipe the test feeds. The actor's own
+    /// handle counts the reads made on it — there should be none.
+    struct PipePort {
+        reader: Option<PipeReader>,
+        actor_reads: Arc<AtomicUsize>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    /// The reader thread's handle. Says when it is dropped, which is when the
+    /// thread has stopped.
+    struct PipeReader {
+        inbound: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    /// What a test keeps of a [`PipePort`] it handed to the actor.
+    struct Pipe {
+        inbound: Inbound,
+        actor_reads: Arc<AtomicUsize>,
+        written: Arc<Mutex<Vec<u8>>>,
+        reader_dropped: Arc<AtomicBool>,
+    }
+
+    impl PipePort {
+        fn new() -> (Self, Pipe) {
+            let (inbound, rx) = std::sync::mpsc::channel();
+            let pipe = Pipe {
+                inbound,
+                actor_reads: Arc::default(),
+                written: Arc::default(),
+                reader_dropped: Arc::default(),
+            };
+            let port = Self {
+                reader: Some(PipeReader { inbound: rx, dropped: Arc::clone(&pipe.reader_dropped) }),
+                actor_reads: Arc::clone(&pipe.actor_reads),
+                written: Arc::clone(&pipe.written),
+            };
+            (port, pipe)
+        }
+    }
+
+    impl Pipe {
+        fn reader_stopped(&self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.reader_dropped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.reader_dropped.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Read for PipeReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use std::sync::mpsc::RecvTimeoutError;
+            match self.inbound.recv_timeout(Duration::from_millis(READ_TIMEOUT_MS)) {
+                Ok(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Ok(Err(e)) => Err(e),
+                Err(RecvTimeoutError::Timeout) => Err(ErrorKind::TimedOut.into()),
+                // The test let go of its end: a board that stays silent.
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(READ_TIMEOUT_MS));
+                    Err(ErrorKind::TimedOut.into())
+                }
+            }
+        }
+    }
+
+    impl Drop for PipeReader {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Read for PipePort {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.actor_reads.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(READ_TIMEOUT_MS));
+            Err(ErrorKind::TimedOut.into())
+        }
+    }
+
+    impl SerialIo for PipePort {
+        fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+            self.actor_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+        fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+            self.reader.take().map(|reader| Box::new(reader) as Box<dyn Read + Send>)
+        }
+    }
+
+    impl Write for PipePort {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An analog report for A0 carrying `value` (under 128).
+    fn a0_report(value: u8) -> Vec<u8> {
+        vec![0xE0, value & 0x7F, 0]
+    }
+
+    impl Rig {
+        /// The rig with its flow applied, on a board read by its own thread
+        /// (session 8).
+        fn streaming() -> (Self, Pipe) {
+            let mut rig = Self::connected();
+            rig.flow(false).expect("replied").expect("the flow applied");
+            let (port, pipe) = PipePort::new();
+            rig.actor.connect(Box::new(port), analog_pins_json(), 8);
+            assert!(rig.actor.session.as_ref().is_some_and(BoardSession::has_reader));
+            (rig, pipe)
+        }
+
+        /// The next message posted to the actor's own channel.
+        fn next_message(&mut self) -> ActorMsg {
+            self.inbox.blocking_recv().expect("the actor's channel is open")
+        }
+
+        /// How many events of the Sensor's reached the webview, once whatever
+        /// the actor holds for it is sent.
+        fn sensor_events(&mut self) -> usize {
+            self.actor.flush_events();
+            self.events.events_from("pot")
+        }
+    }
+
+    #[test]
+    fn a_sessions_reader_posts_the_boards_bytes_and_the_actor_feeds_them() {
+        let (mut rig, pipe) = Rig::streaming();
+        let before = rig.sensor_events();
+
+        pipe.inbound.send(Ok(a0_report(40))).unwrap();
+        let message = rig.next_message();
+        assert!(
+            matches!(&message, ActorMsg::Bytes { session: 8, bytes } if *bytes == a0_report(40)),
+            "the reader posts what it read, as its session's"
+        );
+        assert_eq!(message.op(), "feedBytes");
+        assert!(rig.actor.step(message));
+
+        assert_eq!(rig.sensor_events(), before + EVENTS_PER_REPORT, "the bytes were a turn of the flow");
+        assert_eq!(pipe.actor_reads.load(Ordering::SeqCst), 0, "the actor does not read a port its session reads");
+    }
+
+    #[test]
+    fn bytes_of_a_session_that_is_gone_are_dropped() {
+        let (mut rig, _pipe) = Rig::streaming();
+        let before = rig.sensor_events();
+        assert!(rig.actor.step(ActorMsg::Bytes { session: 7, bytes: a0_report(40) }));
+        assert_eq!(rig.sensor_events(), before, "session 7 was replaced by session 8");
+    }
+
+    #[test]
+    fn a_readers_io_failure_ends_the_session_and_reports_its_id() {
+        let (mut rig, pipe) = Rig::streaming();
+        pipe.written.lock().unwrap().clear();
+
+        pipe.inbound.send(Err(ErrorKind::BrokenPipe.into())).unwrap();
+        let message = rig.next_message();
+        assert!(matches!(&message, ActorMsg::ReadFailed { session: 8, .. }));
+        assert!(rig.actor.step(message));
+
+        assert!(rig.actor.session.is_none(), "the session is dropped");
+        assert_eq!(rig.ended.try_iter().collect::<Vec<_>>(), vec![8], "and reported once, by id");
+        assert!(pipe.written.lock().unwrap().is_empty(), "a lost link cannot carry the safe state");
+        assert!(pipe.reader_stopped(), "the reader stopped on the failure");
+    }
+
+    #[test]
+    fn a_read_failure_of_a_session_that_is_gone_ends_nothing() {
+        let (mut rig, _pipe) = Rig::streaming();
+        assert!(rig.actor.step(ActorMsg::ReadFailed { session: 7, error: ErrorKind::BrokenPipe.into() }));
+        assert!(rig.actor.session.is_some());
+        assert!(rig.ended.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn a_disconnect_stops_the_reader_and_leaves_the_board_safe() {
+        let (mut rig, pipe) = Rig::streaming();
+        pipe.written.lock().unwrap().clear();
+
+        assert!(rig.actor.step(ActorMsg::Disconnect));
+
+        assert!(pipe.reader_dropped.load(Ordering::SeqCst), "the port is released by the time the session is gone");
+        assert_eq!(*pipe.written.lock().unwrap(), safe_state_for(&analog_pins_json()));
+        assert!(rig.ended.try_iter().next().is_none(), "a deliberate disconnect is not a failure");
+        // Whatever the reader read on its way out belongs to no session.
+        pipe.inbound.send(Ok(a0_report(40))).ok();
+        assert!(rig.inbox.try_recv().is_err(), "a stopped reader posts nothing");
+    }
+
+    #[test]
+    fn a_replaced_sessions_reader_stops() {
+        let (mut rig, first) = Rig::streaming();
+        let (port, second) = PipePort::new();
+        rig.actor.connect(Box::new(port), analog_pins_json(), 9);
+        assert!(first.reader_dropped.load(Ordering::SeqCst), "the first port is released before the second is read");
+        assert!(!second.reader_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_halted_actor_drops_the_boards_bytes() {
+        let (mut rig, _pipe) = Rig::streaming();
+        rig.call("boom");
+        rig.call("boom");
+        rig.call("boom");
+        assert!(rig.actor.halted);
+        let before = rig.sensor_events();
+        assert!(rig.actor.step(ActorMsg::Bytes { session: 8, bytes: a0_report(40) }));
+        assert_eq!(rig.sensor_events(), before);
+    }
+
+    #[test]
+    fn the_boards_bytes_take_their_turn_between_queued_wakes() {
+        // The starvation guard for a session with a reader: its bytes are in
+        // the actor's queue in arrival order, so a stream of wakes cannot keep
+        // them out — and the actor never waits on the port to get them.
+        const REPORTS: u8 = 20;
+        let (mut rig, pipe) = Rig::streaming();
+        let before = rig.sensor_events();
+        let events = rig.events.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for report in 0..REPORTS {
+            let wake = |id| ActorMsg::Wake { id, epoch: rig.actor.epoch, node_id: "p".into(), method: "_fine".into() };
+            tx.send(wake(u64::from(report) * 2)).unwrap();
+            tx.send(ActorMsg::Bytes { session: 8, bytes: a0_report(4 + report * 4) }).unwrap();
+            tx.send(wake(u64::from(report) * 2 + 1)).unwrap();
+        }
+        tx.send(ActorMsg::Shutdown).unwrap();
+
+        let started = Instant::now();
+        rig.actor.run(rx);
+        let elapsed = started.elapsed();
+
+        let from_sensor = events.events_from("pot") - before;
+        assert_eq!(
+            from_sensor,
+            usize::from(REPORTS) * EVENTS_PER_REPORT,
+            "every report was a turn, and its events left before the actor stopped"
+        );
+        assert_eq!(pipe.actor_reads.load(Ordering::SeqCst), 0, "the actor never polled the port");
+        let budget = Duration::from_millis(u64::from(REPORTS) * READ_TIMEOUT_MS);
+        assert!(elapsed < budget, "{} queued messages took {elapsed:?} (budget {budget:?})", REPORTS * 3);
+    }
+
+    #[test]
+    fn an_idle_actor_with_a_reader_waits_on_its_channel_not_on_the_port() {
+        // On its own thread, as in the app: a message sent to an idle actor is
+        // taken up at once, where an actor reading a silent port would be up
+        // to a read timeout into its read.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (pipe_tx, pipe_rx) = std::sync::mpsc::channel();
+        let stopped = spawn_actor(rx, move || {
+            let (rig, pipe) = Rig::streaming();
+            pipe_tx.send((Arc::clone(&pipe.actor_reads), pipe.inbound)).unwrap();
+            rig.actor
+        });
+        let (actor_reads, _inbound) = pipe_rx.recv().unwrap();
+
+        let mut answers = Vec::new();
+        for _ in 0..21 {
+            std::thread::sleep(Duration::from_millis(3));
+            let (reply, answer) = oneshot::channel();
+            let asked = Instant::now();
+            tx.send(ActorMsg::Status { reply }).unwrap();
+            answer.blocking_recv().unwrap();
+            answers.push(asked.elapsed());
+        }
+        tx.send(ActorMsg::Shutdown).unwrap();
+        assert!(stopped.wait(SHUTDOWN_GRACE));
+
+        assert_eq!(actor_reads.load(Ordering::SeqCst), 0, "the actor never read the port");
+        // The median, so a busy machine's one slow wake-up is not the verdict:
+        // an actor in a read of a silent port answers after half a timeout.
+        answers.sort_unstable();
+        let median = answers[answers.len() / 2];
+        assert!(
+            median < Duration::from_millis(READ_TIMEOUT_MS / 4),
+            "an idle actor took {median:?} (median) to answer; it is waiting on something other than its channel"
+        );
+    }
+
     // --- Host input: the actor hands it over, core picks the nodes ----------
 
     #[test]
@@ -1547,12 +2370,13 @@ mod tests {
         let mut rig = Rig::connected();
         let hotkey = |id: &str| node(id, "Hotkey", serde_json::json!({ "accelerator": "x" }));
         rig.send_flow(vec![hotkey("hk-b"), hotkey("hk-a")]).expect("replied").expect("the flow applied");
+        rig.message_per_turn();
         let before = rig.events.named("component-events").len();
 
         assert!(rig.actor.step(ActorMsg::Key { accelerator: "X".into(), pressed: true }));
 
         let batches = rig.events.named("component-events");
-        assert_eq!(batches.len(), before + 1, "the whole key is one IPC batch");
+        assert_eq!(batches.len(), before + 1, "the whole key is one turn");
         let sources: Vec<&str> = batches[before]
             .as_array()
             .unwrap()
@@ -1575,13 +2399,14 @@ mod tests {
             nodes: vec![midi_in("m-pad", "launchpad"), midi_in("m-all", ""), midi_in("m-keys", "keystation")],
             edges: vec![],
         });
+        rig.message_per_turn();
         let before = rig.events.named("component-events").len();
 
         let message = ActorMsg::MidiMessage { port_name: "Launchpad Mini".into(), bytes: vec![0x90, 60, 100] };
         assert!(rig.actor.step(message));
 
         let batches = rig.events.named("component-events");
-        assert_eq!(batches.len(), before + 1, "the whole message is one IPC batch");
+        assert_eq!(batches.len(), before + 1, "the whole message is one turn");
         let sources: Vec<&str> = batches[before]
             .as_array()
             .unwrap()
@@ -1595,5 +2420,355 @@ mod tests {
         let message = ActorMsg::MidiMessage { port_name: "Launchpad Mini".into(), bytes: vec![0x90, 60, 100] };
         assert!(rig.actor.step(message));
         assert_eq!(rig.events.named("component-events").len(), before + 1);
+    }
+
+    // --- The webview's events leave batched ----------------------------------
+
+    use crate::runtime::event_batch::{FLUSH_INTERVAL, MAX_BUFFERED_EVENTS};
+
+    /// Longer than any test runs: a batch with this interval is only ever
+    /// sent by what the test does.
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    impl Rig {
+        /// Send every turn's events as a message of their own, so a test can
+        /// count turns: with no interval nothing is ever held.
+        fn message_per_turn(&mut self) {
+            self.batching(Duration::ZERO, MAX_BUFFERED_EVENTS);
+        }
+
+        /// Start a fresh batch (what was held is sent first) with `interval`
+        /// and `max_events`. Fresh: its first turn is sent at once.
+        fn batching(&mut self, interval: Duration, max_events: usize) {
+            self.actor.flush_events();
+            self.actor.ui_events = EventBatch::new(interval, max_events);
+        }
+
+        /// A rig whose flow is two Hotkey nodes on `x`: a key is a turn of six
+        /// events.
+        fn with_hotkeys() -> Self {
+            let mut rig = Self::connected();
+            let hotkey = |id: &str| node(id, "Hotkey", serde_json::json!({ "accelerator": "x" }));
+            rig.send_flow(vec![node("p", "Panicker", serde_json::json!({})), hotkey("hk-a"), hotkey("hk-b")])
+                .expect("replied")
+                .expect("the flow applied");
+            rig
+        }
+
+        fn key(&mut self, pressed: bool) {
+            assert!(self.actor.step(ActorMsg::Key { accelerator: "x".into(), pressed }));
+        }
+
+        fn messages(&self) -> Vec<serde_json::Value> {
+            self.events.named("component-events")
+        }
+    }
+
+    const EVENTS_PER_KEY: usize = 6;
+
+    #[test]
+    fn turns_inside_one_interval_leave_as_one_message_in_order() {
+        const TURNS: usize = 9;
+        // What the webview got with a message per turn is the reference.
+        let mut reference = Rig::with_hotkeys();
+        reference.message_per_turn();
+        let mut rig = Rig::with_hotkeys();
+        rig.batching(NEVER, MAX_BUFFERED_EVENTS);
+        let (sent_before, reference_before) = (rig.messages().len(), reference.messages().len());
+
+        for turn in 0..=TURNS {
+            reference.key(turn % 2 == 0);
+            rig.key(turn % 2 == 0);
+        }
+        assert_eq!(reference.messages().len(), reference_before + TURNS + 1, "the reference: a message per turn");
+
+        // The first turn found nothing ahead of it and left at once; the nine
+        // that followed inside the interval are held behind one timer.
+        assert_eq!(rig.messages().len(), sent_before + 1);
+        assert_eq!(rig.actor.ui_events.turns(), TURNS);
+        assert!(rig.actor.flush_timer.is_some());
+
+        let batch = rig.actor.ui_batch;
+        assert!(rig.actor.step(ActorMsg::FlushEvents { batch }));
+
+        let messages = rig.messages();
+        assert_eq!(messages.len(), sent_before + 2, "nine turns, one message");
+        assert_eq!(messages.last().unwrap().as_array().unwrap().len(), TURNS * EVENTS_PER_KEY);
+        assert_eq!(
+            rig.events.component_events(),
+            reference.events.component_events(),
+            "every event, once, in the order a message per turn delivers them"
+        );
+        assert!(rig.actor.flush_timer.is_none() && rig.actor.ui_events.is_empty());
+    }
+
+    #[test]
+    fn the_flush_timer_posts_to_the_actors_queue_and_an_idle_actor_arms_none() {
+        let mut rig = Rig::with_hotkeys();
+        rig.batching(Duration::from_millis(40), MAX_BUFFERED_EVENTS);
+        let drive = |rig: &Rig, ms| rig.tokio.block_on(async { tokio::time::sleep(Duration::from_millis(ms)).await });
+
+        // A turn on a quiet actor leaves at once: nothing held, no timer.
+        rig.key(true);
+        assert!(rig.actor.flush_timer.is_none(), "nothing is held, so nothing is timed");
+        drive(&rig, 80);
+        assert!(rig.inbox.try_recv().is_err(), "an idle actor's queue stays empty");
+
+        // That was over an interval ago, so this one leaves at once too.
+        let sent = rig.messages().len();
+        rig.key(false);
+        assert_eq!(rig.messages().len(), sent + 1);
+        assert!(rig.actor.flush_timer.is_none());
+
+        // Two more inside the interval: held, behind one timer.
+        rig.key(true);
+        rig.key(false);
+        assert_eq!(rig.messages().len(), sent + 1);
+        assert!(rig.actor.flush_timer.is_some());
+        drive(&rig, 80);
+        let message = rig.inbox.try_recv().expect("the timer posted its flush");
+        assert!(matches!(message, ActorMsg::FlushEvents { batch } if batch == rig.actor.ui_batch));
+        assert!(rig.inbox.try_recv().is_err(), "one timer for the batch, not one per turn");
+        assert!(rig.actor.step(message));
+        assert_eq!(rig.messages().len(), sent + 2);
+        assert_eq!(rig.messages().last().unwrap().as_array().unwrap().len(), 2 * EVENTS_PER_KEY);
+
+        // Sent, and idle again: no timer is left running.
+        assert!(rig.actor.flush_timer.is_none());
+        drive(&rig, 80);
+        assert!(rig.inbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_timer_of_a_batch_already_sent_sends_nothing() {
+        let mut rig = Rig::with_hotkeys();
+        rig.batching(NEVER, MAX_BUFFERED_EVENTS);
+        rig.key(true);
+        rig.key(false);
+        let stale = rig.actor.ui_batch;
+        rig.actor.flush_events();
+        rig.key(true);
+        let sent = rig.messages().len();
+
+        assert!(rig.actor.step(ActorMsg::FlushEvents { batch: stale }));
+        assert_eq!(rig.messages().len(), sent, "the batch now held has its own timer");
+        assert_eq!(rig.actor.ui_events.turns(), 1);
+    }
+
+    #[test]
+    fn a_full_batch_is_sent_before_its_interval_is_over() {
+        let mut rig = Rig::with_hotkeys();
+        rig.batching(NEVER, 3 * EVENTS_PER_KEY);
+        rig.key(true);
+        let sent = rig.messages().len();
+
+        rig.key(false);
+        rig.key(true);
+        assert_eq!(rig.messages().len(), sent, "two turns fit");
+        rig.key(false);
+        assert_eq!(rig.messages().len(), sent + 1, "the third fills the batch, and it goes");
+        assert_eq!(rig.messages().last().unwrap().as_array().unwrap().len(), 3 * EVENTS_PER_KEY);
+        assert!(rig.actor.flush_timer.is_none() && rig.actor.ui_events.is_empty());
+
+        // However long the flow keeps at it, the actor never holds more.
+        for turn in 0..30 {
+            rig.key(turn % 2 == 0);
+            assert!(rig.actor.ui_events.len() < 3 * EVENTS_PER_KEY);
+        }
+    }
+
+    /// A rig holding two turns' events that only the test can make it send.
+    fn holding_two_turns() -> (Rig, usize) {
+        let mut rig = Rig::with_hotkeys();
+        rig.batching(NEVER, MAX_BUFFERED_EVENTS);
+        rig.key(true);
+        rig.key(false);
+        rig.key(true);
+        assert_eq!(rig.actor.ui_events.turns(), 2);
+        let sent = rig.messages().len();
+        (rig, sent)
+    }
+
+    fn assert_flushed(rig: &Rig, sent: usize, why: &str) {
+        assert_eq!(rig.messages().len(), sent + 1, "{why}");
+        assert!(rig.actor.ui_events.is_empty(), "{why}");
+        assert!(rig.actor.flush_timer.is_none(), "{why}");
+    }
+
+    #[test]
+    fn what_is_held_leaves_when_the_board_goes() {
+        let (mut rig, sent) = holding_two_turns();
+        assert!(rig.actor.step(ActorMsg::Disconnect));
+        assert_flushed(&rig, sent, "a disconnect");
+
+        let (mut rig, sent) = Rig::streaming_and_holding();
+        assert!(rig.actor.step(ActorMsg::ReadFailed { session: 8, error: ErrorKind::BrokenPipe.into() }));
+        assert!(rig.actor.session.is_none());
+        assert_flushed(&rig, sent, "a session that ended on a read failure");
+    }
+
+    impl Rig {
+        /// [`Rig::streaming`], holding one turn of the Sensor's.
+        fn streaming_and_holding() -> (Self, usize) {
+            let (mut rig, _pipe) = Self::streaming();
+            rig.batching(NEVER, MAX_BUFFERED_EVENTS);
+            assert!(rig.actor.step(ActorMsg::Bytes { session: 8, bytes: a0_report(40) }));
+            assert!(rig.actor.step(ActorMsg::Bytes { session: 8, bytes: a0_report(80) }));
+            assert_eq!(rig.actor.ui_events.turns(), 1);
+            let sent = rig.messages().len();
+            (rig, sent)
+        }
+    }
+
+    #[test]
+    fn what_is_held_leaves_when_the_flow_changes_or_stops() {
+        let (mut rig, sent) = holding_two_turns();
+        rig.send_flow(vec![]).expect("replied").expect("the empty flow applied");
+        assert_flushed(&rig, sent, "a flow update");
+    }
+
+    #[test]
+    fn what_is_held_leaves_when_the_actor_stops() {
+        // `Shutdown`, as the app's exit handler sends it.
+        let (rig, sent) = holding_two_turns();
+        let events = rig.events.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(ActorMsg::Shutdown).unwrap();
+        rig.actor.run(rx);
+        assert_eq!(events.named("component-events").len(), sent + 1);
+
+        // Every sender gone, with no `Shutdown` at all.
+        let (rig, sent) = holding_two_turns();
+        let events = rig.events.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(tx);
+        rig.actor.run(rx);
+        assert_eq!(events.named("component-events").len(), sent + 1);
+    }
+
+    #[test]
+    fn the_webviews_other_events_keep_their_place_among_the_component_events() {
+        // The turns before a crash emitted before it: their events reach the
+        // webview first, though their interval was not over.
+        let (mut rig, sent) = holding_two_turns();
+        rig.call("boom");
+        assert_flushed(&rig, sent, "a crash");
+        let order: Vec<String> = rig.events.0.borrow().iter().map(|(name, _)| name.clone()).collect();
+        let crash = order.iter().position(|name| name == "runtime-crashed").expect("the crash was reported");
+        let last_events = order.iter().rposition(|name| name == "component-events").unwrap();
+        assert!(last_events < crash, "{order:?}");
+    }
+
+    #[test]
+    fn the_run_loop_sends_what_is_due_without_waiting_for_its_timer() {
+        // The rig's timers never fire (nothing drives its Tokio runtime), so
+        // the only thing that can send a held batch mid-run is the deadline
+        // check the loop makes after each message — what keeps a backlog from
+        // holding the webview's events behind a flush message at its far end.
+        let mut rig = Rig::with_hotkeys();
+        rig.batching(Duration::from_millis(5), MAX_BUFFERED_EVENTS);
+        let events = rig.events.clone();
+        let before = events.named("component-events").len();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let key = |pressed| ActorMsg::Key { accelerator: "x".into(), pressed };
+        tx.send(key(true)).unwrap(); // sent at once
+        tx.send(key(false)).unwrap(); // held
+        let feeder = std::thread::spawn(move || {
+            // Past the interval, a message that is no turn at all …
+            std::thread::sleep(Duration::from_millis(50));
+            tx.send(ActorMsg::Wake { id: 1, epoch: u64::MAX, node_id: "p".into(), method: "_fine".into() }).unwrap();
+            // … then a turn, held behind the message that just went.
+            tx.send(key(true)).unwrap();
+            tx.send(ActorMsg::Shutdown).unwrap();
+        });
+        rig.actor.run(rx);
+        feeder.join().unwrap();
+
+        let sizes: Vec<usize> =
+            events.named("component-events")[before..].iter().map(|batch| batch.as_array().unwrap().len()).collect();
+        assert_eq!(sizes, [EVENTS_PER_KEY; 3], "the held turn left after the stale wake, not with the shutdown");
+    }
+
+    /// The actor's webview events, shared with the test thread.
+    #[derive(Clone, Default)]
+    struct SentEvents(Arc<Mutex<Vec<(Instant, String, serde_json::Value)>>>);
+
+    impl HostEvents for SentEvents {
+        fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) {
+            let payload = serde_json::to_value(payload).unwrap();
+            self.0.lock().unwrap().push((Instant::now(), event.to_string(), payload));
+        }
+    }
+
+    impl SentEvents {
+        /// The size of each `component-events` message so far.
+        fn message_sizes(&self) -> Vec<usize> {
+            let sent = self.0.lock().unwrap();
+            sent.iter().filter(|(_, name, _)| name == "component-events").map(|(_, _, p)| p.as_array().unwrap().len()).collect()
+        }
+    }
+
+    /// The app's shape: the actor on its own thread, blocked on its channel,
+    /// with a Tokio runtime that fires its timers. Returns the messages'
+    /// sizes after `keys` key turns sent `gap` apart, once every event is in.
+    fn key_turns_through_a_running_actor(keys: usize, gap: Duration, interval: Duration) -> Vec<usize> {
+        let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cloud, _brokers) = CloudPerformer::on_recording_pool(tx.clone(), tokio.handle().clone());
+        let events = SentEvents::default();
+        let (handle, self_tx, actor_events) = (tokio.handle().clone(), tx.clone(), events.clone());
+        let stopped = spawn_actor(rx, move || {
+            let (ended_tx, _ended_rx) = std::sync::mpsc::channel();
+            let mut actor = Actor::new(actor_events, handle, cloud, self_tx, ended_tx, Box::new(FlowRuntime::new));
+            // Applied to the runtime directly: a `FlowUpdate` message would
+            // probe this machine's MIDI devices.
+            let hotkey = |id: &str| node(id, "Hotkey", serde_json::json!({ "accelerator": "x" }));
+            actor.rt.update_flow(FlowUpdate { nodes: vec![hotkey("hk-a"), hotkey("hk-b")], edges: vec![] });
+            actor.ui_events = EventBatch::new(interval, MAX_BUFFERED_EVENTS);
+            actor
+        });
+
+        let started = Instant::now();
+        for turn in 0..keys {
+            // Paced against the clock, so a late wake-up does not stretch the load.
+            let at = started + gap * u32::try_from(turn).unwrap();
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            tx.send(ActorMsg::Key { accelerator: "x".into(), pressed: turn % 2 == 0 }).unwrap();
+        }
+        // Nothing more is sent: only the flush timer can bring the rest out.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while events.message_sizes().iter().sum::<usize>() < keys * EVENTS_PER_KEY {
+            assert!(Instant::now() < deadline, "held events never left: {:?}", events.message_sizes());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let sizes = events.message_sizes();
+        tx.send(ActorMsg::Shutdown).unwrap();
+        assert!(stopped.wait(SHUTDOWN_GRACE));
+        assert_eq!(events.message_sizes(), sizes, "nothing was left for the shutdown to send");
+        sizes
+    }
+
+    #[test]
+    fn the_flush_timer_wakes_an_idle_actor_out_of_its_blocking_receive() {
+        // Five turns at once, then silence. The first leaves at once; the
+        // other four are held, and the actor is blocked on its channel when
+        // their interval ends.
+        let sizes = key_turns_through_a_running_actor(5, Duration::ZERO, Duration::from_millis(100));
+        assert_eq!(sizes, vec![EVENTS_PER_KEY, 4 * EVENTS_PER_KEY]);
+    }
+
+    /// The measurement in `docs/perf/06-desktop-ipc-batch.md`, through the
+    /// real actor, channel and timers: one second of 300 turns a second.
+    /// `cargo test --lib ipc_messages_per_second -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a one-second wall-clock measurement; run it by name"]
+    fn ipc_messages_per_second_under_a_300_turn_per_second_load() {
+        const TURNS: usize = 300;
+        let gap = Duration::from_secs(1) / u32::try_from(TURNS).unwrap();
+        let unbatched = key_turns_through_a_running_actor(TURNS, gap, Duration::ZERO);
+        let batched = key_turns_through_a_running_actor(TURNS, gap, FLUSH_INTERVAL);
+        println!("{TURNS} turns/s: {} messages with one per turn, {} batched", unbatched.len(), batched.len());
+        assert_eq!(unbatched.len(), TURNS);
+        assert!(batched.len() <= 70, "{} messages", batched.len());
     }
 }

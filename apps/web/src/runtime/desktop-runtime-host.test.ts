@@ -128,6 +128,18 @@ describe("DesktopRuntimeHost", () => {
     expect(bus.listeners("component-events")).toBe(1);
   });
 
+  test("a message holding several turns is applied event by event, in order", () => {
+    // The actor sends at most one `component-events` message per frame: the
+    // array is every event of the turns since the last one, oldest first.
+    const { bus, host, ingested } = rig();
+    host.start();
+    host.attach(doc([]));
+
+    bus.emit("component-events", [event("a"), event("b"), event("a"), event("c")]);
+
+    expect(ingested.map(({ event }) => event.source)).toEqual(["a", "b", "a", "c"]);
+  });
+
   test("an LLM reply that arrives after navigation is still delivered", async () => {
     const { bus, host, invoked, llm } = rig();
     host.start();

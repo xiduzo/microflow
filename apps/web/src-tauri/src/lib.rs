@@ -86,10 +86,13 @@ pub fn run() {
 
     // Flow-runtime tracing. microflow-core emits a `flow_tick` span + drain
     // traces as `tracing` events; this fmt subscriber renders them to stdout
-    // (visible under `tauri dev`). Honors `RUST_LOG`, else quiet deps with flow
-    // ticks at debug.
+    // (visible under `tauri dev`). Honors `RUST_LOG`; else a dev build quiets
+    // deps with flow ticks at debug, and a release build stays at warn — as the
+    // browser host does — so no debug line is formatted per turn. The log files
+    // are `tauri-plugin-log`'s (`log::`, below), which this filter never touches.
+    let default_filter = if cfg!(debug_assertions) { "warn,microflow_core=debug" } else { "warn" };
     let trace_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,microflow_core=debug"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
     // `set_global_default`, NOT `.init()`: `.init()` also installs a `log`→tracing
     // bridge (LogTracer) that claims the global `log` logger, which makes
     // `tauri-plugin-log` panic with "attempted to set a logger after the logging

@@ -1,65 +1,137 @@
-# Desktop IPC: one turn, one message
+# Desktop IPC: one frame, one message
 
 On desktop the runtime lives on the actor thread (`apps/web/src-tauri/src/runtime/host.rs`)
 and the canvas lives in the webview. Every value a node emits has to cross that boundary.
-This document records what crosses it per turn, in what order, and what a change must
+This document records what crosses it, when, in what order, and what a change must
 preserve.
 
 ## One turn
 
 An `ActorMsg` maps to one `FlowRuntime` entry point, which returns one `Effects`
-(`host.rs:296-374`). `Actor::apply` (`host.rs:389`) hands it straight to
-`Effects::apply` (`crates/microflow-core/src/runtime/context.rs:187`), which drives the
-`EffectsSink` hooks in the canonical ADR-0008/0009 order:
+(`Actor::handle_message`). `Actor::apply` hands it straight to `Effects::apply`
+(`crates/microflow-core/src/runtime/context.rs`), which drives the `EffectsSink` hooks in
+the canonical ADR-0008/0009 order:
 
-| step | hook | desktop primitive |
-| --- | --- | --- |
-| 1 | `write_bytes` | `serialport::write_all` (`host.rs:405`) |
-| 2 | `cancel_wakeup` | `AbortHandle::abort` (`host.rs:415`) |
-| 3 | `arm_wakeup` | Tokio `sleep` task sending `ActorMsg::Wake` (`host.rs:426`) |
-| 4 | `perform_cloud` | `MidiManager::send`, else `CloudPerformer` (`host.rs:437`) |
-| 5 | `dispatch_events` | **one** `AppHandle::emit` (`host.rs:454`) |
-| 6 | `report_diagnostic` | one `AppHandle::emit` per diagnostic (`host.rs:458`) |
+| step | hook | desktop primitive | leaves |
+| --- | --- | --- | --- |
+| 1 | `write_bytes` | `serialport::write_all` | in the turn |
+| 2 | `cancel_wakeup` | `AbortHandle::abort` | in the turn |
+| 3 | `arm_wakeup` | Tokio `sleep` task sending `ActorMsg::Wake` | in the turn |
+| 4 | `perform_cloud` | `MidiManager::send`, an `audio-request` / `llm-request` emit, else `CloudPerformer` | in the turn |
+| 5 | `dispatch_events` | `EventBatch::offer` | now, or with the frame's batch |
+| 6 | `report_diagnostic` | one `AppHandle::emit` per diagnostic | in the turn |
 
-Step 5 is a single IPC message regardless of how many nodes emitted: one serialize, one
-IPC hop, one webview `JSON.parse` for the whole turn. A 60 Hz oscillator and everything
-its fan-out cascade lights up cost one message per tick.
+Steps 1–4 and 6 are done before the turn returns: what the board, the timers and the
+brokers see does not depend on the webview. Step 5 is display. The webview's stores keep
+the latest value per key and paint once per animation frame, so component events are the
+one effect that can wait for the frame.
+
+## The frame batch
+
+`EventBatch` (`apps/web/src-tauri/src/runtime/event_batch.rs`) sits between
+`dispatch_events` and the `component-events` emit. It sends at most one message per
+`FLUSH_INTERVAL` (16 ms, one frame at 60 Hz):
+
+- A turn that arrives 16 ms or more after the last message is emitted at once, as its own
+  message. A flow slower than the frame rate — one sensor at 50 Hz, a button — is not
+  delayed at all.
+- A turn that arrives sooner is held. Every held turn's events are appended to one buffer
+  in the order `dispatch_events` received them, and the buffer goes out as a single
+  message when the interval ends.
+- A buffer that reaches `MAX_BUFFERED_EVENTS` (1024) goes out immediately. The turn that
+  crosses the bound is not split. A runaway flow costs bounded memory, and one message
+  stays near 100 kB of JSON.
+
+Nothing is dropped, merged or reordered: the concatenation of the messages is exactly the
+sequence of events the turns produced. The dev log and the wire animation see every
+event.
+
+16 ms is the frame. A shorter interval sends messages no frame shows; a longer one is a
+frame of lag a person can see on a value that follows a knob. An event waits 16 ms at
+most, and only while the flow is producing turns faster than the frame rate.
+
+### The flush
+
+The batch holds no timer and reads no clock; the actor does both.
+
+- **Timer.** When the first turn of a batch is held, the actor arms one Tokio `sleep`
+  task for the rest of the interval (`Actor::arm_flush_timer`). It posts
+  `ActorMsg::FlushEvents` to the actor's own channel, the same way a wakeup posts
+  `ActorMsg::Wake`, so it wakes an actor blocked in `blocking_recv` and takes its turn in
+  the queue with the board's bytes and the wakes. An empty batch has no timer: an idle
+  runtime arms nothing. `FlushEvents` names the batch it was armed for; a timer whose
+  batch already went out sends nothing.
+- **Deadline check.** Under a backlog the `FlushEvents` message waits behind the queue.
+  `Actor::run` also compares the clock with the batch's deadline after every message, so
+  a busy actor sends on time.
+- **Edges.** The held events go out at once, without waiting for the interval, when the
+  flow is updated or emptied (`FlowUpdate`, before its reply), the board connects or
+  disconnects, a session ends on a read or write failure, the runtime restarts, the actor
+  shuts down or its channel closes (`ActorMsg::ends_event_batch`, `Actor::run`).
+- **Other webview events.** `node-diagnostic`, `audio-request`, `llm-request` and
+  `runtime-crashed` are emitted through `Actor::emit_in_order`, which sends the held
+  component events first. The webview therefore receives every event of the actor's in
+  the order the turns produced them, whatever was held.
 
 ## Wire contract
 
 | Tauri event | payload | emitted |
 | --- | --- | --- |
-| `component-events` | `ComponentEvent[]` | once per turn that has at least one event |
+| `component-events` | `ComponentEvent[]` | at most once per 16 ms while turns produce events; early on a full batch or an edge |
 | `node-diagnostic` | `NodeDiagnostic` | once per diagnostic |
 
 `ComponentEvent` and `NodeDiagnostic` are the ts-rs-generated types
-(`crates/microflow-core/src/runtime/value.rs`, `context.rs:103`); see
+(`crates/microflow-core/src/runtime/value.rs`, `context.rs`); see
 [07-generated-wire-types.md](07-generated-wire-types.md).
 
-The array is in emission order — the order the runtime folded the events into
-`Effects::component_events` — and the webview must apply it in that order. Array index
+The array holds the events of one or more whole turns, in emission order — the order the
+runtime folded them into `Effects::component_events`, turn after turn — and the webview
+must apply it in that order (`DesktopRuntimeHost` loops `ingest` over it). Array index
 carries meaning; `ComponentEvent::sequence` is the runtime's own stamp and is not a
-substitute for position.
+substitute for position. A message boundary carries none: it is not a turn boundary.
 
 An empty turn emits nothing: `Effects::apply` guards on
-`!self.component_events.is_empty()` (`context.rs:200`) before calling the hook, so an
-idle turn costs zero IPC.
+`!self.component_events.is_empty()` before calling the hook, so an idle turn costs zero
+IPC and arms no timer.
 
 ## The batch hook
 
-`EffectsSink::dispatch_events` (`context.rs:159`) is a defaulted trait method whose
-default loops `dispatch_event`. A host pays the per-event hook unless it overrides.
-The desktop sink overrides it (`host.rs:454`) and routes its own `dispatch_event`
-through the batch with a one-element slice (`host.rs:447`), so `component-events` is the
-only shape the webview sees from this host. The browser host takes the default: its UI
-hop is a store write in the same process, where batching buys nothing.
+`EffectsSink::dispatch_events` is a defaulted trait method whose default loops
+`dispatch_event`. A host pays the per-event hook unless it overrides. The desktop sink
+overrides it and routes its own `dispatch_event` through it with a one-element slice, so
+`component-events` is the only shape the webview sees from this host. The browser host
+takes the default: its UI hop is a store write in the same process, where batching buys
+nothing.
 
 `context::apply_tests` asserts both paths observe the same events in the same order
 (`batched_dispatch_delivers_the_same_events_in_the_same_order`), that a turn is one
-batch, and that an eventless turn reaches neither hook
+`dispatch_events` call, and that an eventless turn reaches neither hook
 (`apply_skips_dispatch_when_no_component_events`). The canonical-order scenario runs in
 the same module and is mirrored in TypeScript at
 `apps/web/src/lib/firmata/__tests__/effects-sink.test.ts`.
+
+## Measured
+
+`component-events` messages per second; a message per turn is the cost without the batch.
+
+| load | a message per turn | batched |
+| --- | --- | --- |
+| 50 one-event turns/s (simulated clock) | 50 | 50 |
+| 300 turns/s (simulated clock) | 300 | 64 |
+| 1000 turns/s (simulated clock) | 1000 | 64 |
+| 300 turns/s through the actor thread, channel and Tokio timers | 300 | 55 |
+| Arduino Nano: 60 Hz Oscillator on the LED + a floating `A0` Sensor | 109 | 56 |
+
+On the Nano the batched session carried the same 170 events a second. A pin-state query
+took 3.9 ms (median) to answer either way: the serial path is not touched. A Sensor
+reading reached its message 0.06 ms (median) after the read with a message per turn, and
+9.2 ms (median), 18.8 ms (p99) after it batched, under that load.
+
+The simulated rows are `event_batch::tests::a_300_turn_per_second_load_is_at_most_one_message_per_interval`.
+The actor row is `ipc_messages_per_second_under_a_300_turn_per_second_load` (`#[ignore]`d,
+one second of wall clock; run it by name with `--ignored --nocapture`). The Nano row is
+`hardware_smoke::batching_cuts_the_messages_and_leaves_the_wire_alone`
+(`bun run smoke:hardware`).
 
 ## MIDI listener cache
 
@@ -81,10 +153,22 @@ the cache stays correct without a rebuild.
 
 ## Invariants
 
-- One turn is at most one `component-events` message. Reintroducing a per-event emit puts
-  the IPC hop back on the emission hot path.
-- The array order is the apply order. Anything that reorders, dedupes, or coalesces events
-  inside the batch changes runtime semantics, not just transport.
+- At most one `component-events` message per `FLUSH_INTERVAL` while the flow runs; a
+  full batch or an edge may add one. Emitting per turn or per event puts the IPC hop back
+  on the emission hot path.
+- The concatenated arrays are the apply order. Anything that reorders, dedupes, or
+  coalesces events inside or across batches changes runtime semantics, not just
+  transport. Collapsing to the latest value is the webview stores' job, after the dev
+  log and the wire animation have seen every event.
+- Only component events are held. Serial writes, timer arm/cancel and cloud requests
+  leave in the turn that produced them.
+- Every other webview event the actor emits goes through `Actor::emit_in_order`. An emit
+  that bypasses it can overtake held component events.
+- Held events never outlive a run of flow turns: each edge in
+  `ActorMsg::ends_event_batch` flushes. A new message that stops or replaces the flow,
+  the board or the runtime belongs in that list.
+- The flush timer exists only while events are held. A timer that re-arms itself is a
+  poll.
 - `Effects::apply` owns the sequence (ADR-0008). Transport changes belong in the sink
   hooks; the order stays in `context.rs`.
 - A new `Effects` field adds a required `EffectsSink` hook. `dispatch_events` is defaulted

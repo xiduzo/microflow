@@ -18,6 +18,8 @@
 
 use super::*;
 use crate::hardware::SerialPortInfo;
+use crate::runtime::event_batch::{FLUSH_INTERVAL, MAX_BUFFERED_EVENTS};
+use microflow_core::flow::FlowEdge;
 use microflow_core::flasher::{BoardConfig as CoreFlasher, UsbMatch};
 use microflow_core::flow::{FlowNode, Position};
 use std::sync::Mutex;
@@ -54,6 +56,22 @@ fn board_port() -> String {
 struct Link {
     port: Box<dyn serialport::SerialPort>,
     received: Vec<u8>,
+    /// When each read came in, and where in `received` it ended.
+    reads: Vec<(Instant, usize)>,
+    /// How many bytes the actor wrote.
+    written: usize,
+    /// What the actor wrote.
+    writes: Vec<u8>,
+}
+
+impl Link {
+    fn keep(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.received.extend_from_slice(bytes);
+        self.reads.push((Instant::now(), self.received.len()));
+    }
 }
 
 /// The actor's view of the port: reads and writes go to the real port; reads
@@ -64,14 +82,47 @@ impl Read for TeePort {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut link = self.0.lock().unwrap();
         let n = link.port.read(buf)?;
-        link.received.extend_from_slice(&buf[..n]);
+        link.keep(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl SerialIo for TeePort {
+    fn bytes_to_read(&mut self) -> std::io::Result<u32> {
+        self.0.lock().unwrap().port.bytes_to_read()
+    }
+
+    /// The real port's second handle, as the app's session reads it — so a
+    /// smoke run exercises the reader thread — with the same tee.
+    fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+        let port = self.0.lock().unwrap().port.reader()?;
+        Some(Box::new(TeeReader { port, link: Arc::clone(&self.0) }))
+    }
+}
+
+/// The reader thread's view of the port: reads come from the port's second
+/// handle (the link is not held while one waits) and are kept in
+/// [`Link::received`].
+struct TeeReader {
+    port: Box<dyn Read + Send>,
+    link: Arc<Mutex<Link>>,
+}
+
+impl Read for TeeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.port.read(buf)?;
+        self.link.lock().unwrap().keep(&buf[..n]);
         Ok(n)
     }
 }
 
 impl Write for TeePort {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().port.write(buf)
+        let mut link = self.0.lock().unwrap();
+        let n = link.port.write(buf)?;
+        link.written += n;
+        link.writes.extend_from_slice(&buf[..n]);
+        Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.0.lock().unwrap().port.flush()
@@ -80,17 +131,27 @@ impl Write for TeePort {
 
 /// The actor's webview events, shared with the test thread.
 #[derive(Clone, Default)]
-struct SharedEvents(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+struct SharedEvents(Arc<Mutex<Vec<(Instant, String, serde_json::Value)>>>);
 
 impl HostEvents for SharedEvents {
     fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) {
-        self.0.lock().unwrap().push((event.to_string(), serde_json::to_value(payload).unwrap()));
+        let payload = serde_json::to_value(payload).unwrap();
+        self.0.lock().unwrap().push((Instant::now(), event.to_string(), payload));
     }
 }
 
 impl SharedEvents {
     fn named(&self, name: &str) -> Vec<serde_json::Value> {
-        self.0.lock().unwrap().iter().filter(|(e, _)| e == name).map(|(_, p)| p.clone()).collect()
+        self.0.lock().unwrap().iter().filter(|(_, e, _)| e == name).map(|(_, _, p)| p.clone()).collect()
+    }
+
+    /// The `component-events` messages sent from `since` on: when, and what.
+    fn messages_since(&self, since: Instant) -> Vec<(Instant, Vec<serde_json::Value>)> {
+        let sent = self.0.lock().unwrap();
+        sent.iter()
+            .filter(|(at, name, _)| name == "component-events" && *at >= since)
+            .map(|(at, _, payload)| (*at, payload.as_array().unwrap().clone()))
+            .collect()
     }
 }
 
@@ -100,6 +161,8 @@ struct Board {
     tx: UnboundedSender<ActorMsg>,
     events: SharedEvents,
     stopped: Option<ActorStopped>,
+    /// Whether the session reads the port on a thread of its own.
+    has_reader: bool,
     _tokio: tokio::runtime::Runtime,
 }
 
@@ -107,12 +170,18 @@ impl Board {
     /// Detect Firmata on the board port (resetting the board, as the port
     /// monitor does) and hand the open port to a fresh actor.
     fn connect() -> Self {
+        Self::connect_batching(FLUSH_INTERVAL)
+    }
+
+    /// [`Board::connect`], with the actor holding component events for
+    /// `interval`; zero sends every turn as a message of its own.
+    fn connect_batching(interval: Duration) -> Self {
         let port_name = board_port();
         let detected = crate::hardware::detect_firmata(&port_name)
             .unwrap_or_else(|| panic!("no Firmata answer on {port_name}: is StandardFirmata flashed?"));
         let mut port = detected.port;
         port.set_timeout(Duration::from_millis(READ_TIMEOUT_MS)).unwrap();
-        let link = Arc::new(Mutex::new(Link { port, received: Vec::new() }));
+        let link = Arc::new(Mutex::new(Link { port, received: Vec::new(), reads: Vec::new(), written: 0, writes: Vec::new() }));
 
         let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
         let handle = tokio.handle().clone();
@@ -122,6 +191,7 @@ impl Board {
         let (actor_events, actor_link, self_tx, pins_json) =
             (events.clone(), Arc::clone(&link), tx.clone(), detected.pins_json);
         supervisor::install_panic_hook();
+        let (reader_tx, reader_rx) = std::sync::mpsc::channel();
         let stopped = spawn_actor(rx, move || {
             let mut actor = Actor::new(
                 actor_events,
@@ -132,14 +202,21 @@ impl Board {
                 Box::new(FlowRuntime::new),
             );
             actor.connect(Box::new(TeePort(actor_link)), pins_json, 1);
+            actor.ui_events = EventBatch::new(interval, MAX_BUFFERED_EVENTS);
+            let _ = reader_tx.send(actor.session.as_ref().is_some_and(BoardSession::has_reader));
             actor
         });
-        Self { link, tx, events, stopped: Some(stopped), _tokio: tokio }
+        let has_reader = reader_rx.recv().expect("the actor connected");
+        Self { link, tx, events, stopped: Some(stopped), has_reader, _tokio: tokio }
     }
 
     fn apply(&self, nodes: Vec<FlowNode>) {
+        self.apply_wired(nodes, vec![]);
+    }
+
+    fn apply_wired(&self, nodes: Vec<FlowNode>, edges: Vec<FlowEdge>) {
         let (reply, rx) = oneshot::channel();
-        self.tx.send(ActorMsg::FlowUpdate { flow: FlowUpdate { nodes, edges: vec![] }, reply }).unwrap();
+        self.tx.send(ActorMsg::FlowUpdate { flow: FlowUpdate { nodes, edges }, reply }).unwrap();
         let applied = rx.blocking_recv().expect("the actor replied to the flow update");
         applied.expect("the flow applied");
     }
@@ -168,7 +245,7 @@ impl Board {
                     let mut link = self.link.lock().unwrap();
                     let mut buf = [0u8; 256];
                     if let Ok(n) = link.port.read(&mut buf) {
-                        link.received.extend_from_slice(&buf[..n]);
+                        link.keep(&buf[..n]);
                     }
                 }
                 let link = self.link.lock().unwrap();
@@ -378,6 +455,662 @@ fn a_second_session_reconnects_to_the_same_board() {
     second.apply(vec![led()]);
     second.call("led", "true", ComponentValue::Bool(true));
     second.expect_pin(LED_PIN, ON, SETTLE, "Led true on the second session");
+}
+
+// --- Measurements ---------------------------------------------------------
+//
+// The tests below print what they measure (run with `--nocapture`) and assert
+// only what must hold on any board. Outputs: pin 13 alone.
+
+/// Everything logged during the run, for the tests that read the session log.
+struct CapturedLog;
+
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+impl log::Log for CapturedLog {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record) {
+        LOG.lock().unwrap().push(format!("{} {}", record.level(), record.args()));
+    }
+    fn flush(&self) {}
+}
+
+/// Start capturing the log (once per process) and forget what was captured.
+fn capture_log() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&CapturedLog).expect("no other logger in the test binary");
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+    LOG.lock().unwrap().clear();
+}
+
+fn logged(needle: &str) -> Vec<String> {
+    LOG.lock().unwrap().iter().filter(|line| line.contains(needle)).cloned().collect()
+}
+
+/// A 60 Hz Oscillator toggling the on-board LED: a wakeup and a serial write
+/// every tick.
+fn oscillator_on_the_led() -> (Vec<FlowNode>, Vec<FlowEdge>) {
+    let edge = FlowEdge {
+        id: Some("osc-led".into()),
+        source: "osc".into(),
+        target: "led".into(),
+        source_handle: "value".into(),
+        target_handle: "toggle".into(),
+    };
+    (vec![node("osc", "Oscillator", serde_json::json!({ "waveform": "sinus", "period": 1000 })), led()], vec![edge])
+}
+
+/// A Sensor on `A0`, which nothing is wired to: a floating input, reported by
+/// the board every sampling interval.
+fn floating_a0() -> FlowNode {
+    node("pot", "Sensor", serde_json::json!({ "instance": "Sensor", "pin": "A0", "type": "analog", "threshold": 0 }))
+}
+
+/// The oscillator's period (`SAMPLE_MS` in core).
+const TICK: Duration = Duration::from_millis(1000 / 60);
+
+fn from_source(events: &[serde_json::Value], source: &str) -> usize {
+    events.iter().filter(|event| event["source"] == source).count()
+}
+
+fn percentile(sorted: &[Duration], percent: usize) -> Duration {
+    sorted[(sorted.len() * percent / 100).min(sorted.len() - 1)]
+}
+
+/// `label: median / p99 / max` of `samples`.
+fn summary(label: &str, mut samples: Vec<Duration>) -> String {
+    samples.sort_unstable();
+    format!(
+        "{label}: n={} median {:.2?} p99 {:.2?} max {:.2?}",
+        samples.len(),
+        percentile(&samples, 50),
+        percentile(&samples, 99),
+        samples[samples.len() - 1]
+    )
+}
+
+/// The analog reports for channel 0 in `link.received`: the value, and when
+/// the read that completed the message came in.
+fn a0_reports(link: &Link) -> Vec<(Instant, u32)> {
+    let bytes = &link.received;
+    let mut reports = Vec::new();
+    let mut read = 0;
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] != 0xE0 || bytes[i + 1] >= 0x80 || bytes[i + 2] >= 0x80 {
+            continue;
+        }
+        while link.reads[read].1 < i + 3 {
+            read += 1;
+        }
+        reports.push((link.reads[read].0, u32::from(bytes[i + 1]) | (u32::from(bytes[i + 2]) << 7)));
+    }
+    reports
+}
+
+/// What the runtime sees of the reports: it looks at a pin once per read, so
+/// of the reports one read brought in (the two the board sends at once when a
+/// pin is set to analog and then asked to report) only the last counts.
+fn last_per_read(reports: &[(Instant, u32)]) -> Vec<(Instant, u32)> {
+    let mut seen: Vec<(Instant, u32)> = Vec::new();
+    for &report in reports {
+        match seen.last_mut() {
+            Some(last) if last.0 == report.0 => *last = report,
+            _ => seen.push(report),
+        }
+    }
+    seen
+}
+
+/// The reports that make the Sensor emit: the ones whose value is not the
+/// last one's (it starts at 0, and re-emits nothing it already holds).
+fn changes(reports: &[(Instant, u32)]) -> Vec<(Instant, u32)> {
+    let mut last = 0;
+    reports.iter().copied().filter(|(_, value)| std::mem::replace(&mut last, *value) != *value).collect()
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn the_board_is_read_on_its_own_thread_and_its_input_arrives_under_60hz_wakes() {
+    capture_log();
+    let board = Board::connect();
+    let connected = logged("board connected");
+    eprintln!("session log: {connected:?}; probe: {:?}", logged("✓ Firmata"));
+    if cfg!(not(windows)) {
+        assert!(board.has_reader, "the session reads the port on its own thread");
+        assert!(connected.iter().any(|line| line.contains("read on its own thread")), "{connected:?}");
+    }
+
+    let (mut nodes, edges) = oscillator_on_the_led();
+    nodes.push(floating_a0());
+    board.apply_wired(nodes, edges);
+    std::thread::sleep(Duration::from_secs(1));
+    let (since, reports_before, changes_before, written_before) = {
+        let link = board.link.lock().unwrap();
+        let reports = a0_reports(&link);
+        (Instant::now(), reports.len(), changes(&reports).len(), link.written)
+    };
+    let window = Duration::from_secs(5);
+    std::thread::sleep(window);
+    let (reports, changed, written) = {
+        let link = board.link.lock().unwrap();
+        let reports = a0_reports(&link);
+        (reports.len() - reports_before, changes(&reports).len() - changes_before, link.written - written_before)
+    };
+    let messages = board.events.messages_since(since);
+    let events: Vec<_> = messages.iter().flat_map(|(_, events)| events.clone()).collect();
+    let (ticks, readings) = (from_source(&events, "osc"), from_source(&events, "pot"));
+    let secs = window.as_secs_f64();
+    eprintln!(
+        "under a 60 Hz wake stream, per second: {:.1} oscillator ticks, {:.1} bytes written, \
+         {:.1} A0 reports from the board ({:.1} with a new value), {:.1} Sensor events to the webview, \
+         in {:.1} messages",
+        ticks as f64 / secs,
+        written as f64 / secs,
+        reports as f64 / secs,
+        changed as f64 / secs,
+        readings as f64 / secs,
+        messages.len() as f64 / secs
+    );
+    assert!(reports >= 100, "the board streams A0 ({reports} reports in {window:?})");
+    // Every report with a new value is a Sensor event (threshold 0); the
+    // window's edges may hold a few on one side and not the other.
+    assert!(readings.abs_diff(changed) <= 3, "{readings} Sensor events for {changed} new values");
+    assert!(ticks >= 55 * 5, "the oscillator kept ticking: {ticks} ticks in {window:?}");
+    assert!(board.events.named("runtime-crashed").is_empty(), "no crash");
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn a_quiet_boards_timers_keep_their_cadence() {
+    // A message per turn, so a message's time is its turn's time.
+    let board = Board::connect_batching(Duration::ZERO);
+    let (nodes, edges) = oscillator_on_the_led();
+    board.apply_wired(nodes, edges);
+    std::thread::sleep(Duration::from_secs(1));
+
+    let window = Duration::from_secs(10);
+    let since = Instant::now();
+    std::thread::sleep(window);
+    let until = since + window;
+    let ticks: Vec<Instant> = board
+        .events
+        .messages_since(since)
+        .into_iter()
+        .filter(|(at, events)| *at < until && from_source(events, "osc") > 0)
+        .map(|(at, _)| at)
+        .collect();
+    let rate = ticks.len() as f64 / window.as_secs_f64();
+    // The ticks are due on a grid of `TICK` from the oscillator's start; how
+    // late each one is, against the earliest of them.
+    let first = ticks[0];
+    let lateness: Vec<i128> = ticks
+        .iter()
+        .map(|at| {
+            let since_first = i128::try_from(at.duration_since(first).as_micros()).unwrap();
+            let tick = i128::try_from(TICK.as_micros()).unwrap();
+            let slot = (since_first + tick / 2) / tick;
+            since_first - slot * tick
+        })
+        .collect();
+    let earliest = *lateness.iter().min().unwrap();
+    let wake_latency: Vec<Duration> =
+        lateness.iter().map(|late| Duration::from_micros(u64::try_from(late - earliest).unwrap())).collect();
+    eprintln!("quiet board, 60 Hz oscillator on the LED: {rate:.1} ticks/s over {window:?}");
+    eprintln!("{}", summary("wake latency (lateness against the tick grid)", wake_latency));
+    assert!((58.0..=63.5).contains(&rate), "{rate:.1} ticks/s");
+
+    // A 500 ms Interval for a minute.
+    board.apply(vec![node("iv", "Interval", serde_json::json!({ "interval": 500 }))]);
+    std::thread::sleep(Duration::from_millis(250));
+    let minute = Duration::from_secs(60);
+    let since = Instant::now();
+    std::thread::sleep(minute);
+    let until = since + minute;
+    let fired = board
+        .events
+        .messages_since(since)
+        .into_iter()
+        .filter(|(at, events)| *at < until && from_source(events, "iv") > 0)
+        .count();
+    eprintln!("500 ms Interval: {fired} events in {minute:?}");
+    assert!((119..=121).contains(&fired), "{fired} events in a minute");
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn a_session_ends_and_its_port_reopens_at_once_twenty_times() {
+    capture_log();
+    let port_name = board_port();
+    let (mut stops, mut reopens, mut connects) = (Vec::new(), Vec::new(), Vec::new());
+    for round in 0..20 {
+        let connecting = Instant::now();
+        let mut board = Board::connect();
+        connects.push(connecting.elapsed());
+        board.apply(vec![led(), floating_a0()]);
+        board.call("led", "true", ComponentValue::Bool(true));
+        std::thread::sleep(Duration::from_millis(100));
+        let baud = board.link.lock().unwrap().port.baud_rate().unwrap();
+
+        // End the session and let go of the port, as a disconnect does …
+        let stopping = Instant::now();
+        board.shut_down();
+        drop(board);
+        stops.push(stopping.elapsed());
+        // … and open it again with nothing in between.
+        let reopening = Instant::now();
+        let reopened = serialport::new(&port_name, baud).timeout(Duration::from_millis(READ_TIMEOUT_MS)).open();
+        reopens.push(reopening.elapsed());
+        assert!(reopened.is_ok(), "round {round}: the port is not free right after its session: {:?}", reopened.err());
+    }
+    eprintln!("probe path, last connect: {:?}", logged("✓ Firmata").last());
+    eprintln!("{}", summary("connect (reset + detect)", connects));
+    eprintln!("{}", summary("end session (shutdown to port released)", stops));
+    eprintln!("{}", summary("reopen", reopens));
+    let stuck = logged("has not stopped");
+    assert!(stuck.is_empty(), "{stuck:?}");
+    assert_eq!(logged("read on its own thread").len(), 20, "every session had its reader");
+}
+
+/// Request → reply on the wire: `count` pin-state queries for the LED pin, each
+/// timed from the write to the read that completed the answer.
+fn pin_state_round_trips(board: &Board, count: usize) -> Vec<Duration> {
+    let mut round_trips = Vec::new();
+    for _ in 0..count {
+        let (asked, start) = {
+            let mut link = board.link.lock().unwrap();
+            let start = link.received.len();
+            link.port.write_all(&[START_SYSEX, PIN_STATE_QUERY, LED_PIN, END_SYSEX]).unwrap();
+            (Instant::now(), start)
+        };
+        let answered = loop {
+            std::thread::sleep(Duration::from_micros(200));
+            let link = board.link.lock().unwrap();
+            let tail = &link.received[start..];
+            let found = (0..tail.len().saturating_sub(4)).find(|&i| {
+                tail[i] == START_SYSEX && tail[i + 1] == PIN_STATE_RESPONSE && tail[i + 2] == LED_PIN
+            });
+            let end = found.and_then(|i| tail[i..].iter().position(|&b| b == END_SYSEX).map(|end| start + i + end + 1));
+            if let Some(end) = end {
+                break link.reads.iter().find(|(_, read_end)| *read_end >= end).unwrap().0;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(2), "no pin-state answer");
+        };
+        round_trips.push(answered.saturating_duration_since(asked));
+        std::thread::sleep(Duration::from_millis(7));
+    }
+    round_trips
+}
+
+/// A session under load — the oscillator on the LED and a floating A0 —
+/// holding component events for `interval`. Returns, per second, the turns'
+/// `component-events` messages and events; the pin-state round trips; and how
+/// long each A0 report took from the read that brought it in to the message
+/// that carried its Sensor event.
+fn measure_under_load(interval: Duration) -> (f64, f64, Vec<Duration>, Vec<Duration>) {
+    let board = Board::connect_batching(interval);
+    board.link.lock().unwrap().received.clear();
+    board.link.lock().unwrap().reads.clear();
+    let session = Instant::now();
+    let (mut nodes, edges) = oscillator_on_the_led();
+    nodes.push(floating_a0());
+    board.apply_wired(nodes, edges);
+    std::thread::sleep(Duration::from_secs(1));
+
+    // Messages a second, over a window with nothing else on the port.
+    let window = Duration::from_secs(5);
+    let since = Instant::now();
+    std::thread::sleep(window);
+    let until = since + window;
+    let sent: Vec<_> = board.events.messages_since(since).into_iter().filter(|(at, _)| *at < until).collect();
+    let messages = sent.len() as f64 / window.as_secs_f64();
+    let events = sent.iter().map(|(_, events)| events.len()).sum::<usize>() as f64 / window.as_secs_f64();
+
+    // Report → webview: every A0 report with a new value is one Sensor
+    // event, in order.
+    let reports = changes(&last_per_read(&a0_reports(&board.link.lock().unwrap())));
+    let readings: Vec<(Instant, u32)> = board
+        .events
+        .messages_since(session)
+        .into_iter()
+        .flat_map(|(at, events)| events.into_iter().map(move |event| (at, event)))
+        .filter(|(_, event)| event["source"] == "pot")
+        .map(|(at, event)| (at, event["value"].as_f64().map_or(u32::MAX, |value| value as u32)))
+        .collect();
+    let paired = reports.len().min(readings.len());
+    let mismatched = (0..paired).filter(|&i| reports[i].1 != readings[i].1).count();
+    assert_eq!(
+        mismatched,
+        0,
+        "{paired} reports and Sensor events line up one to one ({interval:?}); first reports {:?}, first events {:?}",
+        reports.iter().take(6).map(|r| (r.0.duration_since(session), r.1)).collect::<Vec<_>>(),
+        readings.iter().take(6).map(|r| (r.0.duration_since(session), r.1)).collect::<Vec<_>>()
+    );
+    assert!(reports.len().abs_diff(readings.len()) <= 2, "{} reports, {} Sensor events", reports.len(), readings.len());
+    let to_webview: Vec<Duration> =
+        (0..paired).map(|i| readings[i].0.saturating_duration_since(reports[i].0)).collect();
+
+    let round_trips = pin_state_round_trips(&board, 300);
+    assert!(board.events.named("runtime-crashed").is_empty(), "no crash");
+    (messages, events, round_trips, to_webview)
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn batching_cuts_the_messages_and_leaves_the_wire_alone() {
+    let (per_turn_messages, per_turn_events, per_turn_trips, per_turn_webview) = measure_under_load(Duration::ZERO);
+    let (messages, events, trips, webview) = measure_under_load(FLUSH_INTERVAL);
+    eprintln!("60 Hz oscillator on the LED + a floating A0, component-events per second:");
+    eprintln!("  a message per turn: {per_turn_messages:.1} messages carrying {per_turn_events:.1} events");
+    eprintln!("  batched ({FLUSH_INTERVAL:?}):     {messages:.1} messages carrying {events:.1} events");
+    eprintln!("pin-state query → answer, under that load:");
+    eprintln!("  {}", summary("a message per turn", per_turn_trips.clone()));
+    eprintln!("  {}", summary("batched", trips.clone()));
+    eprintln!("A0 report read → the message carrying its Sensor event:");
+    eprintln!("  {}", summary("a message per turn", per_turn_webview));
+    eprintln!("  {}", summary("batched", webview.clone()));
+
+    let ceiling = 1.0 / FLUSH_INTERVAL.as_secs_f64() + 1.0;
+    assert!(messages <= ceiling, "{messages:.1} messages/s batched (at most {ceiling:.1})");
+    assert!(messages < per_turn_messages, "batching sends fewer messages");
+    assert!((events - per_turn_events).abs() < per_turn_events * 0.1, "and as good as the same events");
+    let mut webview = webview;
+    webview.sort_unstable();
+    let held_at_most = FLUSH_INTERVAL + Duration::from_millis(READ_TIMEOUT_MS);
+    assert!(percentile(&webview, 99) <= held_at_most, "an event waits one interval at most: {:?}", percentile(&webview, 99));
+    let median = |mut trips: Vec<Duration>| {
+        trips.sort_unstable();
+        percentile(&trips, 50)
+    };
+    let (before, after) = (median(per_turn_trips), median(trips));
+    assert!(after <= before + Duration::from_millis(3), "the wire is no slower batched: {before:?} → {after:?}");
+}
+
+// --- Lab: what the wire carries ---------------------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+/// With `MICROFLOW_HW_TRACE_DIR` set, keep `bytes` there as a hex fixture
+/// (`crates/microflow-core/src/firmata/fixtures` replays them without a board).
+fn record(name: &str, bytes: &[u8]) {
+    let Ok(dir) = std::env::var("MICROFLOW_HW_TRACE_DIR") else { return };
+    let lines: Vec<String> = bytes.chunks(16).map(hex).collect();
+    let path = std::path::Path::new(&dir).join(name);
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
+    eprintln!("recorded {} bytes to {}", bytes.len(), path.display());
+}
+
+fn analog_sensor(channel: u8) -> FlowNode {
+    let id = format!("a{channel}");
+    node(&id, "Sensor", serde_json::json!({ "instance": "Sensor", "pin": format!("A{channel}"), "type": "analog", "threshold": 0 }))
+}
+
+fn i2c_device(address: u8, interval_ms: u32) -> FlowNode {
+    node(
+        "dev",
+        "I2cDevice",
+        serde_json::json!({
+            "instance": "I2cDevice", "address": address, "register": 0, "readLength": 2,
+            "output": "raw", "freq": interval_ms, "autoread": true,
+        }),
+    )
+}
+
+/// The analog reports in `received[from..]`: when the read that completed each
+/// came in, and its channel.
+fn analog_reports(link: &Link, from: usize) -> Vec<(Instant, u8)> {
+    let bytes = &link.received;
+    let mut reports = Vec::new();
+    let (mut read, mut in_sysex) = (0, false);
+    let mut i = from;
+    while i + 2 < bytes.len() {
+        match bytes[i] {
+            START_SYSEX => in_sysex = true,
+            END_SYSEX => in_sysex = false,
+            0xE0..=0xEF if !in_sysex && bytes[i + 1] < 0x80 && bytes[i + 2] < 0x80 => {
+                while link.reads[read].1 < i + 3 {
+                    read += 1;
+                }
+                reports.push((link.reads[read].0, bytes[i] & 0x0F));
+                i += 2;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    reports
+}
+
+fn count(bytes: &[u8], needle: &[u8]) -> usize {
+    bytes.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// Set the board's sampling interval from the test, behind the runtime's back.
+fn set_sampling_interval(board: &Board, ms: u8) {
+    board.link.lock().unwrap().port.write_all(&[START_SYSEX, 0x7A, ms & 0x7F, ms >> 7, END_SYSEX]).unwrap();
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_analog_ceiling_and_latency_under_it() {
+    let board = Board::connect();
+    eprintln!("channels | interval | reports/s (all) | A0 reports/s | bytes/s in | A0 inter-arrival median / p99 / max | pin-state round trip median / p99 / max");
+    for channels in [1u8, 8] {
+        let mut nodes: Vec<FlowNode> = (0..channels).map(analog_sensor).collect();
+        nodes.push(led());
+        board.apply(nodes);
+        for ms in [19u8, 10, 5, 2, 1] {
+            set_sampling_interval(&board, ms);
+            std::thread::sleep(Duration::from_millis(400));
+            let (from, since) = (board.link.lock().unwrap().received.len(), Instant::now());
+            let window = Duration::from_secs(3);
+            std::thread::sleep(window);
+            let (reports, bytes) = {
+                let link = board.link.lock().unwrap();
+                (analog_reports(&link, from), link.received.len() - from)
+            };
+            let traced = board.link.lock().unwrap().received.len();
+            let secs = since.elapsed().as_secs_f64();
+            let a0: Vec<Instant> = reports.iter().filter(|(_, channel)| *channel == 0).map(|(at, _)| *at).collect();
+            let mut gaps: Vec<Duration> = a0.windows(2).map(|w| w[1].duration_since(w[0])).collect();
+            gaps.sort_unstable();
+            let mut trips = pin_state_round_trips(&board, 150);
+            trips.sort_unstable();
+            if (channels, ms) == (8, 1) {
+                // A second of the saturated stream, pin-state answers included.
+                let link = board.link.lock().unwrap();
+                record("nano_ch340_analog_saturated.hex", &link.received[traced..(traced + 5888).min(link.received.len())]);
+            }
+            eprintln!(
+                "{channels} | {ms} ms | {:.0} | {:.0} | {:.0} | {:.2?} / {:.2?} / {:.2?} | {:.2?} / {:.2?} / {:.2?}",
+                reports.len() as f64 / secs,
+                a0.len() as f64 / secs,
+                bytes as f64 / secs,
+                percentile(&gaps, 50),
+                percentile(&gaps, 99),
+                gaps[gaps.len() - 1],
+                percentile(&trips, 50),
+                percentile(&trips, 99),
+                trips[trips.len() - 1],
+            );
+        }
+        set_sampling_interval(&board, 19);
+    }
+    assert!(board.events.named("runtime-crashed").is_empty(), "no crash");
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_digital_input_traffic() {
+    let board = Board::connect();
+    board.apply(vec![node("btn", "Button", serde_json::json!({ "instance": "Button", "pin": 2, "isPullup": true }))]);
+    std::thread::sleep(Duration::from_millis(500));
+    let from = board.link.lock().unwrap().received.len();
+    std::thread::sleep(Duration::from_secs(3));
+    let quiet = board.link.lock().unwrap().received.len() - from;
+    eprintln!("a steady pull-up input on pin 2: {quiet} bytes from the board in 3 s");
+    assert_eq!(quiet, 0, "a steady pin is silent");
+
+    // A change the test can make with nothing wired: the pin's mode.
+    let wait_for_port_report = |written: &[u8]| -> Option<(Duration, Vec<u8>)> {
+        let (asked, from) = {
+            let mut link = board.link.lock().unwrap();
+            let from = link.received.len();
+            link.port.write_all(written).unwrap();
+            (Instant::now(), from)
+        };
+        while asked.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_micros(200));
+            let link = board.link.lock().unwrap();
+            if let Some(at) = link.received[from..].windows(3).position(|w| w[0] == 0x90 && w[1] < 0x80 && w[2] < 0x80) {
+                let end = from + at + 3;
+                let arrived = link.reads.iter().find(|(_, read_end)| *read_end >= end).unwrap().0;
+                return Some((arrived.saturating_duration_since(asked), link.received[from..end].to_vec()));
+            }
+        }
+        None
+    };
+    let (mut floating, mut pulled, mut enabled) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        // INPUT (floating), then back to INPUT_PULLUP.
+        let float = wait_for_port_report(&[0xF4, 2, 0]);
+        std::thread::sleep(Duration::from_millis(50));
+        let pull = wait_for_port_report(&[0xF4, 2, 11]);
+        std::thread::sleep(Duration::from_millis(50));
+        // Re-enabling the port's reporting makes the board answer with its value.
+        let enable = wait_for_port_report(&[0xD0, 1]);
+        for (into, got) in [(&mut floating, float), (&mut pulled, pull), (&mut enabled, enable)] {
+            if let Some((took, bytes)) = got {
+                into.push(took);
+                seen.push(bytes);
+            }
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    eprintln!("port reports seen: {:?}", seen.iter().map(|b| hex(b)).collect::<Vec<_>>());
+    for (label, samples) in [("mode → INPUT", floating), ("mode → INPUT_PULLUP", pulled), ("REPORT_DIGITAL enable", enabled)] {
+        if samples.is_empty() {
+            eprintln!("{label}: no port report in 20 tries");
+        } else {
+            eprintln!("{} (of 20 tries; 3 bytes each)", summary(&format!("{label} → port report"), samples));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_an_i2c_device_that_never_answers() {
+    let board = Board::connect();
+    board.apply(vec![floating_a0()]);
+    std::thread::sleep(Duration::from_millis(500));
+    let window = Duration::from_secs(4);
+    let measure = |label: &str| {
+        let (from, diagnostics_before) =
+            (board.link.lock().unwrap().received.len(), board.events.named("node-diagnostic").len());
+        std::thread::sleep(window);
+        let link = board.link.lock().unwrap();
+        let bytes = &link.received[from..];
+        let a0 = analog_reports(&link, from).len();
+        let secs = window.as_secs_f64();
+        eprintln!(
+            "{label}: {:.0} bytes/s from the board, {:.1} I2C replies/s, {:.1} error strings/s, {:.1} A0 reports/s, {} node diagnostics in the window",
+            bytes.len() as f64 / secs,
+            count(bytes, &[START_SYSEX, 0x77]) as f64 / secs,
+            count(bytes, &[START_SYSEX, 0x71]) as f64 / secs,
+            a0 as f64 / secs,
+            board.events.named("node-diagnostic").len() - diagnostics_before,
+        );
+    };
+    measure("A0 alone");
+    for ms in [100u32, 50, 20, 10] {
+        let from = board.link.lock().unwrap().received.len();
+        board.apply(vec![floating_a0(), i2c_device(0x42, ms)]);
+        if ms == 100 {
+            std::thread::sleep(Duration::from_millis(400));
+            let link = board.link.lock().unwrap();
+            let bytes = &link.received[from..];
+            if let Some(start) = bytes.windows(2).position(|w| w == [START_SYSEX, 0x71]) {
+                let end = (start + 64).min(bytes.len());
+                eprintln!("no-ACK traffic for one interval: {}", hex(&bytes[start..end]));
+                record("nano_ch340_i2c_no_ack.hex", &bytes[start..end]);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        measure(&format!("A0 + an I2C device at an empty address, autoread every {ms} ms (after 1.5 s)"));
+    }
+    eprintln!("diagnostics: {:?}", board.events.named("node-diagnostic"));
+    board.apply(vec![floating_a0()]);
+    std::thread::sleep(Duration::from_millis(500));
+    measure("A0 alone again");
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_what_a_flow_update_writes() {
+    let board = Board::connect();
+    let base = || vec![floating_a0(), i2c_device(0x42, 100), led()];
+    let written = |label: &str, nodes: Vec<FlowNode>| {
+        let from = board.link.lock().unwrap().writes.len();
+        board.apply(nodes);
+        std::thread::sleep(Duration::from_millis(200));
+        let link = board.link.lock().unwrap();
+        eprintln!("{label}: {} bytes written: {}", link.writes.len() - from, hex(&link.writes[from..]));
+    };
+    written("first apply (A0 sensor + I2C autoread + LED)", base());
+    let with = |interval: u32| {
+        let mut nodes = base();
+        nodes.push(node("iv", "Interval", serde_json::json!({ "interval": interval })));
+        nodes
+    };
+    written("an unrelated node added", with(500));
+    written("the unrelated node's setting changed", with(700));
+    written("the same flow again (a node moved)", with(700));
+    let mut second = with(700);
+    second.push(node(
+        "dev2",
+        "I2cDevice",
+        serde_json::json!({
+            "instance": "I2cDevice", "address": 0x43, "register": 0, "readLength": 2,
+            "output": "raw", "freq": 100, "autoread": true,
+        }),
+    ));
+    written("a second I2C device added", second);
+    written("the second I2C device removed", with(700));
+}
+
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_reset_recovery_time() {
+    let (mut announced, mut restored) = (Vec::new(), Vec::new());
+    for _ in 0..10 {
+        let board = Board::connect();
+        board.apply(vec![led()]);
+        board.call("led", "true", ComponentValue::Bool(true));
+        board.expect_pin(LED_PIN, ON, SETTLE, "Led true");
+        let mark = board.link.lock().unwrap().received.len();
+        board.reset_board();
+        let edge = Instant::now();
+        loop {
+            let seen = board.link.lock().unwrap().received[mark..].windows(2).any(|w| w == [START_SYSEX, 0x79]);
+            if seen {
+                break;
+            }
+            assert!(edge.elapsed() < Duration::from_secs(10), "no re-announce");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        announced.push(edge.elapsed());
+        board.expect_pin(LED_PIN, ON, Duration::from_secs(10), "the LED after a board reset");
+        restored.push(edge.elapsed());
+    }
+    eprintln!("{}", summary("reset edge → firmware re-announced", announced));
+    eprintln!("{}", summary("reset edge → LED restored (as the board's pin state says)", restored));
 }
 
 #[test]

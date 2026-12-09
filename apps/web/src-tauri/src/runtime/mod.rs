@@ -13,8 +13,10 @@
 //!   post `ActorMsg`s to the actor and await its replies.
 //! - [`host`] — the actor thread: owns the core `FlowRuntime` + the serial port,
 //!   applies each turn's `Effects` via its `EffectsSink` (serial writes,
-//!   `component-event` emits, wakeup timers, and cloud calls through the
-//!   `CloudPerformer`); cloud results re-enter as `ActorMsg::Inject`.
+//!   wakeup timers, cloud calls through the `CloudPerformer`, and
+//!   `component-events` emits); cloud results re-enter as `ActorMsg::Inject`.
+//! - [`event_batch`] — the `EventBatch`: holds the actor's component events so
+//!   the webview gets at most one `component-events` message per frame.
 //! - [`services`] — the `MqttBrokers` Capability Trait the `CloudPerformer`
 //!   reaches the broker pool through, and its recording adapter.
 //! - [`supervisor`] — the crash-loop guard and panic fingerprint behind the
@@ -27,6 +29,7 @@
 
 pub mod cloud_performer;
 pub mod commands;
+pub mod event_batch;
 pub mod host;
 pub mod midi;
 pub mod services;
