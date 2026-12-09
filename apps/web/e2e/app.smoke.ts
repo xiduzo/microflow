@@ -11,7 +11,7 @@ test("the app boots without errors", LIVE, async ({ page }) => {
   await page.goto("/");
 
   // Signed out, the local flow is the spotlight on the flow list.
-  await expect(page.getByRole("button", { name: "Open flow" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open flow" })).toBeVisible();
   await expect(page.getByText("Something went wrong")).toHaveCount(0);
 
   // Let late effects (wasm runtime attach, analytics, auth) settle before the
@@ -21,7 +21,7 @@ test("the app boots without errors", LIVE, async ({ page }) => {
 
 test("a node added to the local flow survives a reload", LIVE, async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("button", { name: "Open flow" }).click();
+  await page.getByRole("link", { name: "Open flow" }).click();
   await expect(page).toHaveURL(/\/flow\/local\/graph$/);
 
   const nodes = canvasNodes(page);

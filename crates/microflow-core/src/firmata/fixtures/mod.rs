@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(client.strings, vec!["I2C: Too few bytes received".to_string()]);
         assert_eq!(client.i2c_data.len(), 1);
         assert_eq!((client.i2c_data[0].address, client.i2c_data[0].register), (0x42, 0));
-        assert!(client.i2c_data[0].data.is_empty());
+        assert_eq!(client.i2c_data[0].data.len(), 0);
     }
 
     #[test]

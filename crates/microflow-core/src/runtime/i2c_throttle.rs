@@ -128,7 +128,7 @@ mod tests {
             }
             assert_eq!(throttle.reply(&[READ], 0x42, 0, 2), Verdict::Nothing);
         }
-        assert!(throttle.throttled().is_empty());
+        assert_eq!(throttle.throttled().len(), 0);
     }
 
     #[test]
@@ -140,7 +140,7 @@ mod tests {
         // The probe's replies, with the read no longer armed.
         assert_eq!(throttle.reply(&[], 0x42, 0, 0), Verdict::Nothing);
         assert_eq!(throttle.reply(&[], 0x42, 0, 2), Verdict::Resume(READ));
-        assert!(throttle.throttled().is_empty());
+        assert_eq!(throttle.throttled().len(), 0);
     }
 
     #[test]

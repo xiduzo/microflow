@@ -1729,7 +1729,7 @@ mod tests {
             }
         }
         assert_eq!(raised, 1, "one badge for the whole outage");
-        assert!(rt.bus.i2c_reads.is_empty());
+        assert_eq!(rt.bus.i2c_reads.len(), 0);
 
         // An unrelated update leaves the read stopped and keeps its probe.
         let moved = rt.update_flow(FlowUpdate {
@@ -2782,7 +2782,7 @@ mod tests {
         let osc = |auto_start: bool| node("osc", "Oscillator", json!({ "autoStart": auto_start }));
         let mut rt = FlowRuntime::new();
         let stopped = rt.update_flow(FlowUpdate { nodes: vec![osc(false)], edges: vec![] });
-        assert!(stopped.wakeups.is_empty());
+        assert_eq!(stopped.wakeups.len(), 0);
         let started = rt.update_flow(FlowUpdate { nodes: vec![osc(true)], edges: vec![] });
         assert_eq!(started.wakeups.len(), 1, "the new node starts itself");
     }

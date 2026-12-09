@@ -522,7 +522,7 @@ mod tests {
         // A stop for an address with no query would take another's.
         let prev = bus(&[read(0x40, 0)]);
         let plan = plan_board(&HashMap::new(), &prev, &wanting(&[read(0x40, 0), read(0x68, 0x3B)]));
-        assert!(plan.i2c_stops.is_empty());
+        assert_eq!(plan.i2c_stops.len(), 0);
         assert_eq!(plan.i2c_reads, vec![read(0x68, 0x3B)]);
     }
 
@@ -564,7 +564,7 @@ mod tests {
         let desired = wanting(&[read(0x68, 0x3B), read(0x68, 0x43)]);
         let plan = plan_board(&HashMap::new(), &AppliedBus::default(), &desired);
         assert_eq!((plan.i2c_config_delay, plan.sampling_interval_ms), (Some(0), Some(100)));
-        assert!(plan.i2c_stops.is_empty());
+        assert_eq!(plan.i2c_stops.len(), 0);
         assert_eq!(plan.i2c_reads.len(), 2);
     }
 

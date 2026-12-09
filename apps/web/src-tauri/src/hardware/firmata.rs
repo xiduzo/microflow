@@ -265,7 +265,7 @@ mod tests {
         // A firmware report read by the runtime means "the board reset".
         let mut port = ScriptedProbePort::new(ScriptedBoard::nano(57_600));
         run_probe(&mut port).expect("Firmata answers");
-        assert!(port.board.read(port.now + 10_000.0).is_empty());
+        assert_eq!(port.board.read(port.now + 10_000.0).len(), 0);
     }
 
     #[test]

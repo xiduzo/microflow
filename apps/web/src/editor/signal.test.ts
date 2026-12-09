@@ -5,6 +5,9 @@ const realNow = Date.now;
 let now = 0;
 
 beforeEach(() => {
+  // Another test file may have left real-clock signals on "e1"; they would sit
+  // "in the future" of this fake clock and block every new one.
+  signalStore.clearSignals();
   now = 1_000_000;
   Date.now = () => now;
 });
