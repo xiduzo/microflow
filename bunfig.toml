@@ -1,0 +1,3 @@
+[test]
+# Runs once before the whole suite; see the file for why.
+preload = ["./apps/web/test/env-preload.ts"]
