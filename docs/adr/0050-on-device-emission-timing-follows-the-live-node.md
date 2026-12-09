@@ -85,8 +85,9 @@ Smooth and RangeMap run by it; a Stepper's `to` moves once per value.
   after `holdtime`, on both.
 - A Sensor hands on a reading once it is `threshold` or more from the one it
   holds, on both.
-- An Oscillator samples every `SAMPLE_MS` (16 ms) and emits every sample, moved
-  or not, on both.
+- An Oscillator samples every `SAMPLE_MS` (16 ms), on ticks counted from its
+  start ([ADR-0045](0045-core-time-is-the-engine-clock.md) D4), and emits every
+  sample, moved or not, on both.
 - A Proximity converts by its controller's `ProximityConfig::ranging()` and
   hands on a move of more than `MIN_MOVE_CM`, on both.
 - A Midi control change rounds and clamps its value to 0–127, as

@@ -102,6 +102,20 @@ impl Component for Smooth {
         self.history.clear();
         self.seeded = false;
     }
+
+    /// A changed `attenuation` or `windowSize` is taken in place: the running
+    /// value and the window stay, the window cut to its newest `windowSize`
+    /// samples. A changed `type` is not — the two types hold different state.
+    fn reconfigure(&mut self, data: &serde_json::Value) -> bool {
+        let Ok(config) = crate::config::resolve::<SmoothConfig>(data) else { return false };
+        if std::mem::discriminant(&config.smooth_type) != std::mem::discriminant(&self.config.smooth_type) {
+            return false;
+        }
+        let excess = self.history.len().saturating_sub(config.window_size);
+        self.history.drain(..excess);
+        self.config = config;
+        true
+    }
 }
 
 impl ComponentBuilder for Smooth {

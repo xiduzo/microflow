@@ -153,8 +153,9 @@ Mounts real components against `happy-dom` and counts renders.
 synchronous update inside one task into a single render. Fire a hundred events
 inside one `act()` and you measure *React's* batching, not the store's — the
 first draft of this file did that and passed against both versions. Component
-events do not arrive that way: the desktop delivers one Tauri IPC callback per
-event, the browser one `Effects` per `feedBytes` return. The helper
+events do not arrive that way: the desktop delivers each `component-events`
+message in a Tauri IPC callback of its own, the browser one `Effects` per
+`feedBytes` return. The helper
 `deliverInOwnTask` models that, and it is the entire difference between a real
 test and a tautology.
 
@@ -162,6 +163,51 @@ The file separates **improvements** (verified to fail on the old stores) from
 **invariants** (already true; kept so a future batching change cannot quietly
 break them) — including that coalescing still lands the *newest* value, never a
 stale intermediate.
+
+### `apps/web/src/editor/canvas-budget.test.tsx`
+
+Mounts the real `NODE_TYPES` in a real `<ReactFlow>` against `happy-dom` and
+drives React Flow's store the way a drag, a selection and a settings change do.
+
+| property | budget |
+|---|---:|
+| node renders per frame of a 50-node group drag | **0** |
+| node renders when one node is selected | **1** |
+| forced handle re-measures (`updateNodeInternals`) when a flow mounts | **≤ 1** |
+| forced re-measures when several nodes change handles in one frame | **1** |
+| React Flow store writes per canvas render | **1** |
+| settings panels mounted for a selection of any size | **≤ 3** |
+| timers and frames scheduled by an idle Monitor node | **0** |
+
+Each budget names the seam that keeps it:
+
+- **Node renders.** Every `NODE_TYPES` entry is wrapped by `memoNode`
+  (`nodes/_base/memo-node.ts`), which ignores the props React Flow rewrites on
+  each drag frame and no node reads (`positionAbsoluteX/Y`, `dragging`, `width`,
+  `height`, `zIndex`). The test re-wraps each node behind *its own* comparator,
+  so it measures the shipped map, and the single-selection case proves the
+  comparator does not swallow a prop a node does read.
+- **Handle re-measures.** React Flow measures a node when it mounts; nodes ask
+  again only when their rendered handle set or their data changes, and every
+  request in a frame goes through one coalescer (`nodes/_base/node-internals.ts`)
+  that makes a single store call. The same suite asserts the other direction: a
+  Servo switched between `standard` and `continuous` gains, loses and moves
+  handles, and the store's handle bounds must follow — otherwise edges stay
+  anchored where a handle used to be.
+- **Store writes.** React Flow compares its props by reference and writes its
+  store for each one that differs, and every handle and edge selector runs once
+  per write. The test mounts the real `ReactFlowCanvas`, so an inline object or
+  array prop shows up as a second write per frame.
+- **Settings panels.** A panel is a whole Leva tree per selected node. Above
+  `MAX_SETTINGS_PANELS` no node portals one and the sidebar shows the size of the
+  selection instead.
+- **Idle Monitor.** The graph draws when the node-data store publishes a value —
+  already at most once per frame — and owns no timer or frame of its own.
+
+`apps/web/src/editor/signal.test.ts` holds the matching budget for edges: at
+most `MAX_SIGNALS_PER_EDGE` (3) live dots per edge, kept by spacing admissions a
+third of a dot's lifetime apart, so a 60 Hz source draws an even stream of dots
+that each travel the whole edge.
 
 ### `apps/web/src/runtime/dispatch-budget.test.ts`
 

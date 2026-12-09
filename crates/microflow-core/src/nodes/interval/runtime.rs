@@ -2,8 +2,9 @@
 //!
 //! Note vs. the desktop original: the `std::thread` + `std::thread::sleep`
 //! self-emit loop and its `Arc<AtomicBool>` "running" flag are dropped. Timing
-//! is sans-IO now: `start` arms a wakeup via `ctx.schedule_wakeup("_tick", …)`,
-//! `dispatch_internal("tick", …)` emits the elapsed-time event and re-arms, and
+//! is sans-IO now: `start` arms a wakeup via `ctx.schedule_periodic("_tick", …)`,
+//! `dispatch_internal("tick", …)` emits the elapsed-time event and re-arms for
+//! the next tick counted from the start (so the cadence does not drift), and
 //! `stop` cancels via `ctx.cancel_wakeup("_tick")`. Auto-start moves from
 //! `set_event_sender` to `on_start`. Elapsed time is read from `ctx.now_ms()`.
 
@@ -47,8 +48,9 @@ impl Interval {
         // Cancel any outstanding tick before re-arming, mirroring the desktop
         // `self.stop()` at the top of `start`.
         ctx.cancel_wakeup("_tick");
-        self.started_at_ms = Some(ctx.now_ms());
-        ctx.schedule_wakeup("_tick", self.period_ms());
+        let now = ctx.now_ms();
+        self.started_at_ms = Some(now);
+        ctx.schedule_periodic("_tick", now, self.period_ms());
     }
 
     fn stop(&mut self, ctx: &mut RuntimeContext) {
@@ -57,16 +59,14 @@ impl Interval {
     }
 
     /// Fired by the runtime when the `_tick` wakeup elapses: emit elapsed-ms on
-    /// the `event` handle and re-arm for the next period.
+    /// the `event` handle and re-arm for the next tick, counted from the start.
     fn tick(&mut self, ctx: &mut RuntimeContext) {
-        let elapsed = match self.started_at_ms {
-            Some(start) => ctx.now_ms() - start,
-            // No active start window (e.g. a stray wakeup after stop): swallow it.
-            None => return,
-        };
+        // No active start window (e.g. a stray wakeup after stop): swallow it.
+        let Some(start) = self.started_at_ms else { return };
+        let elapsed = ctx.now_ms() - start;
         self.base
             .emit_with_value(Self::E_EVENT, Cow::Owned(ComponentValue::Number(elapsed)));
-        ctx.schedule_wakeup("_tick", self.period_ms());
+        ctx.schedule_periodic("_tick", start, self.period_ms());
     }
 }
 

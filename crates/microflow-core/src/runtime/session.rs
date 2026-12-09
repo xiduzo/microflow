@@ -157,7 +157,10 @@ impl FlowRuntime {
                 .iter()
                 .map(|(id, c)| (id.as_str(), c.listener_wiring(), c.board_wiring())),
         );
-        let plan = reconcile::plan_board(&HashMap::new(), &HashMap::new(), &desired);
+        self.no_ack.clear();
+        let fresh = reconcile::AppliedBus::default();
+        let plan = reconcile::plan_board(&HashMap::new(), &fresh, &desired);
+        self.bus = fresh.after(&desired);
         plan.encode_setup(&mut BufferBoardWriter::new(&mut self.client, out));
         self.report_set = desired.report;
         for (id, last) in rebuilt {

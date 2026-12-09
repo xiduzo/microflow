@@ -14,8 +14,14 @@
 //! (device power-on writes) must run *between* them: a device is configured before
 //! its continuous read is armed.
 //! - **setup** (before init): reporting *off*, I2C bus config, sampling interval.
-//! - **arm** (after init): reporting *on*, then drain existing continuous reads
-//!   and start the desired set.
+//! - **arm** (after init): reporting *on*, then stop the continuous reads of the
+//!   addresses whose reads changed and start those addresses' desired reads.
+//!
+//! The plan is a **diff**: the bus config, the sampling interval and each
+//! address's continuous reads are written only when they differ from what the
+//! board already holds ([`AppliedBus`]). An update that changes nothing about
+//! the board — a node moved, an unrelated setting edited — writes nothing, and
+//! a stream that did not change is not interrupted.
 //!
 //! Reporting is switched on only after `initialize` has put each pin in the mode
 //! it reports in, because `StandardFirmata` answers an enable at once:
@@ -49,6 +55,65 @@ pub struct DesiredBoard {
     pub i2c_reads: Vec<I2cContinuousRead>,
 }
 
+/// The sampling interval `StandardFirmata` boots with (ms): what a board whose
+/// interval nothing votes on any more is put back to.
+pub const DEFAULT_SAMPLING_INTERVAL_MS: i32 = 19;
+
+/// What the runtime last put on the board's I2C bus and report loop — the
+/// previous state [`plan_board`] diffs the desired one against. The default is
+/// a board fresh from reset: no bus config, the firmware's own sampling
+/// interval, nothing streaming.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AppliedBus {
+    /// The `I2C_CONFIG` read-delay (µs) on the board; `None` = never configured.
+    pub i2c_config_delay: Option<i32>,
+    /// The sampling interval (ms) written to the board; `None` = the firmware's
+    /// default, never touched.
+    pub sampling_interval_ms: Option<i32>,
+    /// The continuous reads armed on the board, sorted.
+    pub i2c_reads: Vec<I2cContinuousRead>,
+}
+
+impl AppliedBus {
+    /// What the board holds once the plan for `desired` has been written.
+    #[must_use]
+    pub fn after(&self, desired: &DesiredBoard) -> Self {
+        Self {
+            // A bus nothing listens on is forgotten, so the next I2C node
+            // configures it again (and gets its pins back in I2C mode).
+            i2c_config_delay: wanted_i2c_delay(desired),
+            sampling_interval_ms: wanted_interval(self, desired),
+            i2c_reads: sorted_reads(&desired.i2c_reads),
+        }
+    }
+}
+
+/// I2C bus config (read-delay) if any I2C listener — done centrally, not
+/// per-node, so the last node can't zero another's required delay. MAX vote; 0
+/// when no no-hold sensor needs a gap.
+fn wanted_i2c_delay(desired: &DesiredBoard) -> Option<i32> {
+    desired
+        .has_i2c_listeners
+        .then(|| i32::try_from(desired.max_i2c_delay_us.unwrap_or(0)).unwrap_or(i32::MAX))
+}
+
+/// The global sampling interval the board should run at: the slowest sensor's
+/// rate. With no vote a board whose interval was never set is left alone, and
+/// one that was set goes back to the firmware's default — so a flow's analog
+/// rate does not depend on which I2C nodes it used to hold.
+fn wanted_interval(prev: &AppliedBus, desired: &DesiredBoard) -> Option<i32> {
+    desired
+        .max_interval_ms
+        .map(|ms| i32::try_from(ms).unwrap_or(i32::MAX))
+        .or(prev.sampling_interval_ms.map(|_| DEFAULT_SAMPLING_INTERVAL_MS))
+}
+
+fn sorted_reads(reads: &[I2cContinuousRead]) -> Vec<I2cContinuousRead> {
+    let mut reads = reads.to_vec();
+    reads.sort_unstable_by_key(|r| (r.address, r.register, r.length));
+    reads
+}
+
 /// The ordered board operations one `update_flow` must emit. Fields are grouped by
 /// the two apply phases (see the module docs); within a phase they encode in field
 /// order. Vecs are sorted so the plan — and therefore the emitted bytes — are
@@ -60,9 +125,10 @@ pub struct BoardPlan {
     pub analog_disable: Vec<u8>,
     /// Digital ports to stop reporting, as pin selectors (`port * 8`).
     pub digital_disable: Vec<u8>,
-    /// I2C bus config with the reconciled read-delay (µs), if any I2C listener.
+    /// I2C bus config with the reconciled read-delay (µs), if any I2C listener
+    /// and the board does not hold it already.
     pub i2c_config_delay: Option<i32>,
-    /// The global sampling interval (ms) to set, if any component voted.
+    /// The global sampling interval (ms) to set, if it is not the board's.
     pub sampling_interval_ms: Option<i32>,
     // --- arm phase (after per-node initialize) ---
     /// Analog channels to start reporting (pin numbers; independent per channel).
@@ -71,9 +137,10 @@ pub struct BoardPlan {
     /// Digital ports to start reporting, as pin selectors (`port * 8`). After
     /// initialize, so the board's immediate answer reads the inputs' real level.
     pub digital_enable: Vec<u8>,
-    /// I2C addresses to `stop_reading`, one entry per previously-armed query.
+    /// I2C addresses to `stop_reading`: one entry per query armed on an address
+    /// whose reads changed.
     pub i2c_stops: Vec<i32>,
-    /// I2C continuous reads to arm.
+    /// I2C continuous reads to arm: every desired read of those addresses.
     pub i2c_reads: Vec<I2cContinuousRead>,
 }
 
@@ -182,8 +249,8 @@ impl BoardPlan {
         }
     }
 
-    /// Emit the **arm** phase: switch reporting on, then drain every
-    /// previously-armed continuous read and start the desired set. Runs *after*
+    /// Emit the **arm** phase: switch reporting on, then stop the continuous
+    /// reads of each address whose reads changed and start its desired ones. Runs *after*
     /// per-node initialize, so each input pin is in its mode before it reports
     /// and each device is configured before its stream starts.
     pub fn encode_arm(&self, writer: &mut impl BoardWriter) {
@@ -236,17 +303,13 @@ fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
 ///
 /// - `prev_report` — the reporting set currently enabled on the wire (`pin →
 ///   is_analog`), diffed against `desired.report`.
-/// - `prev_i2c_counts` — `address → number of continuous queries` currently armed
-///   on the board, so the drain can stop each address *exactly* that many times.
+/// - `prev_bus` — the bus config, sampling interval and continuous reads the
+///   board holds, diffed against the desired ones.
 // Always called with the runtime's std `HashMap`s; generalizing an internal
 // planner over hashers would be noise for zero caller benefit.
 #[allow(clippy::implicit_hasher)]
 #[must_use]
-pub fn plan_board(
-    prev_report: &HashMap<u8, bool>,
-    prev_i2c_counts: &HashMap<u8, usize>,
-    desired: &DesiredBoard,
-) -> BoardPlan {
+pub fn plan_board(prev_report: &HashMap<u8, bool>, prev_bus: &AppliedBus, desired: &DesiredBoard) -> BoardPlan {
     // Analog: independent per channel — enable newly-needed, disable gone.
     let analog_enable = sorted(
         desired
@@ -272,30 +335,33 @@ pub fn plan_board(
     let digital_enable = sorted(needed.difference(&prev).map(|&p| p * 8).collect());
     let digital_disable = sorted(prev.difference(&needed).map(|&p| p * 8).collect());
 
-    // I2C bus config (read-delay) once if any I2C listener — done centrally, not
-    // per-node, so the last node can't zero another's required delay. MAX vote; 0
-    // when no no-hold sensor needs a gap.
-    let i2c_config_delay = desired
-        .has_i2c_listeners
-        .then(|| i32::try_from(desired.max_i2c_delay_us.unwrap_or(0)).unwrap_or(i32::MAX));
+    // The two global settings, only when the board does not hold them already.
+    let i2c_config_delay = wanted_i2c_delay(desired).filter(|&delay| prev_bus.i2c_config_delay != Some(delay));
+    let wanted = wanted_interval(prev_bus, desired);
+    let sampling_interval_ms = wanted.filter(|_| wanted != prev_bus.sampling_interval_ms);
 
-    // Global sampling interval to the slowest sensor's rate. None ⇒ leave the
-    // firmware default untouched.
-    let sampling_interval_ms =
-        desired.max_interval_ms.map(|ms| i32::try_from(ms).unwrap_or(i32::MAX));
-
-    // Arm: STOP each address exactly as many times as it previously had queries —
-    // enough to drain it, never more (an extra stop clears an innocent sibling's
-    // lone query on StandardFirmata). The arm-all that follows repairs any
-    // accidental clear, so the board always ends equal to the desired set.
-    let mut i2c_stops = Vec::new();
-    for addr in sorted(prev_i2c_counts.keys().copied().collect()) {
-        for _ in 0..prev_i2c_counts[&addr] {
-            i2c_stops.push(i32::from(addr));
+    // Continuous reads, per ADDRESS: an address whose reads are what the board
+    // already streams is left alone — its stream is not interrupted. One whose
+    // reads changed is stopped exactly as many times as it has queries armed,
+    // then its desired reads are armed. `StandardFirmata`'s stop takes the first
+    // query with that address (and, with a single query left, that one whatever
+    // its address), so a read cannot be stopped on its own: the address is the
+    // unit. The count must be exact — an extra stop takes a sibling's query.
+    let wanted_reads = sorted_reads(&desired.i2c_reads);
+    let of = |reads: &[I2cContinuousRead], address: u8| -> Vec<I2cContinuousRead> {
+        reads.iter().copied().filter(|r| r.address == address).collect()
+    };
+    let addresses: std::collections::BTreeSet<u8> =
+        prev_bus.i2c_reads.iter().chain(&wanted_reads).map(|r| r.address).collect();
+    let (mut i2c_stops, mut i2c_reads) = (Vec::new(), Vec::new());
+    for address in addresses {
+        let (armed, wanted) = (of(&sorted_reads(&prev_bus.i2c_reads), address), of(&wanted_reads, address));
+        if armed == wanted {
+            continue;
         }
+        i2c_stops.extend(armed.iter().map(|_| i32::from(address)));
+        i2c_reads.extend(wanted);
     }
-    let mut i2c_reads = desired.i2c_reads.clone();
-    i2c_reads.sort_unstable_by_key(|r| (r.address, r.register, r.length));
 
     BoardPlan {
         analog_disable,
@@ -351,14 +417,14 @@ mod tests {
         // Re-applying the same reporting set + no I2C ⇒ an all-empty plan (no bytes).
         let set = report(&[(2, false), (14, true)]);
         let desired = DesiredBoard { report: set.clone(), ..Default::default() };
-        assert_eq!(plan_board(&set, &HashMap::new(), &desired), BoardPlan::default());
+        assert_eq!(plan_board(&set, &AppliedBus::default(), &desired), BoardPlan::default());
     }
 
     #[test]
     fn analog_channels_enable_and_disable_by_diff() {
         let prev = report(&[(14, true)]);
         let desired = DesiredBoard { report: report(&[(15, true)]), ..Default::default() };
-        let plan = plan_board(&prev, &HashMap::new(), &desired);
+        let plan = plan_board(&prev, &AppliedBus::default(), &desired);
         assert_eq!(plan.analog_enable, vec![15]);
         assert_eq!(plan.analog_disable, vec![14]);
     }
@@ -368,12 +434,12 @@ mod tests {
         // Two pins share port 0; dropping one must NOT disable the port.
         let prev = report(&[(2, false), (3, false)]);
         let desired = DesiredBoard { report: report(&[(2, false)]), ..Default::default() };
-        let plan = plan_board(&prev, &HashMap::new(), &desired);
+        let plan = plan_board(&prev, &AppliedBus::default(), &desired);
         assert!(plan.digital_disable.is_empty(), "sibling pin still needs the port");
 
         // Once the last pin on the port goes, the port IS disabled (selector 0).
         let cleared = DesiredBoard::default();
-        let plan = plan_board(&prev, &HashMap::new(), &cleared);
+        let plan = plan_board(&prev, &AppliedBus::default(), &cleared);
         assert_eq!(plan.digital_disable, vec![0]);
     }
 
@@ -382,7 +448,7 @@ mod tests {
         // A command/response device (PN532) registers a listener but streams
         // nothing — the bus must still be enabled, at delay 0.
         let desired = DesiredBoard { has_i2c_listeners: true, ..Default::default() };
-        let plan = plan_board(&HashMap::new(), &HashMap::new(), &desired);
+        let plan = plan_board(&HashMap::new(), &AppliedBus::default(), &desired);
         assert_eq!(plan.i2c_config_delay, Some(0));
         assert!(plan.i2c_reads.is_empty() && plan.i2c_stops.is_empty());
     }
@@ -395,27 +461,111 @@ mod tests {
             max_i2c_delay_us: Some(16_000),
             ..Default::default()
         };
-        let plan = plan_board(&HashMap::new(), &HashMap::new(), &desired);
+        let plan = plan_board(&HashMap::new(), &AppliedBus::default(), &desired);
         assert_eq!(plan.sampling_interval_ms, Some(150));
         assert_eq!(plan.i2c_config_delay, Some(16_000));
     }
 
+    fn read(address: u8, register: u8) -> I2cContinuousRead {
+        I2cContinuousRead { address, register, length: 6 }
+    }
+
+    fn bus(reads: &[I2cContinuousRead]) -> AppliedBus {
+        AppliedBus { i2c_config_delay: Some(0), sampling_interval_ms: Some(100), i2c_reads: reads.to_vec() }
+    }
+
+    fn wanting(reads: &[I2cContinuousRead]) -> DesiredBoard {
+        DesiredBoard {
+            has_i2c_listeners: !reads.is_empty(),
+            max_interval_ms: (!reads.is_empty()).then_some(100),
+            i2c_reads: reads.to_vec(),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn drains_each_address_exactly_its_prior_query_count_then_arms_desired() {
-        // 0x40 had one query, 0x68 had two (accel + gyro). The drain stops 0x40
-        // once and 0x68 twice — never more, or a sibling's lone query is cleared.
-        let prev_counts: HashMap<u8, usize> = [(0x40, 1), (0x68, 2)].into_iter().collect();
-        let reads = vec![
-            I2cContinuousRead { address: 0x68, register: 0x43, length: 6 },
-            I2cContinuousRead { address: 0x68, register: 0x3B, length: 6 },
-        ];
-        let desired =
-            DesiredBoard { has_i2c_listeners: true, i2c_reads: reads, ..Default::default() };
-        let plan = plan_board(&HashMap::new(), &prev_counts, &desired);
-        assert_eq!(plan.i2c_stops, vec![0x40, 0x68, 0x68], "drain count == prior queries");
+    fn stops_each_changed_address_exactly_its_armed_count_then_arms_its_desired_reads() {
+        // 0x40 had one query, 0x68 had two (accel + gyro); 0x40 goes and 0x68's
+        // gyro read changes. 0x40 is stopped once and 0x68 twice — never more,
+        // or a sibling's lone query is cleared.
+        let prev = bus(&[read(0x40, 0), read(0x68, 0x3B), read(0x68, 0x43)]);
+        let desired = wanting(&[read(0x68, 0x44), read(0x68, 0x3B)]);
+        let plan = plan_board(&HashMap::new(), &prev, &desired);
+        assert_eq!(plan.i2c_stops, vec![0x40, 0x68, 0x68], "stop count == armed queries");
         // Reads are sorted deterministically by (address, register, length).
-        assert_eq!(plan.i2c_reads[0].register, 0x3B);
-        assert_eq!(plan.i2c_reads[1].register, 0x43);
+        assert_eq!(plan.i2c_reads, vec![read(0x68, 0x3B), read(0x68, 0x44)]);
+    }
+
+    #[test]
+    fn an_unchanged_i2c_stream_is_not_touched() {
+        // The same reads, the same bus config, the same rate: nothing is
+        // re-sent, so the stream is not interrupted by an unrelated edit.
+        let reads = [read(0x40, 0), read(0x68, 0x3B)];
+        let plan = plan_board(&HashMap::new(), &bus(&reads), &wanting(&reads));
+        assert_eq!(plan, BoardPlan::default());
+        assert!(arm_bytes(&plan).is_empty() && setup_bytes(&plan, &[]).is_empty());
+    }
+
+    #[test]
+    fn only_the_address_whose_reads_changed_is_re_armed() {
+        let prev = bus(&[read(0x40, 0), read(0x68, 0x3B)]);
+        // A second read joins 0x68; 0x40 is as it was.
+        let desired = wanting(&[read(0x40, 0), read(0x68, 0x3B), read(0x68, 0x43)]);
+        let plan = plan_board(&HashMap::new(), &prev, &desired);
+        assert_eq!(plan.i2c_stops, vec![0x68]);
+        assert_eq!(plan.i2c_reads, vec![read(0x68, 0x3B), read(0x68, 0x43)]);
+        assert_eq!((plan.i2c_config_delay, plan.sampling_interval_ms), (None, None), "the globals did not change");
+    }
+
+    #[test]
+    fn a_new_address_is_armed_without_a_stop() {
+        // A stop for an address with no query would take another's.
+        let prev = bus(&[read(0x40, 0)]);
+        let plan = plan_board(&HashMap::new(), &prev, &wanting(&[read(0x40, 0), read(0x68, 0x3B)]));
+        assert!(plan.i2c_stops.is_empty());
+        assert_eq!(plan.i2c_reads, vec![read(0x68, 0x3B)]);
+    }
+
+    #[test]
+    fn the_globals_are_written_when_they_change_and_only_then() {
+        let prev = bus(&[read(0x40, 0)]);
+        let mut desired = wanting(&[read(0x40, 0)]);
+        desired.max_interval_ms = Some(50);
+        desired.max_i2c_delay_us = Some(16_000);
+        let plan = plan_board(&HashMap::new(), &prev, &desired);
+        assert_eq!((plan.i2c_config_delay, plan.sampling_interval_ms), (Some(16_000), Some(50)));
+        assert!(plan.i2c_stops.is_empty() && plan.i2c_reads.is_empty(), "the stream itself is as it was");
+
+        let next = prev.after(&desired);
+        assert_eq!((next.i2c_config_delay, next.sampling_interval_ms), (Some(16_000), Some(50)));
+        assert_eq!(plan_board(&HashMap::new(), &next, &desired), BoardPlan::default(), "written once");
+    }
+
+    #[test]
+    fn a_board_nothing_votes_on_any_more_goes_back_to_the_default_interval() {
+        // An I2C node set the board to 100 ms and then left the flow: the
+        // analog pins must not stay at 10 Hz because of a node that is gone.
+        let prev = bus(&[read(0x40, 0)]);
+        let plan = plan_board(&HashMap::new(), &prev, &DesiredBoard::default());
+        assert_eq!(plan.sampling_interval_ms, Some(DEFAULT_SAMPLING_INTERVAL_MS));
+        assert_eq!(plan.i2c_stops, vec![0x40]);
+        let next = prev.after(&DesiredBoard::default());
+        assert_eq!(next.sampling_interval_ms, Some(DEFAULT_SAMPLING_INTERVAL_MS));
+        assert_eq!(plan_board(&HashMap::new(), &next, &DesiredBoard::default()), BoardPlan::default());
+        // A board whose interval was never set is left alone.
+        let fresh = plan_board(&HashMap::new(), &AppliedBus::default(), &DesiredBoard::default());
+        assert_eq!(fresh.sampling_interval_ms, None);
+    }
+
+    #[test]
+    fn a_fresh_board_gets_everything() {
+        // After a connect or a board reset nothing is on the board: every
+        // setting and every read is sent, and no stop is.
+        let desired = wanting(&[read(0x68, 0x3B), read(0x68, 0x43)]);
+        let plan = plan_board(&HashMap::new(), &AppliedBus::default(), &desired);
+        assert_eq!((plan.i2c_config_delay, plan.sampling_interval_ms), (Some(0), Some(100)));
+        assert!(plan.i2c_stops.is_empty());
+        assert_eq!(plan.i2c_reads.len(), 2);
     }
 
     #[test]

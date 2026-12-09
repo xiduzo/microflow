@@ -159,6 +159,21 @@ impl FlowRouter {
         self.edges = edges;
     }
 
+    /// Whether `edges` is the edge list as last set: the same edges in the
+    /// same order, so the indexes built from it are the ones `edges` would
+    /// build.
+    #[must_use]
+    pub fn has_edges(&self, edges: &[FlowEdge]) -> bool {
+        self.edges.len() == edges.len()
+            && self.edges.iter().zip(edges).all(|(held, new)| {
+                held.id == new.id
+                    && held.source == new.source
+                    && held.source_handle == new.source_handle
+                    && held.target == new.target
+                    && held.target_handle == new.target_handle
+            })
+    }
+
     /// The edge list as last set.
     #[must_use]
     pub fn edges(&self) -> &[FlowEdge] {
@@ -191,9 +206,24 @@ impl FlowRouter {
         event: &ComponentEvent,
         lookup: &dyn ComponentLookup,
     ) -> Vec<DispatchCall> {
+        let mut plan = Vec::new();
+        self.route_into(event, lookup, &mut plan);
+        plan
+    }
+
+    /// [`route`](Self::route) into a caller-owned buffer, which is cleared
+    /// first — the executor keeps one across events instead of allocating a
+    /// `Vec` per routed event.
+    pub fn route_into(
+        &self,
+        event: &ComponentEvent,
+        lookup: &dyn ComponentLookup,
+        plan: &mut Vec<DispatchCall>,
+    ) {
+        plan.clear();
         let Some(targets) = self.edge_map.get(event.source.as_ref(), event.source_handle.as_ref())
         else {
-            return Vec::new();
+            return;
         };
 
         log::trace!(
@@ -201,21 +231,18 @@ impl FlowRouter {
             targets.len(), event.source, event.source_handle
         );
 
-        targets
-            .iter()
-            .map(|target| {
-                let args = if lookup.aggregates(target.target_id.as_ref()) {
-                    self.deliver_snapshot(target, lookup)
-                } else {
-                    Self::deliver_direct(&event.value)
-                };
-                DispatchCall {
-                    target_id: target.target_id.clone(),
-                    target_handle: target.target_handle.clone(),
-                    args,
-                }
-            })
-            .collect()
+        plan.extend(targets.iter().map(|target| {
+            let args = if lookup.aggregates(target.target_id.as_ref()) {
+                self.deliver_snapshot(target, lookup)
+            } else {
+                Self::deliver_direct(&event.value)
+            };
+            DispatchCall {
+                target_id: target.target_id.clone(),
+                target_handle: target.target_handle.clone(),
+                args,
+            }
+        }));
     }
 
     /// Snapshot every source feeding `(target_id, target_handle)` and
@@ -457,5 +484,34 @@ mod tests {
         );
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].target_id.as_ref(), "new");
+    }
+
+    #[test]
+    fn has_edges_is_the_same_edges_in_the_same_order() {
+        let mut router = FlowRouter::new();
+        let edges = vec![edge("a", "out", "b", "in"), edge("a", "out", "c", "in")];
+        router.set_edges(edges.clone());
+
+        assert!(router.has_edges(&edges));
+        assert!(!router.has_edges(&edges[..1]), "an edge fewer");
+        assert!(!router.has_edges(&[edges[1].clone(), edges[0].clone()]), "another fan-out order");
+        assert!(!router.has_edges(&[edges[0].clone(), edge("a", "out", "c", "other")]), "another port");
+        assert!(FlowRouter::new().has_edges(&[]));
+    }
+
+    #[test]
+    fn route_into_clears_what_the_buffer_held() {
+        let mut router = FlowRouter::new();
+        router.set_edges(vec![edge("a", "out", "b", "in")]);
+        let lookup = MockLookup::new().with("b", false, ComponentValue::Number(0.0));
+        let mut plan = Vec::new();
+
+        router.route_into(&event("a", "out", ComponentValue::Number(1.0)), &lookup, &mut plan);
+        assert_eq!(plan.len(), 1);
+        router.route_into(&event("a", "out", ComponentValue::Number(2.0)), &lookup, &mut plan);
+        assert_eq!(plan.len(), 1, "one event's calls, not two");
+        assert_eq!(plan[0].args, ComponentValue::Number(2.0));
+        router.route_into(&event("nobody", "out", ComponentValue::Number(3.0)), &lookup, &mut plan);
+        assert!(plan.is_empty(), "an event with no target leaves no call behind");
     }
 }

@@ -7,12 +7,14 @@
 //!
 //! Run: `cargo bench -p microflow-core --features runtime`
 //! One group: `cargo bench -p microflow-core --features runtime -- inbound`
+//! The `function` group runs the embedded JS engine, so it needs `js` as well:
+//! `cargo bench -p microflow-core --features runtime,js -- function`
 //!
 //! To A/B against another commit, check this file out into a worktree of that
 //! commit (plus the `criterion` dev-dep and `[[bench]]` stanza) and compare —
 //! see `docs/benchmarks.md`.
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use microflow_core::flow::{FlowEdge, FlowNode, FlowUpdate, Position};
 use microflow_core::runtime::{ComponentValue, FlowRuntime};
 use serde_json::json;
@@ -355,5 +357,199 @@ fn bench_cascade(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_inbound, bench_wake, bench_snapshot_fanin, bench_cascade);
+// ---------------------------------------------------------------------------
+// 5. Function node: one trigger of user JavaScript.
+// ---------------------------------------------------------------------------
+
+/// A runtime with one Function node `f` running `code`.
+#[cfg(feature = "js")]
+fn function_runtime(code: &str) -> FlowRuntime {
+    let mut runtime = FlowRuntime::new();
+    seed_board(&mut runtime);
+    runtime.update_flow(FlowUpdate {
+        nodes: vec![node("f", "Function", json!({ "instance": "Function", "code": code }))],
+        edges: vec![],
+    });
+    runtime
+}
+
+/// One `trigger` of a Function with a body as small as there is, so what is
+/// timed is what the node spends around the user's code rather than the code
+/// itself.
+///
+/// - `trigger`: `return input * 2;` — code the node keeps one JS engine for.
+/// - `trigger_slot_changing`: a `{{msg}}` slot that takes a new string before
+///   every trigger, as one fed by MQTT or serial text does. Each iteration is
+///   two dispatches: the slot's value, then the trigger.
+/// - `trigger_engine_per_call`: code that touches `this`, which the node
+///   cannot keep an engine for — it makes a new one for every trigger.
+/// - `trigger_engine_per_call_slot_changing`: the same, with the slot.
+#[cfg(feature = "js")]
+fn bench_function(c: &mut Criterion) {
+    let mut group = c.benchmark_group("function");
+    group.throughput(Throughput::Elements(1));
+
+    for (name, code) in [("trigger", "return input * 2;"), ("trigger_engine_per_call", "this; return input * 2;")] {
+        let mut runtime = function_runtime(code);
+        let doubled = runtime.dispatch("f", "trigger", ComponentValue::Number(21.0));
+        assert!(
+            doubled.component_events.iter().any(|e| e.value == ComponentValue::Number(42.0)),
+            "function/{name}: the node did not run its code: {doubled:?}",
+        );
+        group.bench_function(name, |b| {
+            let mut input = 0.0f64;
+            b.iter(|| {
+                // A new input each time, so every call sends a changed value.
+                input += 1.0;
+                black_box(runtime.dispatch(black_box("f"), black_box("trigger"), ComponentValue::Number(input)))
+            });
+        });
+    }
+
+    for (name, code) in [
+        ("trigger_slot_changing", "return {{msg}}.length + input;"),
+        ("trigger_engine_per_call_slot_changing", "this; return {{msg}}.length + input;"),
+    ] {
+        let mut runtime = function_runtime(code);
+        runtime.dispatch("f", "msg", ComponentValue::String("four".to_string()));
+        let measured = runtime.dispatch("f", "trigger", ComponentValue::Number(1.0));
+        assert!(
+            measured.component_events.iter().any(|e| e.value == ComponentValue::Number(5.0)),
+            "function/{name}: the node did not run its code: {measured:?}",
+        );
+        group.bench_function(name, |b| {
+            let mut count = 0u64;
+            b.iter(|| {
+                // A new ~100-character string and a new input each time.
+                count += 1;
+                let message = format!("payload-{count}-{}", "y".repeat(90));
+                runtime.dispatch(black_box("f"), black_box("msg"), ComponentValue::String(message));
+                #[allow(clippy::cast_precision_loss)]
+                let input = count as f64;
+                black_box(runtime.dispatch(black_box("f"), black_box("trigger"), ComponentValue::Number(input)))
+            });
+        });
+    }
+
+    group.finish();
+}
+
+/// Without `js` there is no Function node to time.
+#[cfg(not(feature = "js"))]
+fn bench_function(_c: &mut Criterion) {}
+
+// ---------------------------------------------------------------------------
+// 6. Flow updates: what an edit in the editor costs a running flow.
+// ---------------------------------------------------------------------------
+
+/// A flow of `size` nodes: stopped Oscillators, each wired to an LED.
+fn oscillator_flow(size: usize) -> FlowUpdate {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for i in 0..size / 2 {
+        let oscillator = format!("osc{i}");
+        let led = format!("led{i}");
+        nodes.push(node(
+            &oscillator,
+            "Oscillator",
+            json!({ "instance": "Oscillator", "waveform": "sinus", "period": 1000, "amplitude": 1, "autoStart": false }),
+        ));
+        nodes.push(node(&led, "Led", json!({ "instance": "Led", "pin": 3 + (i % 10) })));
+        edges.push(edge(&oscillator, "value", &led, "value"));
+    }
+    FlowUpdate { nodes, edges }
+}
+
+/// `update_flow` on a running flow of `size` nodes. The editor sends the whole
+/// flow on every edit, so this is the cost of one edit as the flow grows:
+/// `unchanged` re-sends the flow as it is (a node moved on the canvas), and
+/// `one_node_changed` changes one node's settings. The update handed over is
+/// built outside the timed section; taking it apart again is not.
+fn bench_update_flow(c: &mut Criterion) {
+    let mut group = c.benchmark_group("update_flow");
+
+    for size in [50usize, 200, 500] {
+        let flow = oscillator_flow(size);
+        let mut runtime = FlowRuntime::new();
+        seed_board(&mut runtime);
+        assert_produces_work("update_flow/first", &runtime.update_flow(flow.clone()));
+
+        group.throughput(Throughput::Elements(size as u64));
+        group.bench_with_input(BenchmarkId::new("unchanged", size), &size, |b, _| {
+            b.iter_batched(|| flow.clone(), |update| black_box(runtime.update_flow(update)), BatchSize::SmallInput);
+        });
+
+        group.bench_with_input(BenchmarkId::new("one_node_changed", size), &size, |b, _| {
+            let mut period = 1000u64;
+            b.iter_batched(
+                || {
+                    // A period the runtime has not seen, so the node is changed
+                    // on every iteration.
+                    period += 1;
+                    let mut update = flow.clone();
+                    update.nodes[0].data["period"] = json!(period);
+                    update
+                },
+                |update| black_box(runtime.update_flow(update)),
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
+// 7. Effects as JSON: what a turn costs to hand to a host over a JSON seam.
+// ---------------------------------------------------------------------------
+
+/// `serde_json::to_string` of one turn's `Effects`, for the turn a running
+/// Oscillator driving an LED produces on every tick (bytes for the board, one
+/// event for the editor, one wakeup) and for a turn that produced nothing.
+fn bench_effects_json(c: &mut Criterion) {
+    let mut group = c.benchmark_group("effects_json");
+
+    let mut runtime = FlowRuntime::new();
+    seed_board(&mut runtime);
+    runtime.update_flow(FlowUpdate {
+        nodes: vec![
+            node(
+                "osc",
+                "Oscillator",
+                json!({ "instance": "Oscillator", "waveform": "sinus", "period": 1000, "amplitude": 1, "autoStart": true }),
+            ),
+            node("led", "Led", json!({ "instance": "Led", "pin": 9 })),
+        ],
+        edges: vec![edge("osc", "value", "led", "value")],
+    });
+    runtime.set_now(16.0);
+    let tick = runtime.wake("osc", "_tick");
+    assert!(
+        !tick.outbound_bytes.is_empty() && !tick.component_events.is_empty() && !tick.wakeups.is_empty(),
+        "effects_json/oscillator_tick: the tick did not produce a full turn: {tick:?}",
+    );
+    let idle = runtime.feed_bytes(&[]);
+    assert!(produced_nothing(&idle), "effects_json/empty: an empty read produced effects: {idle:?}");
+
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("oscillator_tick", |b| {
+        b.iter(|| black_box(serde_json::to_string(black_box(&tick)).expect("effects json")));
+    });
+    group.bench_function("empty", |b| {
+        b.iter(|| black_box(serde_json::to_string(black_box(&idle)).expect("effects json")));
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_inbound,
+    bench_wake,
+    bench_snapshot_fanin,
+    bench_cascade,
+    bench_function,
+    bench_update_flow,
+    bench_effects_json
+);
 criterion_main!(benches);

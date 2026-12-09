@@ -56,6 +56,18 @@ through boa's host hooks (the `time` crate, which on wasm calls the browser's
 and it does not panic on wasm. It sits in a dependency, where `clippy.toml`
 does not reach.
 
+**D4 — A periodic node counts its ticks from its start.** A node that ticks
+at a fixed period (Interval, Oscillator) asks for each wakeup with
+`RuntimeContext::schedule_periodic(method, origin_ms, period_ms)`: tick `k` is
+due at `origin_ms + k * period_ms` on the engine clock. A wakeup arrives a
+little after the tick it was asked for; the call it arrives in is taken to be
+the tick nearest to now, and the wakeup asked for is the remainder up to the
+tick after it. So a late wakeup shortens the next wait and the cadence does
+not drift, and a wakeup that arrives more than half a period late skips the
+ticks it missed instead of sending them in a burst. The generated sketch keeps
+the same ticks: an Interval and an Oscillator move their last-tick time on by
+whole periods of `millis()`.
+
 ## Considered options
 
 - **Make each node use a wasm-safe clock crate (`web-time`).** Time would work
@@ -85,7 +97,8 @@ does not reach.
 ## References
 
 - `crates/microflow-core/clippy.toml`, `crates/microflow-runtime-wasm/clippy.toml` — the bans.
-- `crates/microflow-core/src/runtime/context.rs` — `RuntimeContext::now_ms`, `schedule_wakeup`, `cancel_wakeup`.
+- `crates/microflow-core/src/runtime/context.rs` — `RuntimeContext::now_ms`, `schedule_wakeup`, `schedule_periodic`, `cancel_wakeup`.
+- `crates/microflow-core/src/nodes/interval/`, `oscillator/` — `runtime.rs` and `codegen.rs`, the periodic nodes.
 - `crates/microflow-core/src/runtime/mod.rs` — `FlowRuntime::set_now`.
 - `crates/microflow-core/src/nodes/trigger/runtime.rs` — the Trigger window on the engine clock ([ADR-0043](0043-timed-nodes-share-one-bound-live-and-on-the-board.md)).
 - `.github/workflows/rust.yml` — the clippy job.

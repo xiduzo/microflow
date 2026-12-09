@@ -42,7 +42,7 @@ void loop() {
     // --- Scheduled tasks ---
     oscillator_osc_1_sampled = oscillator_osc_1_running && millis() - oscillator_osc_1_tick_at >= 16UL;
     if (oscillator_osc_1_sampled) {
-      oscillator_osc_1_tick_at = millis();
+      oscillator_osc_1_tick_at += 16UL * ((millis() - oscillator_osc_1_tick_at) / 16UL);
       double oscillator_osc_1_t = (double)(millis() - oscillator_osc_1_start) + 0.0;
       oscillator_osc_1_value = 1.0 * sin(oscillator_osc_1_t * (2.0 * PI / 2000.0)) + 0.0;
     }

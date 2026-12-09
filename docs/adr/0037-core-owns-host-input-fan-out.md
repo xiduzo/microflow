@@ -105,8 +105,8 @@ All five are whole-flow ops with no node id.
 ## Consequences
 
 - Both hosts fan out identically by construction. `host_input::tests` pin the
-  order, the per-listener budget and the timer cases; `host.rs` pins one IPC
-  batch per input on the desktop; `host-input.wasm.test.ts` pins the same
+  order, the per-listener budget and the timer cases; `host.rs` pins one turn
+  per input on the desktop; `host-input.wasm.test.ts` pins the same
   behaviour through the compiled wasm module.
 - A turn started by a host input can drain more than `TURN_BUDGET` events: up to
   one budget per listener. A host cannot assume a turn's event count is bounded

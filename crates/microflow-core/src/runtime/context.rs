@@ -191,7 +191,8 @@ pub trait EffectsSink {
     /// Deliver the turn's component events to the UI as one batch, in emission
     /// order. The default loops [`dispatch_event`](Self::dispatch_event); a host
     /// whose per-event UI hop is expensive (desktop: one Tauri IPC message plus a
-    /// webview `JSON.parse` each) overrides this to make one hop per turn. Called
+    /// webview `JSON.parse` each) overrides this to make one hop per turn, or one
+    /// for several turns' events in order. Called
     /// only when there is at least one event ([`Effects::apply`] guards empty).
     fn dispatch_events(&mut self, events: &[ComponentEvent]) {
         for event in events {
@@ -289,6 +290,20 @@ pub struct ScheduleRequests {
     pub diagnostics: Vec<NodeDiagnostic>,
 }
 
+/// The wait, from `now_ms`, for the tick after the one nearest to `now_ms`, of
+/// a timer ticking every `period_ms` from `origin_ms`
+/// ([`RuntimeContext::schedule_periodic`]). Between half a period and a period
+/// and a half, and a whole number of milliseconds: rounded up, so the wakeup
+/// is never ahead of its tick.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn periodic_delay_ms(origin_ms: f64, now_ms: f64, period_ms: u64) -> u64 {
+    let period = period_ms.max(1) as f64;
+    let elapsed = (now_ms - origin_ms).max(0.0);
+    let this_tick = (elapsed / period).round();
+    let next_due = origin_ms + (this_tick + 1.0) * period;
+    (next_due - now_ms).ceil().max(1.0) as u64
+}
+
 /// Capabilities handed to a component for the duration of one dispatch call:
 /// the sans-IO board writer, the host clock, and the wakeup scheduler. The node
 /// id is implicit, so `schedule_wakeup` / `cancel_wakeup` target the caller.
@@ -338,6 +353,22 @@ impl<'a> RuntimeContext<'a> {
             method: method.to_string(),
             delay_ms,
         });
+    }
+
+    /// Ask for the next wakeup of a timer that ticks every `period_ms`, counted
+    /// from `origin_ms` on the engine clock: tick `k` is due at
+    /// `origin_ms + k * period_ms`. Called at the start (the first tick is one
+    /// period away) and again from each tick.
+    ///
+    /// A wakeup arrives a little after the tick it was asked for, never on it.
+    /// The call it arrives in is taken to be the tick nearest to now, and the
+    /// wakeup asked for is the remainder up to the tick after that one — so a
+    /// late tick shortens the wait for the next instead of pushing every later
+    /// tick back, and the cadence does not drift. A wakeup that arrives more
+    /// than half a period late has missed ticks: they are skipped, not sent in
+    /// a burst, and the timer is back on its ticks with the next one.
+    pub fn schedule_periodic(&mut self, method: &str, origin_ms: f64, period_ms: u64) {
+        self.schedule_wakeup(method, periodic_delay_ms(origin_ms, self.now_ms, period_ms));
     }
 
     /// Cancel a pending wakeup previously scheduled for this node + method
@@ -638,5 +669,36 @@ mod wire_tests {
         assert_eq!(requests[2]["deviceName"], "d");
         assert_eq!(requests[3]["kind"], "audioPlay");
         assert_eq!(requests[3]["loop"], false);
+    }
+
+    #[test]
+    fn a_periodic_wakeup_is_the_remainder_to_the_next_tick() {
+        // On time: a whole period.
+        assert_eq!(periodic_delay_ms(0.0, 0.0, 16), 16);
+        assert_eq!(periodic_delay_ms(1000.0, 1016.0, 16), 16);
+        // Late: the next tick is that much nearer, so the lateness is not
+        // carried into every later tick.
+        assert_eq!(periodic_delay_ms(0.0, 19.0, 16), 13);
+        assert_eq!(periodic_delay_ms(0.0, 16.4, 16), 16, "rounded up: never ahead of the tick");
+        // A hair early (a host clock that rounds): still this tick, not a
+        // second wakeup for it a moment later.
+        assert_eq!(periodic_delay_ms(0.0, 15.9, 16), 17);
+    }
+
+    #[test]
+    fn a_periodic_wakeup_skips_the_ticks_it_missed() {
+        // 460 ms into a 100 ms timer: ticks 1–4 are gone, 5 is the nearest,
+        // and the next wakeup is for 6 — one wakeup, not a burst of five.
+        assert_eq!(periodic_delay_ms(0.0, 460.0, 100), 140);
+        // Whatever the lateness, the wait is between half a period and a
+        // period and a half, and it lands on a tick.
+        for late in 0..1000u32 {
+            let now = f64::from(late);
+            let wait = periodic_delay_ms(0.0, now, 100);
+            assert!((50..=150).contains(&wait), "{late} ms in: waits {wait}");
+            assert!(((now + wait as f64) % 100.0).abs() < f64::EPSILON, "{late} ms in: off the ticks");
+        }
+        // A period of 0 cannot spin.
+        assert_eq!(periodic_delay_ms(0.0, 5.0, 0), 1);
     }
 }

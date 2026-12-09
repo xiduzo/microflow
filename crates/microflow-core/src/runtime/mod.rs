@@ -24,6 +24,7 @@ pub mod pin_mode;
 pub mod reconcile;
 pub mod registry;
 pub mod router;
+pub(crate) mod i2c_throttle;
 mod session;
 pub mod subscriptions;
 pub mod turn_budget;
@@ -70,6 +71,7 @@ use crate::firmata::FirmataClient;
 use crate::flow::{FlowEdge, FlowNode, FlowUpdate};
 use context::TimerRequest;
 use health::NodeHealth;
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -117,7 +119,7 @@ mod reserved_handles {
 /// Adapter that lets [`FlowRouter`] read the runtime's component map without
 /// seeing its shape. Lives for the scope of one `route` call.
 struct ComponentMapLookup<'a> {
-    components: &'a HashMap<String, Box<dyn Component>>,
+    components: &'a FxHashMap<String, Box<dyn Component>>,
 }
 
 impl ComponentLookup for ComponentMapLookup<'_> {
@@ -139,13 +141,22 @@ pub struct FlowRuntime {
     router: FlowRouter,
     /// Catalog factory: builds components from instance name + node data.
     registry: ComponentRegistry,
-    /// Live component instances keyed by node id.
-    components: HashMap<String, Box<dyn Component>>,
+    /// Live component instances keyed by node id. Looked up several times per
+    /// event, so it hashes with `Fx` rather than `SipHash`. Its iteration order
+    /// means nothing: whatever is built by walking it is sorted by the builder
+    /// (`reconcile::gather_wiring`, `plan_board`, `session`, `host_input`).
+    components: FxHashMap<String, Box<dyn Component>>,
     /// Last-seen node `data` JSON per id, for the incremental update diff.
     node_data: HashMap<String, serde_json::Value>,
     /// Pins currently reporting, with their analog/digital kind. The
     /// reconciliation target diffed on each `update_flow`.
     report_set: HashMap<u8, bool>,
+    /// The bus config, sampling interval and continuous reads on the board —
+    /// what each `update_flow` diffs its plan against.
+    bus: reconcile::AppliedBus,
+    /// Continuous reads stopped because nothing answers them (see
+    /// `i2c_throttle`).
+    no_ack: i2c_throttle::NoAckThrottle,
     /// Shared emit queue every component pushes into; drained per turn.
     sink: EventSink,
     /// Flow version, bumped on every `update_flow`; stamps inbound events so
@@ -154,7 +165,7 @@ pub struct FlowRuntime {
     /// Host clock (ms), refreshed by `set_now` / each entry point.
     now_ms: f64,
     /// Last-observed value per pin, for inbound change detection.
-    pin_values: HashMap<u8, u16>,
+    pin_values: FxHashMap<u8, u16>,
     /// Pins with at least one listener — the inbound scan set. Empty ⇒ scan all.
     active_pins: HashSet<u8>,
     /// Pin → listening component ids (the inbound `_pin_change` routing table).
@@ -171,7 +182,10 @@ pub struct FlowRuntime {
     /// cancel can target the right host timer. Nested (rather than a
     /// `(String, String)` tuple key) so the hot `wake` path can look an entry up
     /// from `&str`s without allocating the two `String`s a tuple key would need.
-    outstanding: HashMap<String, HashMap<String, WakeupId>>,
+    outstanding: FxHashMap<String, FxHashMap<String, WakeupId>>,
+    /// Scratch buffer `process_event` plans each routed event's calls into, so
+    /// an event with targets does not allocate a fresh `Vec` for them.
+    route_scratch: Vec<DispatchCall>,
     /// Scratch buffer reused by `detect_pin_changes` so the per-chunk inbound
     /// scan does not allocate a fresh index vector on every serial read.
     pin_scan_scratch: Vec<usize>,
@@ -205,20 +219,23 @@ impl FlowRuntime {
             client: FirmataClient::new(),
             router: FlowRouter::new(),
             registry: ComponentRegistry::new(),
-            components: HashMap::new(),
+            components: FxHashMap::default(),
             node_data: HashMap::new(),
             report_set: HashMap::new(),
+            bus: reconcile::AppliedBus::default(),
+            no_ack: i2c_throttle::NoAckThrottle::default(),
             sink: EventSink::default(),
             current_sequence: 0,
             now_ms: 0.0,
-            pin_values: HashMap::new(),
+            pin_values: FxHashMap::default(),
             active_pins: HashSet::new(),
             pin_listeners: HashMap::new(),
             i2c_listeners: HashMap::new(),
             key_listeners: HashMap::new(),
             midi_listeners: Vec::new(),
             next_wakeup_id: 1,
-            outstanding: HashMap::new(),
+            outstanding: FxHashMap::default(),
+            route_scratch: Vec::new(),
             pin_scan_scratch: Vec::new(),
             tick_errors: 0,
             run_seq: 0,
@@ -273,6 +290,9 @@ impl FlowRuntime {
         let mut reqs = ScheduleRequests::default();
 
         // 1. Diff: removed = present but gone; to_add = new or data-changed.
+        //    A data-changed node whose component takes the change in place
+        //    (`Component::reconfigure`) is neither: it stays as it is, on its
+        //    new `data`. `changed` names every data-changed node, kept or not.
         let new_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         let edges = drop_dangling_edges(edges, &new_ids);
         let mut removed: Vec<String> = self
@@ -282,20 +302,29 @@ impl FlowRuntime {
             .cloned()
             .collect();
         let mut to_add: Vec<&FlowNode> = Vec::new();
+        let mut changed: Vec<&FlowNode> = Vec::new();
         for node in &nodes {
             let unchanged = self.node_data.get(&node.id).is_some_and(|d| d == &node.data);
-            if !unchanged {
-                if self.components.contains_key(&node.id) {
-                    removed.push(node.id.clone());
-                }
-                to_add.push(node);
+            if unchanged {
+                continue;
             }
+            changed.push(node);
+            if let Some(component) = self.components.get_mut(&node.id) {
+                // Only the same kind of node can take the change: a node whose
+                // type changed under its id is another component.
+                if component.component_type() == node_instance(node) && component.reconfigure(&node.data) {
+                    self.node_data.insert(node.id.clone(), node.data.clone());
+                    continue;
+                }
+                removed.push(node.id.clone());
+            }
+            to_add.push(node);
         }
 
         // 2. Destroy removed / replaced. A paused loop is released first when
         //    this update reshapes it; a fan-out warning is re-judged by the
         //    next turn that runs long, so every update clears it.
-        self.release_paused(&new_ids, &to_add, &edges);
+        self.release_paused(&new_ids, &changed, &edges);
         self.health.clear_overloads();
         self.end_reset_storm();
         for id in &removed {
@@ -340,26 +369,29 @@ impl FlowRuntime {
         //    routing state; the board-wide votes (sampling interval, I2C
         //    read-delay, continuous reads) become the `DesiredBoard` the central
         //    reconcile planner reconciles.
-        let (tables, desired) = reconcile::gather_wiring(
+        let (tables, mut desired) = reconcile::gather_wiring(
             self.components
                 .iter()
                 .map(|(id, c)| (id.as_str(), c.listener_wiring(), c.board_wiring())),
         );
+        // A read the no-ACK throttle stopped stays off the board (it is probed
+        // instead) for as long as the flow still wants it.
+        self.no_ack.settle(&mut desired.i2c_reads);
 
         // 5. Plan the board reconcile as a pure value — the reporting diff (analog
-        //    per channel, digital per 8-pin PORT), the bus config + sampling
-        //    interval, and the I2C drain/arm counts. Every protocol quirk lives in
-        //    `reconcile::plan_board`, not here. Snapshot the previous per-address
-        //    query counts BEFORE overwriting the routing tables so the drain is exact.
-        let prev_i2c_counts: HashMap<u8, usize> =
-            self.i2c_listeners.iter().map(|(&addr, ids)| (addr, ids.len())).collect();
-        let plan = reconcile::plan_board(&self.report_set, &prev_i2c_counts, &desired);
+        //    per channel, digital per 8-pin PORT) and, against what the board
+        //    already holds (`self.bus`), the bus config, the sampling interval
+        //    and the continuous reads. Every protocol quirk lives in
+        //    `reconcile::plan_board`, not here. An update that changes nothing
+        //    about the board plans nothing and writes nothing.
+        let plan = reconcile::plan_board(&self.report_set, &self.bus, &desired);
+        self.bus = self.bus.after(&desired);
 
         // 5a. Setup phase — emit BEFORE per-node initialize so reporting is off,
         //     and the bus config and sampling interval are live, before any
-        //     device's power-on writes. Reporting is switched on in the arm phase. (Sent every update_flow: a cheap sysex, and the
-        //     runtime is rebuilt fresh on each board (re)connect, so this is also
-        //     how the rate is restored after a replug.)
+        //     device's power-on writes. Reporting is switched on in the arm
+        //     phase. (The runtime is rebuilt fresh on each board (re)connect and
+        //     forgets the bus on a board reset, so both write everything again.)
         plan.encode_setup(&mut BufferBoardWriter::new(&mut self.client, &mut out));
 
         // Commit the new routing state (the plan already captured what it needs
@@ -380,11 +412,15 @@ impl FlowRuntime {
 
         // 6b. Arm phase — emit AFTER per-node initialize so each device is
         //     configured (its `device_init_writes`) before its continuous read
-        //     starts. The plan drains every previously-armed query, then starts the
-        //     desired set; see `reconcile::plan_board` for why the drain count per
-        //     address must be exact (StandardFirmata clears the lone remaining query
-        //     regardless of address, so an extra stop would drop a sibling device).
+        //     starts. The plan stops the queries of each address whose reads
+        //     changed, then starts that address's desired reads; see
+        //     `reconcile::plan_board` for why the stop count per address must be
+        //     exact (StandardFirmata clears the lone remaining query regardless
+        //     of address, so an extra stop would drop a sibling device).
         plan.encode_arm(&mut BufferBoardWriter::new(&mut self.client, &mut out));
+        // A rebuilt node lost its timers: the probes of the reads still
+        // stopped are asked for again.
+        self.schedule_i2c_probes(&mut reqs);
 
         // 7. Rebuild edges, then drain any init-time emissions. A rejected input
         //    that no edge feeds any more stops being reported — removing the
@@ -393,7 +429,11 @@ impl FlowRuntime {
             method.starts_with(reserved_handles::INTERNAL_PREFIX)
                 || edges.iter().any(|e| e.target == node && e.target_handle == method)
         });
-        self.router.set_edges(edges);
+        // The router's indexes are a function of the edge list: most updates
+        // (a node moved, a setting edited) leave it as it was.
+        if !self.router.has_edges(&edges) {
+            self.router.set_edges(edges);
+        }
         self.finish("update_flow", out, reqs)
     }
 
@@ -434,7 +474,7 @@ impl FlowRuntime {
             self.resume_after_reset_storm(&mut out, &mut reqs);
         }
         self.detect_pin_changes();
-        self.drain_i2c_replies();
+        self.drain_i2c_replies(&mut out, &mut reqs);
         self.drain_firmata_strings();
         self.finish("feed_bytes", out, reqs)
     }
@@ -461,16 +501,27 @@ impl FlowRuntime {
             .components
             .get(node_id)
             .map_or_else(ComponentValue::default, |c| c.value());
-        let event = ComponentEvent {
-            source: Arc::from(node_id),
-            source_handle: Arc::from(method),
-            value,
-            edge_id: None,
-            sequence: self.current_sequence,
-        };
         let mut out = Vec::new();
         let mut reqs = ScheduleRequests::default();
-        self.process_event(&event, &mut out, &mut reqs);
+        if method == i2c_throttle::PROBE_METHOD {
+            // The runtime's own timer, on the node's id: never the node's.
+            self.probe_stopped_i2c_reads(node_id, &mut out, &mut reqs);
+        } else if method.starts_with(reserved_handles::INTERNAL_PREFIX) {
+            // Every timer a node arms is an internal method, and an internal
+            // event stamped with the live sequence goes straight to its node:
+            // deliver it there without building the event (two `Arc<str>`s and
+            // a second copy of the value) only to take it apart again.
+            self.dispatch_internal(node_id, method, value, &mut out, &mut reqs);
+        } else {
+            let event = ComponentEvent {
+                source: Arc::from(node_id),
+                source_handle: Arc::from(method),
+                value,
+                edge_id: None,
+                sequence: self.current_sequence,
+            };
+            self.process_event(&event, &mut out, &mut reqs);
+        }
         self.finish("wake", out, reqs)
     }
 
@@ -639,8 +690,9 @@ impl FlowRuntime {
         self.pin_scan_scratch = indices;
     }
 
-    /// Drain decoded I2C replies into seq-stamped `_i2c_reply` events.
-    fn drain_i2c_replies(&mut self) {
+    /// Drain decoded I2C replies into seq-stamped `_i2c_reply` events, and
+    /// judge each against the read it answers (see `i2c_throttle`).
+    fn drain_i2c_replies(&mut self, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
         if self.client.i2c_data.is_empty() {
             return;
         }
@@ -648,6 +700,11 @@ impl FlowRuntime {
         for reply in replies {
             let address = reply.address as u8;
             let register = reply.register as u8;
+            match self.no_ack.reply(&self.bus.i2c_reads, address, register, reply.data.len()) {
+                i2c_throttle::Verdict::Nothing => {}
+                i2c_throttle::Verdict::Throttle(read) => self.stop_unanswered_read(read, out, reqs),
+                i2c_throttle::Verdict::Resume(read) => self.resume_answered_read(read, out, reqs),
+            }
             let Some(listeners) = self.i2c_listeners.get(&address) else { continue };
             let data: Vec<ComponentValue> = reply
                 .data
@@ -676,6 +733,100 @@ impl FlowRuntime {
                     sequence: self.current_sequence,
                 });
             }
+        }
+    }
+
+    /// The node that listens to `read`, which its probe timer runs on.
+    fn i2c_listener_of(&self, read: I2cContinuousRead) -> Option<Arc<str>> {
+        let listeners = self.i2c_listeners.get(&read.address)?;
+        listeners.iter().find(|(register, _)| *register == read.register).map(|(_, id)| Arc::clone(id))
+    }
+
+    /// Nothing answers `read`: take it off the board and probe it instead.
+    /// The firmware can only stop an address's first query, so the address's
+    /// queries are all stopped and the others armed again.
+    fn stop_unanswered_read(&mut self, read: I2cContinuousRead, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
+        log::warn!(
+            "I2C 0x{:02X} register 0x{:02X}: no answer to {} reads in a row; stopping the stream and asking once every {} ms until it answers",
+            read.address,
+            read.register,
+            i2c_throttle::NO_ACK_LIMIT,
+            i2c_throttle::PROBE_INTERVAL_MS,
+        );
+        let address = i32::from(read.address);
+        let armed = self.bus.i2c_reads.iter().filter(|r| r.address == read.address).count();
+        for _ in 0..armed {
+            out.extend_from_slice(&self.client.encode_i2c_stop_reading(address));
+        }
+        if let Some(at) = self.bus.i2c_reads.iter().position(|r| *r == read) {
+            self.bus.i2c_reads.remove(at);
+        }
+        for kept in self.bus.i2c_reads.iter().filter(|r| r.address == read.address) {
+            out.extend_from_slice(&self.client.encode_i2c_read_continuous(
+                address,
+                i32::from(kept.register),
+                i32::from(kept.length),
+            ));
+        }
+        self.schedule_i2c_probes(reqs);
+    }
+
+    /// A stopped read was answered in full: arm its stream again.
+    fn resume_answered_read(&mut self, read: I2cContinuousRead, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
+        log::info!("I2C 0x{:02X} register 0x{:02X} answers again; streaming it", read.address, read.register);
+        out.extend_from_slice(&self.client.encode_i2c_read_continuous(
+            i32::from(read.address),
+            i32::from(read.register),
+            i32::from(read.length),
+        ));
+        self.bus.i2c_reads.push(read);
+        self.bus.i2c_reads.sort_unstable_by_key(|r| (r.address, r.register, r.length));
+        if let Some(node) = self.i2c_listener_of(read) {
+            let still_probing =
+                self.no_ack.throttled().iter().any(|r| self.i2c_listener_of(*r).as_deref() == Some(&*node));
+            if !still_probing {
+                reqs.timers.push(TimerRequest::Cancel {
+                    node_id: node.to_string(),
+                    method: i2c_throttle::PROBE_METHOD.to_string(),
+                });
+            }
+        }
+    }
+
+    /// (Re)arm the probe timer of every stopped read, on its listening node.
+    fn schedule_i2c_probes(&mut self, reqs: &mut ScheduleRequests) {
+        for read in self.no_ack.throttled() {
+            if let Some(node) = self.i2c_listener_of(*read) {
+                reqs.timers.push(TimerRequest::Schedule {
+                    node_id: node.to_string(),
+                    method: i2c_throttle::PROBE_METHOD.to_string(),
+                    delay_ms: i2c_throttle::PROBE_INTERVAL_MS,
+                });
+            }
+        }
+    }
+
+    /// The probe timer of `node_id` fired: ask once for each of its stopped
+    /// reads, and come back in a second while any is still stopped.
+    fn probe_stopped_i2c_reads(&mut self, node_id: &str, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
+        let mut probing = false;
+        for read in self.no_ack.throttled() {
+            if self.i2c_listener_of(*read).as_deref() != Some(node_id) {
+                continue;
+            }
+            probing = true;
+            out.extend_from_slice(&self.client.encode_i2c_read_register(
+                i32::from(read.address),
+                i32::from(read.register),
+                i32::from(read.length),
+            ));
+        }
+        if probing {
+            reqs.timers.push(TimerRequest::Schedule {
+                node_id: node_id.to_string(),
+                method: i2c_throttle::PROBE_METHOD.to_string(),
+                delay_ms: i2c_throttle::PROBE_INTERVAL_MS,
+            });
         }
     }
 
@@ -874,17 +1025,18 @@ impl FlowRuntime {
     }
 
     /// Release every paused node when a flow update reshapes their loop: a
-    /// paused node is removed or rebuilt (its behaviour may have changed), or an
+    /// paused node is removed, or its `data` changed (its behaviour may have
+    /// changed, whether it was rebuilt or took the change in place), or an
     /// edge touching one of them is added, removed or re-pointed. Otherwise the
     /// loop is exactly as runaway as it was, and releasing it would only spend
     /// another full budget on the next stimulus. A released loop that still
     /// runs away is caught and paused again by the next turn.
-    fn release_paused(&mut self, new_ids: &HashSet<&str>, to_add: &[&FlowNode], edges: &[FlowEdge]) {
+    fn release_paused(&mut self, new_ids: &HashSet<&str>, changed: &[&FlowNode], edges: &[FlowEdge]) {
         if self.paused.is_empty() {
             return;
         }
         let reshaped = self.paused.iter().any(|id| !new_ids.contains(id.as_ref()))
-            || to_add.iter().any(|n| self.paused.contains(n.id.as_str()))
+            || changed.iter().any(|n| self.paused.contains(n.id.as_str()))
             || turn_budget::edges_touching(&self.paused, edges) != self.paused_edges;
         if !reshaped {
             return;
@@ -918,7 +1070,7 @@ impl FlowRuntime {
         // (`_pin_change`/`_i2c_reply`) → typed methods, other `_method` →
         // `dispatch_internal`. Never flows through the router (source == target).
         if event.source_handle.starts_with(reserved_handles::INTERNAL_PREFIX) {
-            self.dispatch_internal_event(event, out, reqs);
+            self.dispatch_internal(&event.source, &event.source_handle, event.value.clone(), out, reqs);
             return;
         }
 
@@ -938,10 +1090,14 @@ impl FlowRuntime {
             }
         }
 
-        let plan = {
+        // Planned into the runtime's scratch buffer: `dispatch_to` only queues
+        // what a target emits, so no second event is routed while this plan is
+        // being walked.
+        let mut plan = std::mem::take(&mut self.route_scratch);
+        {
             let lookup = ComponentMapLookup { components: &self.components };
-            self.router.route(event, &lookup)
-        };
+            self.router.route_into(event, &lookup, &mut plan);
+        }
         tracing::trace!(
             run_id = self.run_seq,
             source = %event.source,
@@ -949,9 +1105,10 @@ impl FlowRuntime {
             targets = plan.len(),
             "routed",
         );
-        for call in plan {
+        for call in plan.drain(..) {
             self.dispatch_to(call.target_id.as_ref(), call.target_handle.as_ref(), call.args, out, reqs);
         }
+        self.route_scratch = plan;
     }
 
     /// Dispatch one edge-input call to a component, building its per-call
@@ -984,48 +1141,49 @@ impl FlowRuntime {
         }
     }
 
-    /// Deliver an internal/hardware event to its (self-)target component.
-    fn dispatch_internal_event(
+    /// Deliver an internal/hardware event's `value` to its (self-)target
+    /// component `id`. `handle` carries the [`reserved_handles::INTERNAL_PREFIX`].
+    fn dispatch_internal(
         &mut self,
-        event: &ComponentEvent,
+        id: &str,
+        handle: &str,
+        value: ComponentValue,
         out: &mut Vec<u8>,
         reqs: &mut ScheduleRequests,
     ) {
-        let id = Arc::clone(&event.source);
-        let handle = Arc::clone(&event.source_handle);
         let mut errored = None;
-        if let Some(component) = self.components.get_mut(id.as_ref()) {
+        if let Some(component) = self.components.get_mut(id) {
             let mut writer = BufferBoardWriter::new(&mut self.client, out);
-            let mut ctx = RuntimeContext::new(&mut writer, self.now_ms, id.as_ref(), reqs);
-            let result = match handle.as_ref() {
+            let mut ctx = RuntimeContext::new(&mut writer, self.now_ms, id, reqs);
+            let result = match handle {
                 reserved_handles::PIN_CHANGE => component
                     .as_hardware_mut()
-                    .map_or(Ok(()), |hw| hw.on_pin_change(event.value.clone(), &mut ctx)),
+                    .map_or(Ok(()), |hw| hw.on_pin_change(value, &mut ctx)),
                 reserved_handles::I2C_REPLY => {
                     // Unmarshal the `Array` transport to raw bytes ONCE here so
                     // every I2C driver's `on_i2c_reply` receives a slice rather
                     // than re-unwrapping `ComponentValue` itself (the old clone).
-                    let bytes = event.value.as_byte_vec();
+                    let bytes = value.as_byte_vec();
                     component
                         .as_hardware_mut()
                         .map_or(Ok(()), |hw| hw.on_i2c_reply(&bytes, &mut ctx))
                 }
-                other => component.dispatch_internal(&other[1..], event.value.clone(), &mut ctx),
+                other => component.dispatch_internal(&other[1..], value, &mut ctx),
             };
             match result {
-                Ok(()) => self.health.input_accepted(id.as_ref(), handle.as_ref()),
+                Ok(()) => self.health.input_accepted(id, handle),
                 Err(e) => errored = Some(e),
             }
         }
         if let Some(e) = errored {
             tracing::warn!(node = %id, handle = %handle, error = %e, "internal dispatch failed");
             self.tick_errors += 1;
-            let what = match handle.as_ref() {
+            let what = match handle {
                 reserved_handles::PIN_CHANGE => "Reading its pin".to_string(),
                 reserved_handles::I2C_REPLY => "Reading its I2C device".to_string(),
                 other => format!("Internal step \"{}\"", &other[1..]),
             };
-            self.health.input_rejected(id.as_ref(), handle.as_ref(), format!("{what} failed: {e}"));
+            self.health.input_rejected(id, handle, format!("{what} failed: {e}"));
         }
     }
 
@@ -1058,15 +1216,18 @@ impl FlowRuntime {
                 TimerRequest::Schedule { node_id, method, delay_ms } => {
                     let id = self.next_wakeup_id;
                     self.next_wakeup_id += 1;
-                    // One `insert` does the read-and-replace: the previous timer
-                    // for this `(node, method)`, if any, is the value it hands
-                    // back — no separate `remove` and no second pair of key
-                    // clones on the hot timer path.
-                    let previous = self
-                        .outstanding
-                        .entry(node_id.clone())
-                        .or_default()
-                        .insert(method.clone(), id);
+                    // The previous timer for this `(node, method)`, if any, is
+                    // replaced where it sits: a key is cloned only for a slot
+                    // that does not exist yet.
+                    let previous = if let Some(methods) = self.outstanding.get_mut(node_id.as_str()) {
+                        match methods.get_mut(method.as_str()) {
+                            Some(slot) => Some(std::mem::replace(slot, id)),
+                            None => methods.insert(method.clone(), id),
+                        }
+                    } else {
+                        self.outstanding.entry(node_id.clone()).or_default().insert(method.clone(), id);
+                        None
+                    };
                     (previous, Some(Wakeup { id, node_id, method, delay_ms }))
                 }
             };
@@ -1086,7 +1247,7 @@ impl FlowRuntime {
     /// Remove one outstanding timer, pruning the node's sub-map when it empties.
     /// Takes the map rather than `&mut self` so callers keep their other borrows.
     fn take_outstanding(
-        outstanding: &mut HashMap<String, HashMap<String, WakeupId>>,
+        outstanding: &mut FxHashMap<String, FxHashMap<String, WakeupId>>,
         node_id: &str,
         method: &str,
     ) -> Option<WakeupId> {
@@ -1441,8 +1602,9 @@ mod tests {
     /// used to arm its own continuous read in `initialize` behind a preceding
     /// `stop_reading`, but `StandardFirmata` clears the lone remaining query
     /// regardless of address — so the second node's stop wiped the first and only
-    /// the latest sensor streamed. Arming is now centralized (drain-all then
-    /// arm-all per `update_flow`); both reads must be present after the second flow.
+    /// the latest sensor streamed. Arming is centralized and diffed per address:
+    /// the second flow arms the new device and does not touch the first one's
+    /// stream.
     #[test]
     fn adding_second_i2c_device_keeps_the_first_armed() {
         use serde_json::json;
@@ -1470,20 +1632,191 @@ mod tests {
             first.outbound_bytes
         );
 
-        // Second flow ADDS the TCS (0x29). Both reads must now be armed — the SHT
-        // must be RE-ARMED, not silently dropped by the TCS's stop.
-        let second = rt.update_flow(FlowUpdate { nodes: vec![sht, tcs], edges: vec![] });
+        // Second flow ADDS the TCS (0x29): it is armed, and nothing is sent
+        // that could stop the SHT's read — no stop for any address.
+        let second = rt.update_flow(FlowUpdate { nodes: vec![sht.clone(), tcs.clone()], edges: vec![] });
         let read_tcs = client.encode_i2c_read_continuous(0x29, 0xB4, 8);
-        assert!(
-            contains(&second.outbound_bytes, &read_tcs),
-            "second flow must arm the TCS continuous read, got: {:02X?}",
-            second.outbound_bytes
+        assert_eq!(second.outbound_bytes, read_tcs, "only the new device's read is written");
+        assert_eq!(rt.bus.i2c_reads.len(), 2, "both reads are on the board");
+
+        // Removing the TCS stops it — once, by its address — and leaves the SHT.
+        let third = rt.update_flow(FlowUpdate { nodes: vec![sht], edges: vec![] });
+        assert_eq!(third.outbound_bytes, client.encode_i2c_stop_reading(0x29));
+    }
+
+    /// A 20-pin board with `A0`–`A5` on pins 14–19.
+    fn seed_uno(rt: &mut FlowRuntime) {
+        let pins: Vec<_> = (0..20)
+            .map(|p| serde_json::json!({ "pin": p, "analogChannel": if p >= 14 { p - 14 } else { -1 } }))
+            .collect();
+        rt.seed_pins(&serde_json::Value::Array(pins).to_string()).unwrap();
+    }
+
+    /// An update that changes nothing about the board — a node moved, an
+    /// unrelated node edited — writes nothing: the I2C stream is not stopped and
+    /// re-armed, and the bus config and sampling interval are not sent again.
+    #[test]
+    fn an_update_that_leaves_the_board_alone_writes_nothing() {
+        use serde_json::json;
+        let mut rt = FlowRuntime::new();
+        seed_uno(&mut rt);
+        let flow = |interval: u32| FlowUpdate {
+            nodes: vec![
+                node("pot", "Sensor", json!({ "pin": "A0" })),
+                node("dev", "I2cDevice", json!({ "address": 0x42, "register": 0, "readLength": 2, "freq": 100 })),
+                node("iv", "Interval", json!({ "interval": interval })),
+            ],
+            edges: vec![],
+        };
+        let first = rt.update_flow(flow(500));
+        assert!(contains(&first.outbound_bytes, &[0xF0, 0x78]) && contains(&first.outbound_bytes, &[0xF0, 0x7A]));
+        assert!(rt.update_flow(flow(500)).outbound_bytes.is_empty(), "the same flow again");
+        assert!(rt.update_flow(flow(700)).outbound_bytes.is_empty(), "an unrelated node's setting changed");
+    }
+
+    /// When the last node that voted on the sampling interval leaves, the board
+    /// goes back to the firmware's default: a flow's analog rate must not
+    /// depend on the I2C nodes it used to hold.
+    #[test]
+    fn the_sampling_interval_goes_back_to_the_default_when_its_last_voter_leaves() {
+        use serde_json::json;
+        let mut rt = FlowRuntime::new();
+        seed_uno(&mut rt);
+        let pot = node("pot", "Sensor", json!({ "pin": "A0" }));
+        let dev = node("dev", "I2cDevice", json!({ "address": 0x42, "register": 0, "readLength": 2, "freq": 100 }));
+        rt.update_flow(FlowUpdate { nodes: vec![pot.clone(), dev], edges: vec![] });
+        let after = rt.update_flow(FlowUpdate { nodes: vec![pot], edges: vec![] });
+        let default = FirmataClient::new().encode_sampling_interval(reconcile::DEFAULT_SAMPLING_INTERVAL_MS);
+        assert!(contains(&after.outbound_bytes, &default), "{:02X?}", after.outbound_bytes);
+    }
+
+    /// The recorded no-ACK traffic of a real board, replayed: after
+    /// `NO_ACK_LIMIT` unanswered reads the stream is stopped and probed once a
+    /// second, and the first full reply arms it again. The node's badge is
+    /// raised once and cleared once, as without the throttle.
+    #[test]
+    fn a_continuous_read_nothing_answers_is_stopped_probed_and_resumed() {
+        use crate::firmata::fixtures::nano_i2c_no_ack_interval;
+        use i2c_throttle::{NO_ACK_LIMIT, PROBE_INTERVAL_MS, PROBE_METHOD};
+        use serde_json::json;
+        let mut rt = FlowRuntime::new();
+        seed_uno(&mut rt);
+        let dev = node(
+            "dev",
+            "I2cDevice",
+            json!({ "address": 0x42, "register": 0, "readLength": 2, "output": "raw", "freq": 100 }),
         );
-        assert!(
-            contains(&second.outbound_bytes, &read_sht),
-            "second flow must RE-ARM the SHT — the bug dropped it when the TCS registered; got: {:02X?}",
-            second.outbound_bytes
+        rt.update_flow(FlowUpdate { nodes: vec![dev.clone()], edges: vec![] });
+        let client = FirmataClient::new();
+        let (stop, arm, probe) = (
+            client.encode_i2c_stop_reading(0x42),
+            client.encode_i2c_read_continuous(0x42, 0, 2),
+            client.encode_i2c_read_register(0x42, 0, 2),
         );
+
+        // The board's error traffic, one sampling interval at a time.
+        let no_ack = nano_i2c_no_ack_interval();
+        let mut raised = 0;
+        for interval in 1..=NO_ACK_LIMIT {
+            let effects = rt.feed_bytes(&no_ack);
+            raised += effects.node_diagnostics.len();
+            if interval < NO_ACK_LIMIT {
+                assert!(effects.outbound_bytes.is_empty(), "interval {interval}: still streaming");
+            } else {
+                assert_eq!(effects.outbound_bytes, stop, "the read is stopped, and only it");
+                let wake = effects.wakeups.iter().find(|w| w.method == PROBE_METHOD).expect("a probe is armed");
+                assert_eq!((wake.node_id.as_str(), wake.delay_ms), ("dev", PROBE_INTERVAL_MS));
+            }
+        }
+        assert_eq!(raised, 1, "one badge for the whole outage");
+        assert!(rt.bus.i2c_reads.is_empty());
+
+        // An unrelated update leaves the read stopped and keeps its probe.
+        let moved = rt.update_flow(FlowUpdate {
+            nodes: vec![dev.clone(), node("iv", "Interval", json!({ "interval": 500 }))],
+            edges: vec![],
+        });
+        assert!(!contains(&moved.outbound_bytes, &arm), "{:02X?}", moved.outbound_bytes);
+        assert!(moved.wakeups.iter().any(|w| w.method == PROBE_METHOD));
+
+        // Each probe asks once; an unanswered one changes nothing.
+        let probed = rt.wake("dev", PROBE_METHOD);
+        assert_eq!(probed.outbound_bytes, probe);
+        assert!(probed.wakeups.iter().any(|w| w.method == PROBE_METHOD), "and comes back in a second");
+        let unanswered = rt.feed_bytes(&no_ack);
+        assert!(unanswered.outbound_bytes.is_empty() && unanswered.node_diagnostics.is_empty());
+
+        // The device is plugged in: the probe's full reply arms the stream
+        // again and clears the badge.
+        rt.wake("dev", PROBE_METHOD);
+        let answered = rt.feed_bytes(&[0xF0, 0x77, 0x42, 0, 0, 0, 0x12, 0, 0x34, 0, 0xF7]);
+        assert_eq!(answered.outbound_bytes, arm);
+        assert_eq!(answered.node_diagnostics.len(), 1, "the badge clears");
+        assert!(answered.node_diagnostics[0].message.is_none());
+        assert_eq!(rt.bus.i2c_reads.len(), 1);
+        assert!(rt.wake("dev", PROBE_METHOD).outbound_bytes.is_empty(), "a late probe timer asks nothing");
+    }
+
+    /// The recorded saturated stream of a real board — eight analog channels
+    /// at a 1 ms sampling interval, a full 57600-baud link — through the
+    /// runtime in read-sized chunks: every channel's Sensor keeps emitting, and
+    /// the flood of input makes the runtime write nothing back (an outbound
+    /// loop fed by inbound traffic is what once starved the port's reads).
+    #[test]
+    fn a_saturated_analog_stream_reaches_every_sensor_and_writes_nothing_back() {
+        use crate::firmata::fixtures::{nano_capabilities, nano_saturated_analog_stream};
+        use crate::firmata::sim::rig::SimRig;
+        use serde_json::json;
+        let mut detection = FirmataClient::new();
+        detection.feed(&nano_capabilities());
+        let mut rt = FlowRuntime::new();
+        rt.seed_pins(&SimRig::pin_seed_json(&detection)).unwrap();
+        let sensors: Vec<FlowNode> = (0..8)
+            .map(|channel| node(&format!("a{channel}"), "Sensor", json!({ "pin": format!("A{channel}"), "threshold": 0 })))
+            .collect();
+        rt.update_flow(FlowUpdate { nodes: sensors, edges: vec![] });
+
+        let mut emitted: HashMap<String, usize> = HashMap::new();
+        let (mut turns, mut written) = (0, 0);
+        for chunk in nano_saturated_analog_stream().chunks(64) {
+            let effects = rt.feed_bytes(chunk);
+            turns += 1;
+            written += effects.outbound_bytes.len();
+            assert!(effects.wakeups.is_empty(), "no timer is armed by input");
+            for event in &effects.component_events {
+                *emitted.entry(event.source.to_string()).or_default() += 1;
+            }
+        }
+        assert_eq!(turns, 92);
+        assert_eq!(written, 0, "input alone never makes the runtime write");
+        for channel in 0..8 {
+            let events = emitted.get(&format!("a{channel}")).copied().unwrap_or(0);
+            assert!(events >= 20, "A{channel}'s Sensor emitted {events} times over a second of floating input");
+        }
+    }
+
+    /// The firmware can only stop an address's first query, so stopping one
+    /// unanswered read of an address stops them all and arms the others again.
+    #[test]
+    fn stopping_one_unanswered_read_keeps_its_siblings_on_the_address_armed() {
+        use serde_json::json;
+        let mut rt = FlowRuntime::new();
+        seed_uno(&mut rt);
+        let read = |id: &str, register: u8| {
+            node(id, "I2cDevice", json!({ "address": 0x68, "register": register, "readLength": 2, "output": "raw" }))
+        };
+        rt.update_flow(FlowUpdate { nodes: vec![read("a", 0x3B), read("b", 0x43)], edges: vec![] });
+        let client = FirmataClient::new();
+        let short = [0xF0, 0x77, 0x68, 0, 0x43, 0, 0xF7];
+        let full = [0xF0, 0x77, 0x68, 0, 0x3B, 0, 1, 0, 2, 0, 0xF7];
+        let mut last = Vec::new();
+        for _ in 0..i2c_throttle::NO_ACK_LIMIT {
+            rt.feed_bytes(&full);
+            last = rt.feed_bytes(&short).outbound_bytes;
+        }
+        let stop = client.encode_i2c_stop_reading(0x68);
+        let expected = [stop.clone(), stop, client.encode_i2c_read_continuous(0x68, 0x3B, 2)].concat();
+        assert_eq!(last, expected, "both queries stopped, the answered one armed again");
     }
 
     #[test]
@@ -2356,5 +2689,201 @@ mod tests {
             }
             self.client.profile = crate::firmata::PinProfile::from_pin_infos(&infos);
         }
+    }
+
+    // --- Periodic timers keep their cadence ----------------------------------
+
+    /// The delay of the one wakeup a turn asked for.
+    fn rearmed(effects: &Effects) -> u64 {
+        assert_eq!(effects.wakeups.len(), 1, "{:?}", effects.wakeups);
+        effects.wakeups[0].delay_ms
+    }
+
+    #[test]
+    fn an_interval_ticks_on_multiples_of_its_period_however_late_the_host_is() {
+        use serde_json::json;
+        let mut rt = FlowRuntime::new();
+        rt.set_now(1000.0);
+        let start = rt.update_flow(FlowUpdate {
+            nodes: vec![node("iv", "Interval", json!({ "interval": 100, "autoStart": true }))],
+            edges: vec![],
+        });
+        assert_eq!(rearmed(&start), 100);
+
+        // 3 ms late: the next wakeup is 3 ms shorter, so tick 2 is at 200.
+        rt.set_now(1103.0);
+        let tick = rt.wake("iv", "_tick");
+        assert_eq!(rearmed(&tick), 97);
+        assert_eq!(tick.component_events[0].value, ComponentValue::Number(103.0), "the elapsed time is the real one");
+
+        rt.set_now(1200.0);
+        assert_eq!(rearmed(&rt.wake("iv", "_tick")), 100);
+
+        // The host stalled past ticks 3 and 4: one event, and the timer is
+        // back on its ticks with the next — no burst to catch up.
+        rt.set_now(1460.0);
+        let late = rt.wake("iv", "_tick");
+        assert_eq!(late.component_events.len(), 1);
+        assert_eq!(rearmed(&late), 140);
+    }
+
+    #[test]
+    fn an_oscillator_samples_on_multiples_of_its_sample_period() {
+        use serde_json::json;
+        let mut rt = FlowRuntime::new();
+        let start = rt.update_flow(FlowUpdate {
+            nodes: vec![node("osc", "Oscillator", json!({ "waveform": "sinus", "period": 1000 }))],
+            edges: vec![],
+        });
+        assert_eq!(rearmed(&start), 16);
+        rt.set_now(16.0);
+        assert_eq!(rearmed(&rt.wake("osc", "_tick")), 16);
+        rt.set_now(35.5);
+        assert_eq!(rearmed(&rt.wake("osc", "_tick")), 13, "sample 3 is due at 48");
+    }
+
+    // --- A changed node that takes its settings in place ---------------------
+
+    fn sinus(amplitude: f64, period: f64, elapsed: f64) -> f64 {
+        amplitude * (elapsed * 2.0 * std::f64::consts::PI / period).sin()
+    }
+
+    fn sample(effects: &Effects) -> f64 {
+        effects.component_events[0].value.as_number().expect("a number")
+    }
+
+    #[test]
+    fn an_oscillator_whose_wave_changes_keeps_running_from_its_start() {
+        use serde_json::json;
+        let osc = |amplitude: f64| {
+            node("osc", "Oscillator", json!({ "waveform": "sinus", "period": 1000, "amplitude": amplitude }))
+        };
+        let mut rt = FlowRuntime::new();
+        rt.update_flow(FlowUpdate { nodes: vec![osc(1.0)], edges: vec![] });
+        rt.set_now(16.0);
+        assert!((sample(&rt.wake("osc", "_tick")) - sinus(1.0, 1000.0, 16.0)).abs() < 1e-12);
+
+        // The amplitude is edited 100 ms in. The node is not started again:
+        // no new wakeup, and its pending one is not cancelled.
+        rt.set_now(100.0);
+        let edited = rt.update_flow(FlowUpdate { nodes: vec![osc(2.0)], edges: vec![] });
+        assert!(edited.wakeups.is_empty() && edited.cancellations.is_empty(), "{edited:?}");
+
+        // The next sample is the new wave at the time since the first start.
+        rt.set_now(250.0);
+        let next = rt.wake("osc", "_tick");
+        assert!((sample(&next) - sinus(2.0, 1000.0, 250.0)).abs() < 1e-12, "{next:?}");
+        assert_eq!(next.wakeups.len(), 1, "and it goes on ticking");
+    }
+
+    #[test]
+    fn an_oscillator_whose_auto_start_changes_is_built_again() {
+        use serde_json::json;
+        let osc = |auto_start: bool| node("osc", "Oscillator", json!({ "autoStart": auto_start }));
+        let mut rt = FlowRuntime::new();
+        let stopped = rt.update_flow(FlowUpdate { nodes: vec![osc(false)], edges: vec![] });
+        assert!(stopped.wakeups.is_empty());
+        let started = rt.update_flow(FlowUpdate { nodes: vec![osc(true)], edges: vec![] });
+        assert_eq!(started.wakeups.len(), 1, "the new node starts itself");
+    }
+
+    #[test]
+    fn a_counter_whose_data_changes_keeps_its_count() {
+        use serde_json::json;
+        let counter = |label: &str| node("c", "Counter", json!({ "label": label }));
+        let mut rt = FlowRuntime::new();
+        rt.update_flow(FlowUpdate { nodes: vec![counter("a")], edges: vec![] });
+        rt.dispatch("c", "increment", ComponentValue::Number(0.0));
+        rt.dispatch("c", "increment", ComponentValue::Number(0.0));
+
+        rt.update_flow(FlowUpdate { nodes: vec![counter("b")], edges: vec![] });
+        let third = rt.dispatch("c", "increment", ComponentValue::Number(0.0));
+        assert_eq!(third.component_events[0].value, ComponentValue::Number(3.0));
+    }
+
+    #[test]
+    fn a_smooth_whose_attenuation_changes_keeps_its_running_value() {
+        use serde_json::json;
+        let smooth = |data: serde_json::Value| node("s", "Smooth", data);
+        let value = |effects: &Effects| effects.component_events[0].value.as_number().unwrap();
+        let mut rt = FlowRuntime::new();
+        rt.update_flow(FlowUpdate { nodes: vec![smooth(json!({ "attenuation": 0.5 }))], edges: vec![] });
+        assert!((value(&rt.dispatch("s", "value", ComponentValue::Number(100.0))) - 100.0).abs() < 1e-12);
+
+        // In place: the next sample is blended with the 100 held, by the new factor.
+        rt.update_flow(FlowUpdate { nodes: vec![smooth(json!({ "attenuation": 0.75 }))], edges: vec![] });
+        assert!((value(&rt.dispatch("s", "value", ComponentValue::Number(0.0))) - 75.0).abs() < 1e-12);
+
+        // Another type holds other state: the node is built again and the
+        // first sample is its whole window.
+        rt.update_flow(FlowUpdate { nodes: vec![smooth(json!({ "type": "movingAverage" }))], edges: vec![] });
+        assert!((value(&rt.dispatch("s", "value", ComponentValue::Number(8.0))) - 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_smooth_window_cut_in_place_keeps_its_newest_samples() {
+        use serde_json::json;
+        let smooth = |window: u64| node("s", "Smooth", json!({ "type": "movingAverage", "windowSize": window }));
+        let value = |effects: &Effects| effects.component_events[0].value.as_number().unwrap();
+        let mut rt = FlowRuntime::new();
+        rt.update_flow(FlowUpdate { nodes: vec![smooth(4)], edges: vec![] });
+        for sample in [1.0, 2.0, 3.0, 4.0] {
+            rt.dispatch("s", "value", ComponentValue::Number(sample));
+        }
+        rt.update_flow(FlowUpdate { nodes: vec![smooth(2)], edges: vec![] });
+        // The window held [3, 4]; 5 pushes 3 out.
+        assert!((value(&rt.dispatch("s", "value", ComponentValue::Number(5.0))) - 4.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_node_whose_type_changes_under_its_id_is_built_again() {
+        use serde_json::json;
+        let mut rt = FlowRuntime::new();
+        rt.update_flow(FlowUpdate { nodes: vec![node("n", "Counter", json!({}))], edges: vec![] });
+        rt.dispatch("n", "increment", ComponentValue::Number(0.0));
+
+        // An Oscillator's data is one a Counter could read; it is still not a Counter.
+        let swapped = rt.update_flow(FlowUpdate {
+            nodes: vec![node("n", "Oscillator", json!({ "autoStart": true }))],
+            edges: vec![],
+        });
+        assert_eq!(swapped.wakeups.len(), 1, "the Oscillator was built and started");
+        assert_eq!(rt.components.get("n").map(|c| c.component_type()), Some("Oscillator"));
+    }
+
+    #[test]
+    fn a_node_that_cannot_take_a_change_in_place_starts_from_nothing() {
+        // The default: a Delay whose settings change is built again and starts
+        // empty (ADR-0043 D3).
+        use serde_json::json;
+        let delay = |ms: u64| node("d", "Delay", json!({ "delay": ms }));
+        let mut rt = FlowRuntime::new();
+        rt.update_flow(FlowUpdate { nodes: vec![delay(100)], edges: vec![] });
+        rt.dispatch("d", "trigger", ComponentValue::Number(1.0));
+        rt.update_flow(FlowUpdate { nodes: vec![delay(200)], edges: vec![] });
+        rt.set_now(100.0);
+        assert!(rt.wake("d", "_tick").component_events.is_empty(), "the pending trigger went with the old Delay");
+    }
+
+    #[test]
+    fn an_update_with_the_same_edges_keeps_routing_and_a_changed_edge_reroutes() {
+        use serde_json::json;
+        let nodes = || {
+            vec![
+                node("c", "Counter", json!({})),
+                node("a", "Counter", json!({})),
+                node("b", "Counter", json!({})),
+            ]
+        };
+        let counted = |effects: &Effects, id: &str| effects.component_events.iter().any(|e| e.source.as_ref() == id);
+        let mut rt = FlowRuntime::new();
+        rt.update_flow(FlowUpdate { nodes: nodes(), edges: vec![edge("c", "value", "a", "increment")] });
+        rt.update_flow(FlowUpdate { nodes: nodes(), edges: vec![edge("c", "value", "a", "increment")] });
+        let same = rt.dispatch("c", "increment", ComponentValue::Number(0.0));
+        assert!(counted(&same, "a") && !counted(&same, "b"));
+
+        rt.update_flow(FlowUpdate { nodes: nodes(), edges: vec![edge("c", "value", "b", "increment")] });
+        let moved = rt.dispatch("c", "increment", ComponentValue::Number(0.0));
+        assert!(counted(&moved, "b") && !counted(&moved, "a"));
     }
 }

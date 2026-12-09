@@ -161,11 +161,13 @@ pub(crate) fn emit(node: &FlowNode, inputs: &NodeInputs) -> Result<NodeEmission,
         ));
     }
 
-    // One sample every SAMPLE_MS while running, the next counted from this
-    // one, as the runtime re-arms its `_tick` wakeup.
+    // One sample every SAMPLE_MS while running, on ticks counted from the
+    // start, as the runtime re-arms its `_tick` wakeup
+    // (`RuntimeContext::schedule_periodic`): a late sample does not push the
+    // later ones back, and ticks a slow loop missed are skipped.
     e.loop_body.push(format!("{sampled} = {running} && millis() - {tick_at} >= {SAMPLE_MS}UL;"));
     e.loop_body.push(format!("if ({sampled}) {{"));
-    e.loop_body.push(format!("  {tick_at} = millis();"));
+    e.loop_body.push(format!("  {tick_at} += {SAMPLE_MS}UL * ((millis() - {tick_at}) / {SAMPLE_MS}UL);"));
     e.loop_body.extend(sample_lines.iter().map(|l| format!("  {l}")));
     e.loop_body.push("}".to_string());
     Ok(e)

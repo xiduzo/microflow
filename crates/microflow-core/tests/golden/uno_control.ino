@@ -36,7 +36,7 @@ void loop() {
     // --- Scheduled tasks ---
     interval_interval_1_fired = false;
     if (interval_interval_1_running && millis() - interval_interval_1_previous >= 500UL) {
-      interval_interval_1_previous += 500UL;
+      interval_interval_1_previous += 500UL * ((millis() - interval_interval_1_previous) / 500UL);
       interval_interval_1_value = (double)(millis() - interval_interval_1_start);
       interval_interval_1_fired = true;
     }

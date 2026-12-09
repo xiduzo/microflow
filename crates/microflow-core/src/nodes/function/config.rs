@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FunctionConfig {
     /// User-authored JS body. Receives `input`; must return a value. The
-    /// runtime wraps it as `(function(input) { <code> })(input)`; the emitter
-    /// translates the supported subset to one C++ expression.
+    /// runtime runs it as the body of one `function(input) { <code> }`; the
+    /// emitter translates the supported subset to one C++ expression.
     #[serde(default = "default_code")]
     pub(crate) code: String,
 }

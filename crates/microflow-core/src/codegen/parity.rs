@@ -1019,7 +1019,7 @@ mod tests {
     /// sketch: exactly `"publish"` publishes, anything else — a missing
     /// direction, `"Subscribe"`, an empty one — subscribes, as the editor
     /// draws it. The sketch used to subscribe where the runtime did nothing.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "cloud")]
     #[test]
     fn an_mqtt_direction_means_the_same_to_both_halves() {
         use crate::runtime::cloud::test_support::with_test_ctx;
@@ -1344,7 +1344,7 @@ mod tests {
     /// a list of `(handle, value carried, whether that value is the node's own
     /// stored value after the dispatch)`. `None` when the component refuses
     /// the input.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "cloud")]
     #[allow(clippy::type_complexity)]
     fn live_emissions(
         node_type: &str,
@@ -1377,7 +1377,7 @@ mod tests {
 
     /// The inputs the guards below send each Port: a number and a boolean,
     /// each truthy and falsy, so a boolean Node shows both its sides.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "cloud")]
     fn guard_inputs() -> [crate::runtime::ComponentValue; 4] {
         use crate::runtime::ComponentValue::{Bool, Number};
         [Number(1.0), Number(0.0), Bool(true), Bool(false)]
@@ -1391,7 +1391,7 @@ mod tests {
     /// live registry, over every declared Port of every Node — but for a Port
     /// the sketch refuses (an `I2cDevice`'s `write`), whose input never runs
     /// on the board.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "cloud")]
     #[test]
     fn an_emit_the_live_node_repeats_for_a_repeated_input_is_an_event_in_the_sketch() {
         let mut levels = std::collections::BTreeSet::new();
@@ -1424,7 +1424,7 @@ mod tests {
     /// `true` and `false`, a Pixel's `event` — carries the same on-device
     /// value as its `value` Emit: `false` carries the result, `false`, not
     /// its negation. Driven from the live registry, over every declared Port.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "cloud")]
     #[test]
     fn an_emit_that_carries_the_nodes_value_carries_the_same_value_in_the_sketch() {
         let mut differ = std::collections::BTreeSet::new();
@@ -1458,7 +1458,7 @@ mod tests {
     /// component does not declare shows on the Node as a rejected input. A
     /// `dispatch` arm left behind for a Port that is no longer declared fails
     /// here.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "cloud")]
     #[test]
     fn the_runtime_takes_its_declared_ports_and_refuses_any_other() {
         use crate::runtime::cloud::test_support::with_test_ctx;

@@ -96,6 +96,17 @@ pub trait Component {
         Ok(())
     }
 
+    /// Take the node's changed `data` without being built again, keeping what
+    /// the component holds (an Oscillator its phase, a Counter its count).
+    /// Called by `update_flow` for a node whose `data` changed; `true` means
+    /// the component now runs on `data` and stays, with no `on_start`. The
+    /// default `false` — and a `false` from a component that cannot take this
+    /// change in place, or cannot read `data` — has it destroyed and built
+    /// fresh from `data`, which starts from nothing.
+    fn reconfigure(&mut self, _data: &serde_json::Value) -> bool {
+        false
+    }
+
     /// Unique identifier for this component instance.
     fn id(&self) -> &str {
         &self.base().id

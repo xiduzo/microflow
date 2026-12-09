@@ -162,9 +162,14 @@ ActorMsg (or bytes read from the port)
 │ (the actor is the sink)  │  2. cancellations    → abort Tokio timers
 │                          │  3. wakeups          → arm Tokio timers
 │                          │  4. cloud_requests   → CloudPerformer / webview
-│                          │  5. component_events → "component-events" to the webview
+│                          │  5. component_events → EventBatch → "component-events"
 └──────────────────────────┘
 ```
+
+Steps 1–4 happen in the turn. Component events are display: the `EventBatch`
+sends the webview at most one `component-events` message per 16 ms frame,
+holding every event in order
+([perf/06](perf/06-desktop-ipc-batch.md)).
 
 Node diagnostics travel in the same record and reach the webview as
 `node-diagnostic` events.
@@ -269,7 +274,7 @@ To add a node, follow
 ### Connection lifecycle
 
 ```
-port scan (every 250 ms)
+port scan (100 ms; 250 ms once connected)
       │
       ▼
 BoardLink ── decides which port is the board, and what to do next
@@ -283,7 +288,9 @@ BoardLink ── decides which port is the board, and what to do next
 thread feeds it port scans and session ends; it drives core's bring-up machine
 (`microflow_core::bringup`) and performs the actions that come back. The policy
 itself — when to probe, when to flash, when to retry — is core's and is shared
-with the browser.
+with the browser. So is the probe's handshake: `microflow_core::firmata::probe`
+opens the port once, resets the board once and waits on deadlines, not sleeps
+([Board connect timings](BOARD_CONNECT_TIMINGS.md)).
 
 A board is flashed without asking only when its USB ids positively identify an
 official Arduino. A board on a generic USB-serial chip gets an offer the user

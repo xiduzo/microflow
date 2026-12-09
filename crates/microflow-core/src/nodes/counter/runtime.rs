@@ -87,6 +87,12 @@ impl Component for Counter {
             _ => Err(RuntimeError::ComponentError(format!("Unknown method: {method}"))),
         }
     }
+
+    /// A Counter has no settings that change what it does, so a change to its
+    /// `data` (a label, say) keeps the count.
+    fn reconfigure(&mut self, data: &serde_json::Value) -> bool {
+        crate::config::resolve::<CounterConfig>(data).is_ok()
+    }
 }
 
 impl ComponentBuilder for Counter {

@@ -335,7 +335,66 @@ mod sim_tests {
         assert_eq!(rig.last_value("sht"), Some(&bytes(&[3, 4])));
     }
 
-    /// The board-level view of the drain-then-arm reconcile: adding a second
+    /// The board-level view of the no-ACK throttle: a device that stays away is
+    /// taken off the board's query list and asked for once a second; when it
+    /// answers, its stream is back at the flow's rate. One badge up, one down.
+    #[test]
+    fn a_device_that_stays_away_is_probed_once_a_second_until_it_answers() {
+        use crate::runtime::i2c_throttle::NO_ACK_LIMIT;
+        let mut rig = SimRig::connect(SimBoard::new(BoardLayout::uno()));
+        rig.board.i2c_device(0x40).set_nack(true);
+        rig.board.i2c_device(0x29).set_registers(0x14, &[7, 8]);
+        rig.apply_flow(vec![device("sht", 0x40, 0, true), device("tcs", 0x29, 0x14, true)], vec![]);
+        for _ in 0..NO_ACK_LIMIT {
+            assert_eq!(rig.board.i2c_queries().len(), 2, "still streaming");
+            rig.sample();
+        }
+        assert_eq!(
+            rig.board.i2c_queries(),
+            &[I2cQuery { address: 0x29, register: Some(0x14), length: 2 }],
+            "the unanswered read is off the board; its neighbour streams on"
+        );
+        assert_eq!(rig.diagnostics().len(), 1, "one badge: {:?}", rig.diagnostics());
+        assert!(rig.board.violations().is_empty(), "{:?}", rig.board.violations());
+
+        // Still away: a probe a second, no stream, no second badge.
+        rig.advance(3000);
+        assert_eq!(rig.board.i2c_queries().len(), 1);
+        assert_eq!(rig.diagnostics().len(), 1);
+        rig.sample();
+        assert_eq!(rig.last_value("tcs"), Some(&bytes(&[7, 8])), "the neighbour was never interrupted");
+
+        // Back: the next probe is answered, the badge clears, the stream is armed.
+        rig.board.i2c_device(0x40).set_nack(false).set_registers(0, &[3, 4]);
+        rig.advance(1000);
+        assert_eq!(rig.diagnostics().len(), 2);
+        assert!(rig.diagnostics()[1].message.is_none(), "cleared");
+        assert_eq!(rig.last_value("sht"), Some(&bytes(&[3, 4])));
+        assert_eq!(rig.board.i2c_queries().len(), 2, "streaming again");
+        rig.board.i2c_device(0x40).set_registers(0, &[5, 6]);
+        rig.sample();
+        assert_eq!(rig.last_value("sht"), Some(&bytes(&[5, 6])));
+    }
+
+    /// The board-level view of the reconcile diff: an update that leaves the
+    /// I2C nodes alone sends the board nothing, so its queries are never
+    /// stopped — not even for the instant a stop-and-re-arm would take.
+    #[test]
+    fn an_unrelated_flow_update_sends_the_board_nothing() {
+        let mut rig = SimRig::connect(SimBoard::new(BoardLayout::uno()));
+        rig.board.i2c_device(0x29).set_registers(0x14, &[1, 2]);
+        let flow = |interval: u32| {
+            vec![device("tcs", 0x29, 0x14, true), node("iv", "Interval", json!({ "interval": interval }))]
+        };
+        rig.apply_flow(flow(500), vec![]);
+        let received = rig.board.bytes_received();
+        rig.apply_flow(flow(700), vec![]);
+        rig.apply_flow(flow(700), vec![]);
+        assert_eq!(rig.board.bytes_received(), received, "nothing was written to the board");
+        assert_eq!(rig.board.i2c_queries().len(), 1);
+    }
+
+    /// The board-level view of the per-address reconcile: adding a second
     /// device keeps the first one streaming, removing one leaves the other.
     #[test]
     fn devices_on_one_bus_keep_streaming_as_the_flow_changes() {

@@ -105,7 +105,7 @@ void loop() {
     if (button_btn_1_hold) { button_btn_1_hold_said = true; }
     oscillator_osc_1_sampled = oscillator_osc_1_running && millis() - oscillator_osc_1_tick_at >= 16UL;
     if (oscillator_osc_1_sampled) {
-      oscillator_osc_1_tick_at = millis();
+      oscillator_osc_1_tick_at += 16UL * ((millis() - oscillator_osc_1_tick_at) / 16UL);
       double oscillator_osc_1_t = (double)(millis() - oscillator_osc_1_start) + 0.0;
       oscillator_osc_1_t = fmod(oscillator_osc_1_t, 1000.0);
       if (oscillator_osc_1_t < 0.0) { oscillator_osc_1_t += 1000.0; }

@@ -1,8 +1,10 @@
 //! Oscillator Component — Generator. Emits a periodic waveform.
 //!
 //! The desktop drove this from a 60 FPS `std::thread` + `Instant`. Here it is a
-//! `schedule_wakeup` chain on the host clock: `start` arms `_tick`, each tick
-//! computes the waveform from `now_ms() - start_ms`, emits, and re-arms.
+//! wakeup chain on the host clock: `start` arms `_tick`, each tick computes the
+//! waveform from `now_ms() - start_ms`, emits, and re-arms. The ticks are
+//! counted from the start (`RuntimeContext::schedule_periodic`), so a wakeup
+//! that arrives late does not push the later samples back.
 
 use crate::runtime::{
     Component, ComponentBase, ComponentBuilder, ComponentValue, RuntimeContext, RuntimeError,
@@ -34,7 +36,7 @@ impl Oscillator {
     fn start(&mut self, ctx: &mut RuntimeContext) {
         self.running = true;
         self.start_ms = ctx.now_ms();
-        ctx.schedule_wakeup("_tick", SAMPLE_MS);
+        ctx.schedule_periodic("_tick", self.start_ms, SAMPLE_MS);
     }
 
     fn stop(&mut self, ctx: &mut RuntimeContext) {
@@ -57,7 +59,7 @@ impl Oscillator {
         let elapsed = ctx.now_ms() - self.start_ms;
         let value = calculate_waveform(&self.config, elapsed);
         self.base.emit_with_value(ComponentBase::VALUE_HANDLE, Cow::Owned(ComponentValue::Number(value)));
-        ctx.schedule_wakeup("_tick", SAMPLE_MS);
+        ctx.schedule_periodic("_tick", self.start_ms, SAMPLE_MS);
     }
 }
 
@@ -235,6 +237,19 @@ impl Component for Oscillator {
             self.start(ctx);
         }
         Ok(())
+    }
+
+    /// A changed wave (waveform, period, amplitude, phase, shift) is taken in
+    /// place: the Oscillator keeps running, or stays stopped, and keeps
+    /// counting time from its start. A changed `autoStart` is not — whether
+    /// the node runs from the start is decided by starting it.
+    fn reconfigure(&mut self, data: &serde_json::Value) -> bool {
+        let Ok(config) = crate::config::resolve::<OscillatorConfig>(data) else { return false };
+        if config.auto_start != self.config.auto_start {
+            return false;
+        }
+        self.config = config;
+        true
     }
 }
 

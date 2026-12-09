@@ -6,7 +6,9 @@
 //! re-arm (resetting the elapsed base) or halt it. On device there is no
 //! scheduler to arm, so the generated Sketch keeps the timer's last-fire
 //! timestamp in a module-level `unsigned long` and, each `loop()` iteration,
-//! fires when `millis() - previous >= interval` while running. This is fully
+//! fires when `millis() - previous >= interval` while running, moving that
+//! timestamp on by whole intervals so the ticks stay multiples of `interval`
+//! from the start, as the live ticks do. This is fully
 //! non-blocking: the loop never waits, multiple Intervals tick concurrently,
 //! and the unsigned subtraction survives `millis()` rollover (~49 days).
 //!
@@ -84,7 +86,9 @@ pub(crate) fn emit(node: &FlowNode, inputs: &NodeInputs) -> Result<NodeEmission,
     e.loop_body.extend([
         // Non-blocking: compare elapsed time, never block the loop.
         format!("if ({running} && millis() - {previous} >= {interval_ms}UL) {{"),
-        format!("  {previous} += {interval_ms}UL;"),
+        // Ticks are counted from the start, and the ones a slow loop missed
+        // are skipped, as the runtime does (`RuntimeContext::schedule_periodic`).
+        format!("  {previous} += {interval_ms}UL * ((millis() - {previous}) / {interval_ms}UL);"),
         format!("  {var} = (double)(millis() - {start});"),
         format!("  {fired} = true;"),
         "}".to_string(),

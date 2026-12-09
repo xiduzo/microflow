@@ -156,3 +156,10 @@ The canonical order `Effects::apply` drives is `outbound_bytes → cancellations
 → wakeups → cloud_requests → component_events → node_diagnostics`, with the
 hooks `write_bytes`, `cancel_wakeup`, `arm_wakeup`, `perform_cloud`,
 `dispatch_events` (one call per turn) and `report_diagnostic`.
+
+A sink may hold the component events it is handed and deliver them later, as
+long as what it delivers is every event, in the order of the calls, and nothing
+else it shows the same consumer overtakes them. The desktop host does: it sends
+the webview at most one `component-events` message per frame, and sends what it
+holds before any other webview event
+([perf/06](../perf/06-desktop-ipc-batch.md)). The other hooks act in the turn.
