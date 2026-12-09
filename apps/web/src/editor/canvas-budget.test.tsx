@@ -17,6 +17,11 @@
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 
+// The real node components lazily reach the tRPC client, which validates the
+// web env when it loads. Without a server URL that throws between tests and
+// leaves the env module broken for every later test file in the run.
+process.env.VITE_SERVER_URL ??= "http://localhost:3000";
+
 // Must register before React DOM is imported, so it sees a document.
 GlobalRegistrator.register();
 // React only permits `act` when the environment opts in.
