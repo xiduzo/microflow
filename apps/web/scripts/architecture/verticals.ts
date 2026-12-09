@@ -148,7 +148,15 @@ export const VERTICALS: Record<string, VerticalSpec> = {
   },
   community: { public: ["community-card.tsx"] },
   account: {
-    public: ["auth-client.ts", "nav-user.tsx", "session-end.ts", "set-name-dialog.tsx", "sign-in-form.tsx"],
+    public: [
+      "auth-client.ts",
+      "flow-viewer.ts",
+      "nav-user.tsx",
+      "remembered-user.ts",
+      "session-end.ts",
+      "set-name-dialog.tsx",
+      "sign-in-form.tsx",
+    ],
   },
   devtools: { public: ["dev-log.ts", "microflow-devtools.tsx", "use-backend-logs.ts"] },
   // App chrome: sidebar + navigation, and the one-off migration out of `microflow:app`.

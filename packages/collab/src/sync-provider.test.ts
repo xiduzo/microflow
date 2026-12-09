@@ -249,6 +249,40 @@ describe("SyncProvider lifecycle", () => {
     provider.destroy();
   });
 
+  test("with connect: false no socket opens until connect()", () => {
+    const provider = new SyncProvider({
+      flowId: `flow-${++flowCounter}`,
+      doc: new Y.Doc(),
+      wsUrl: "wss://example.test",
+      user: { id: "user-1", name: "Ada" },
+      connect: false,
+      WebSocketPolyfill: FakeSocket as unknown as typeof WebSocket,
+    });
+    expect(FakeSocket.instances).toHaveLength(0);
+    expect(provider.state).toBe("connecting");
+
+    provider.connect();
+    expect(FakeSocket.instances).toHaveLength(1);
+    provider.destroy();
+  });
+
+  test("a colour and icon learnt later reach the room's view of the local user", () => {
+    const { provider, socket } = makeProvider();
+    socket.open();
+    const frames = () => socket.framesOfType(MESSAGE_AWARENESS).length;
+    const before = frames();
+
+    provider.updateLocalUser({ color: "#123456", icon: "Dog" });
+    const local = provider.users.find((u) => u.clientId === provider.localUser.clientId);
+    expect(local).toMatchObject({ name: "Ada", color: "#123456", icon: "Dog" });
+    expect(frames()).toBe(before + 1);
+
+    // The same identity again sends nothing.
+    provider.updateLocalUser({ color: "#123456", icon: "Dog" });
+    expect(frames()).toBe(before + 1);
+    provider.destroy();
+  });
+
   test("the local user is announced with a stable identity", () => {
     const { provider, socket } = makeProvider();
     socket.open();

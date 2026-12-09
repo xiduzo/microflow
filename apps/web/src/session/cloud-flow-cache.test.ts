@@ -19,6 +19,7 @@ import {
   followLocalCopy,
   provideHandleSets,
   sessionContent,
+  setCloudSignIn,
   type FlowSession,
   type LocalCopySource,
 } from "./flow-session";
@@ -394,5 +395,114 @@ describe("the server stays the authority over the copy", () => {
     expect(await hasCopy("u1")).toBe(true);
     stop();
     cache.destroy();
+  });
+});
+
+describe("a cold load, before the server confirms who is signed in", () => {
+  /** A socket that never opens, counting how many the session tried. */
+  class CountingSocket {
+    static opened = 0;
+    readonly CONNECTING = 0;
+    readonly OPEN = 1;
+    readonly CLOSING = 2;
+    readonly CLOSED = 3;
+    readyState = 0;
+    binaryType = "arraybuffer";
+    onopen: (() => void) | null = null;
+    onmessage: ((event: unknown) => void) | null = null;
+    onclose: ((event?: unknown) => void) | null = null;
+    onerror: ((event?: unknown) => void) | null = null;
+    constructor() {
+      CountingSocket.opened++;
+    }
+    send(): void {}
+    close(): void {
+      this.readyState = 3;
+    }
+  }
+  const realWebSocket = globalThis.WebSocket;
+  beforeEach(() => {
+    CountingSocket.opened = 0;
+    (globalThis as { WebSocket: unknown }).WebSocket = CountingSocket;
+  });
+  afterAll(() => {
+    (globalThis as { WebSocket: unknown }).WebSocket = realWebSocket;
+  });
+
+  /** The session a cold load opens for the user this device remembers. */
+  function openRemembered(userId: string): FlowSession {
+    return createCloudSession({
+      flowId,
+      wsUrl: "ws://127.0.0.1:9",
+      user: { id: userId, name: "Tester" },
+      awaitAccess: true,
+      localCopy: true,
+      awaitSignIn: true,
+    });
+  }
+
+  test("draws the remembered user's copy at once, read-only, and joins no room", async () => {
+    await visitOnce("u1");
+    CountingSocket.opened = 0;
+
+    const session = openRemembered("u1");
+    try {
+      expect(await contentWithin(session, 1000)).toBe(true);
+      expect(session.doc.getNodes().map((n) => n.id)).toEqual(["n1"]);
+      expect(session.status.getSnapshot()).toMatchObject({ kind: "checking-sign-in", readOnly: true });
+      session.doc.addNode(node("written-before-sign-in"));
+      expect(session.doc.getNode("written-before-sign-in")).toBeUndefined();
+      // The browser's sign-in may be someone else's: no socket carries it yet.
+      expect(CountingSocket.opened).toBe(0);
+
+      // The server confirms the user: the room is joined, and access is the
+      // server's to state as on any open.
+      setCloudSignIn(session, "confirmed");
+      expect(CountingSocket.opened).toBe(1);
+      expect(session.status.getSnapshot()).toMatchObject({ kind: "connecting", readOnly: true });
+    } finally {
+      session.destroy();
+    }
+  });
+
+  test("offline, the copy stays on screen read-only, its unsynced edits counted and kept", async () => {
+    // An earlier visit left an edit the room never received.
+    const earlier = open("u1", { initialData: snapshotWith("n1"), role: "editor" });
+    await settle();
+    earlier.doc.addNode(node("made-offline"));
+    await settle();
+    earlier.destroy();
+    await settle();
+    CountingSocket.opened = 0;
+
+    const session = openRemembered("u1");
+    try {
+      expect(await contentWithin(session, 1000)).toBe(true);
+      setCloudSignIn(session, "unreachable");
+      await settle();
+      expect(session.status.getSnapshot()).toMatchObject({
+        kind: "offline-copy",
+        readOnly: true,
+        unsyncedChanges: 1,
+      });
+      expect(session.doc.getNode("made-offline")).toBeDefined();
+      expect(CountingSocket.opened).toBe(0);
+    } finally {
+      session.destroy();
+    }
+    await settle();
+    expect(await hasCopy("u1")).toBe(true);
+  });
+
+  test("once confirmed, a later check result changes nothing", async () => {
+    const session = openRemembered("u1");
+    try {
+      setCloudSignIn(session, "confirmed");
+      setCloudSignIn(session, "unreachable");
+      expect(session.status.getSnapshot().kind).not.toBe("offline-copy");
+      expect(CountingSocket.opened).toBe(1);
+    } finally {
+      session.destroy();
+    }
   });
 });

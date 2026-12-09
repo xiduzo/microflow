@@ -24,9 +24,15 @@ export function isSignedOut(state: AuthState): boolean {
  * returned function takes each state the session is in, and gives the id of
  * the user whose sign-in the server just ended (they signed out, here or in
  * another tab, or the session expired), once; `null` for every other state.
+ *
+ * `signedInBefore` is the user this device remembers as signed in (see
+ * `remembered-user.ts`): a page load whose first answer from the server is
+ * "nobody" ends that user's sign-in too, though this tab never saw it.
  */
-export function createSessionEndTracker(): (state: AuthState) => string | null {
-  let signedIn: string | null = null;
+export function createSessionEndTracker(
+  signedInBefore: string | null = null,
+): (state: AuthState) => string | null {
+  let signedIn: string | null = signedInBefore;
   return (state) => {
     const id = state.data?.user?.id;
     if (id) {

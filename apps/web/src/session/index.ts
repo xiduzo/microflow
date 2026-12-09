@@ -28,7 +28,12 @@ export {
   confirmCloudAccess,
   seedCloudSession,
   purgeLocalCopy,
+  setCloudSignIn,
+  updateCloudUser,
+  cloudSessionUserId,
+  cloudCopyRestored,
 } from "./flow-session";
+export type { CloudSessionUser } from "./flow-session";
 export { purgeCachedFlow, purgeCachedFlowsOf } from "./cloud-flow-cache";
 export { useSessionContent } from "./use-session-content";
 export type { HandleSets } from "./handle-pruning";
@@ -52,6 +57,7 @@ export type {
   FlowSessionStatus,
   SessionStatusKind,
   SessionStatusStore,
+  SignInState,
 } from "./session-status";
 export {
   usePresence,

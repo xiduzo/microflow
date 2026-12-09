@@ -486,3 +486,25 @@ describe("Flow Session Status over SyncProvider", () => {
     provider.destroy();
   });
 });
+
+describe("the sign-in check of a cold load", () => {
+  const make = () =>
+    new SessionStatusMachine(initialSessionStatusState({ readOnly: true, signIn: "checking" }));
+
+  test("is read-only while checking and while the server cannot be reached", () => {
+    const machine = make();
+    expect(machine.getSnapshot()).toMatchObject({ kind: "checking-sign-in", readOnly: true });
+    machine.dispatch({ type: "sign-in", state: "unreachable" });
+    expect(machine.getSnapshot()).toMatchObject({ kind: "offline-copy", readOnly: true });
+  });
+
+  test("once confirmed, the status follows the room and a later check changes nothing", () => {
+    const machine = make();
+    machine.dispatch({ type: "sign-in", state: "confirmed" });
+    machine.dispatch({ type: "access", access: "write" });
+    machine.dispatch({ type: "transport", state: "synced" });
+    expect(machine.getSnapshot()).toMatchObject({ kind: "connected", readOnly: false });
+    machine.dispatch({ type: "sign-in", state: "unreachable" });
+    expect(machine.getSnapshot().kind).toBe("connected");
+  });
+});

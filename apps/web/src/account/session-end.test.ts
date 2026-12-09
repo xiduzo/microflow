@@ -60,3 +60,19 @@ describe("noticing a sign-in that ends", () => {
     expect(ended(noSession)).toBe("u2");
   });
 });
+
+describe("a sign-in that ended while no tab was open", () => {
+  test("the remembered user is reported when the page load's first answer is nobody", () => {
+    const ended = createSessionEndTracker("u1");
+    expect(ended(loading)).toBeNull();
+    expect(ended(noSession)).toBe("u1");
+    expect(ended(noSession)).toBeNull();
+  });
+
+  test("an unreachable server ends nothing, and another user signing in does not end the remembered one", () => {
+    const ended = createSessionEndTracker("u1");
+    expect(ended(unreachable)).toBeNull();
+    expect(ended(signedIn("u2"))).toBeNull();
+    expect(ended(unauthorized)).toBe("u2");
+  });
+});
