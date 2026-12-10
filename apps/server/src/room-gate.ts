@@ -59,3 +59,42 @@ export async function decideRoomAccess(deps: RoomGateDeps): Promise<RoomGateDeci
     }
   }
 }
+
+export type RoomOpenDeps = {
+  /**
+   * Start loading the room ahead of the decision; returns the release (see
+   * `YjsServer.prefetch`). Loading sends the socket nothing.
+   */
+  prefetch(): () => void;
+  /** The gate's decision for this socket (`decideRoomAccess`). */
+  decide(): Promise<RoomGateDecision>;
+  /** Close the socket with the gate's refusal. */
+  refuse(code: number, reason: string): void;
+  /** Join the room as decided. Resolves once joined, or once the join failed and closed the socket. */
+  join(admitted: { userId: string; canWrite: boolean }): Promise<void>;
+};
+
+/**
+ * Open a websocket onto a room: decide access and load the room at the same
+ * time, then join only if admitted.
+ *
+ * The session check, the access check and the room load are each a database
+ * round trip. The two checks depend on each other; the load does not, so it
+ * runs alongside them and a socket opens in two round trips rather than
+ * three. Nothing of the document reaches the socket before access is
+ * confirmed (`join` is what sends it), and the hold on the loaded room is
+ * released either way, so a refused socket leaves no room in memory.
+ */
+export async function openRoomSocket(deps: RoomOpenDeps): Promise<void> {
+  const release = deps.prefetch();
+  try {
+    const decision = await deps.decide();
+    if (!decision.ok) {
+      deps.refuse(decision.code, decision.reason);
+      return;
+    }
+    await deps.join({ userId: decision.userId, canWrite: decision.canWrite });
+  } finally {
+    release();
+  }
+}

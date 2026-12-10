@@ -2,7 +2,7 @@ import { db } from "@microflow/db";
 import { flow } from "@microflow/db/schema/flow";
 import { eq } from "drizzle-orm";
 import { flowPreviewOfState } from "./flow-preview";
-import { mergeDocumentStates, type RoomStore } from "./room-store";
+import { unionOfStates, type RoomStore } from "./room-store";
 
 /**
  * Production `RoomStore`: the Yjs document lives in `flow.ydoc`, and every
@@ -26,13 +26,19 @@ export const drizzleRoomStore: RoomStore = {
    * (an overlapping deploy) can neither be overwritten nor interleave between
    * our read and our write. A deleted flow has no row and the save is a no-op.
    *
-   * The preview is taken from the merged state, in the same statement, so the
-   * two columns never describe different documents, and `previewAt` is set to
-   * this save's `updatedAt` to say so. A state the preview cannot be read from
-   * stores `NULL`, which the next list recomputes; it never stops the document
-   * from being saved.
+   * A room's save usually skips the merge: when the row still holds the
+   * bytes the room last read or wrote (`hint.basis`), nothing else wrote the
+   * document and `state` is written as it is, with the outline the room read
+   * from its live doc (`hint.preview`). Only a row another writer changed is
+   * decoded and merged (see `unionOfStates`).
+   *
+   * The preview always describes the state written in the same statement,
+   * so the two columns never describe different documents, and `previewAt`
+   * is set to this save's `updatedAt` to say so. A state the preview cannot be
+   * read from stores `NULL`, which the next list recomputes; it never stops
+   * the document from being saved.
    */
-  async save(flowId, state) {
+  async save(flowId, state, hint) {
     await db.transaction(async (tx) => {
       const [row] = await tx
         .select({ ydoc: flow.ydoc })
@@ -41,13 +47,13 @@ export const drizzleRoomStore: RoomStore = {
         .for("update");
       if (!row) return;
 
-      const merged = mergeDocumentStates(row.ydoc ? new Uint8Array(row.ydoc) : null, state);
-      const preview = flowPreviewOfState(merged);
+      const union = unionOfStates(row.ydoc ? new Uint8Array(row.ydoc) : null, state, hint);
+      const preview = hint && !union.merged ? hint.preview : flowPreviewOfState(union.state);
       const savedAt = new Date();
       await tx
         .update(flow)
         .set({
-          ydoc: Buffer.from(merged),
+          ydoc: Buffer.from(union.state),
           preview,
           previewAt: preview ? savedAt : null,
           updatedAt: savedAt,

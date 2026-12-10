@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { flowPreviewOfDoc } from "./flow-preview";
 import type { RoomStore } from "./room-store";
 
 /**
@@ -58,6 +59,14 @@ export const systemClock: PersistClock = {
  * Create it *after* the stored state has been applied to the doc, so loading
  * is not mistaken for an edit, and before any migration that should be
  * written back.
+ *
+ * **A save costs the store as little as it can.** Each save hands the store a
+ * `SaveHint`: the bytes this room last read from or wrote to the store
+ * (`basis`) and the outline of the state being saved, read from the live doc
+ * as it is encoded. While nothing else writes the document the store finds
+ * its bytes still equal to `basis` and writes the state as it is, with that
+ * outline, instead of decoding both states to merge them and decoding the
+ * union again for its outline.
  */
 export class RoomPersistence {
   private dirty = false;
@@ -69,18 +78,23 @@ export class RoomPersistence {
   private failures = 0;
   private stopped = false;
   private readonly clock: PersistClock;
+  /** What this room last read from or wrote to the store — see `SaveHint.basis`. */
+  private basis: Uint8Array | null;
 
   constructor(
     private readonly flowId: string,
     private readonly doc: Y.Doc,
     private readonly store: RoomStore,
     private readonly policy: PersistPolicy,
+    /** The state the doc was loaded from, or `null` when nothing was stored. */
+    loaded: Uint8Array | null,
     /** Called after every successful save with its timestamp. */
     private readonly onPersisted: (at: number) => void,
     /** Called after every failed save (a backoff retry is already scheduled). */
     private readonly onFailed: (error: unknown) => void = () => {},
   ) {
     this.clock = policy.clock ?? systemClock;
+    this.basis = loaded;
     doc.on("update", this.onUpdate);
   }
 
@@ -153,12 +167,19 @@ export class RoomPersistence {
     // must leave the room dirty so it is written again.
     this.dirty = false;
     this.firstDirtyAt = null;
+    // The outline is read in the same synchronous step as the encode, so the
+    // two describe one document whatever arrives during the write.
     const state = Y.encodeStateAsUpdate(this.doc);
+    const preview = flowPreviewOfDoc(this.doc);
 
-    const attempt = this.store.save(this.flowId, state).then(
+    const attempt = this.store.save(this.flowId, state, { basis: this.basis, preview }).then(
       () => {
         this.inFlight = null;
         this.failures = 0;
+        // The store now holds `state`, or a merge of it with another writer's
+        // state. Either way the doc contains `state`; if the store holds a
+        // merge, its bytes differ and the next save merges again.
+        this.basis = state;
         if (this.stopped) return;
         if (this.dirty) this.schedule();
         this.onPersisted(this.clock.now());

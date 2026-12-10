@@ -4,7 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { Loader2, Trash2, WaypointsIcon } from "lucide-react";
 
 import { trpc } from "@/lib/trpc";
-import { flowRemovalEdits, invalidateFlowLists } from "@/lib/flow-cache";
+import { flowRemovalEdits, invalidateFlowLists, markDeletedFlowStale } from "@/lib/flow-cache";
 import { applyOptimistic, rollback } from "@/lib/optimistic";
 import { purgeCachedFlow } from "@/session";
 import {
@@ -64,6 +64,8 @@ export function DeleteFlowDialog({ flow, trigger, onSuccess, open: controlledOpe
       onSuccess: (result) => {
         // Nobody on this device keeps a copy of a flow that no longer exists.
         void purgeCachedFlow(result.id);
+        // Its cached `flow.get` and `flow.getMeta` are asked again if it is reopened.
+        markDeletedFlowStale(queryClient, result.id);
         setOpen(false);
         form.reset();
         navigate({ to: "/" });

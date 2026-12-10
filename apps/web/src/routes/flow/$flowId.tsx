@@ -34,7 +34,13 @@ import { useHotkeyEvents } from "@/runtime/use-hotkey-events";
 import { useWarmRuntime } from "@/runtime/use-warm-runtime";
 import { useDebouncer } from "@tanstack/react-pacer";
 import { trpc } from "@/lib/trpc";
-import { flowDetailOptions, markFlowListsStale, revalidateFlowAccess } from "@/lib/flow-cache";
+import {
+  flowDetailOptions,
+  flowMetaOptions,
+  markFlowListsStale,
+  revalidateFlowAccess,
+  syncFlowAccess,
+} from "@/lib/flow-cache";
 import { PREFETCH_META } from "@/lib/query-error-toast";
 import { createFileRoute, Navigate, Outlet } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -270,6 +276,7 @@ function SessionOverToLogin({ flowId }: { flowId: string }) {
     refetchAuthSession();
     return () => {
       queryClient.removeQueries({ queryKey: flowDetailOptions(flowId).queryKey, exact: true });
+      queryClient.removeQueries({ queryKey: flowMetaOptions(queryClient, flowId).queryKey, exact: true });
     };
   }, [queryClient, flowId]);
   return <ToLogin flowId={flowId} />;
@@ -279,13 +286,13 @@ function errorCode(error: unknown): string | undefined {
   return (error as { data?: { code?: string } } | null)?.data?.code;
 }
 
-/** `flow.get` answered that this user may not open the flow, or that it is gone. */
+/** `flow.get` or `flow.getMeta` answered that this user may not open the flow, or that it is gone. */
 function isRefusal(error: unknown): boolean {
   const code = errorCode(error);
   return code === "FORBIDDEN" || code === "NOT_FOUND";
 }
 
-/** `flow.get` answered that nobody is signed in: the session this tab holds is over. */
+/** `flow.get` or `flow.getMeta` answered that nobody is signed in: the session this tab holds is over. */
 function isUnauthorized(error: unknown): boolean {
   return errorCode(error) === "UNAUTHORIZED";
 }
@@ -305,16 +312,36 @@ function CloudFlow({
   // behalf: the browser's sign-in may be someone else's.
   const confirmed = signIn === "confirmed";
 
-  const { data: flow, error } = useQuery({ ...flowDetailOptions(flowId), enabled: confirmed });
-
   const queryClient = useQueryClient();
+  const {
+    data: flow,
+    error: detailError,
+    dataUpdatedAt: detailAt,
+  } = useQuery({ ...flowDetailOptions(flowId), enabled: confirmed });
+  // Read from the cache only: `revalidateFlowAccess` and the settings page
+  // ask `flow.getMeta`. A newer role it brings is carried into `flow.get`
+  // (`syncFlowAccess`); a refusal newer than `flow.get`'s answer is the error.
+  const {
+    dataUpdatedAt: accessCheckedAt,
+    error: accessError,
+    errorUpdatedAt: accessErrorAt,
+  } = useQuery({
+    ...flowMetaOptions(queryClient, flowId),
+    placeholderData: undefined,
+    enabled: false,
+  });
+  const error = detailError ?? (accessErrorAt > detailAt ? accessError : null);
+
   // An answer from a while ago (a preload, an earlier visit) may carry a role
   // the user no longer has, or a flow that is gone. Asked once more as the
-  // flow opens; the answer changes the role or refuses, and never the
-  // document of a connected session (`seedCloudSession`).
+  // flow opens, metadata only; the answer changes the role or refuses, and
+  // never the document of a connected session (`seedCloudSession`).
   useEffect(() => {
     if (confirmed) revalidateFlowAccess(queryClient, flowId);
   }, [queryClient, flowId, confirmed]);
+  useEffect(() => {
+    if (accessCheckedAt > 0) syncFlowAccess(queryClient, flowId);
+  }, [queryClient, flowId, accessCheckedAt]);
 
   useEffect(() => {
     setActiveFlowId(flowId);

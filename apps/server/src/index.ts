@@ -17,7 +17,7 @@ import { createBunWebSocket } from "hono/bun";
 import type { WSContext } from "hono/ws";
 import { compressJson } from "./compression";
 import { redactSecrets } from "./log-redaction";
-import { decideRoomAccess } from "./room-gate";
+import { decideRoomAccess, openRoomSocket } from "./room-gate";
 import { installShutdownHook, type Drain } from "./shutdown";
 
 const { upgradeWebSocket, websocket } = createBunWebSocket();
@@ -115,29 +115,36 @@ app.get(
           headers.set("authorization", `Bearer ${token}`);
         }
 
-        const decision = await decideRoomAccess({
-          // Uncached: the socket outlives the request, so it is opened on what
-          // the database says now, not on a session cookie up to five minutes old.
-          getSession: () => auth.api.getSession({ headers, query: { disableCookieCache: true } }),
-          requireAccess: (userId) => requireFlowAccess(flowId, userId, "viewer"),
-          classifyDenial: (error) => (error instanceof FlowAccessDenied ? error.kind : null),
+        // Only a request that carries a credential is worth a room load
+        // before the check; one without is refused by the session check.
+        const credentialed = headers.has("authorization") || headers.has("cookie");
+
+        await openRoomSocket({
+          prefetch: () => (credentialed ? yjsServer.prefetch(flowId) : () => {}),
+          decide: () =>
+            decideRoomAccess({
+              // Uncached: the socket outlives the request, so it is opened on what
+              // the database says now, not on a session cookie up to five minutes old.
+              getSession: () =>
+                auth.api.getSession({ headers, query: { disableCookieCache: true } }),
+              requireAccess: (userId) => requireFlowAccess(flowId, userId, "viewer"),
+              classifyDenial: (error) => (error instanceof FlowAccessDenied ? error.kind : null),
+            }),
+          refuse: (code, reason) => ws.close(code, reason),
+          join: async ({ userId, canWrite }) => {
+            // Attach flowId, userId and the access decision to the websocket
+            const data = ws.raw as unknown as {
+              flowId: string;
+              userId: string;
+              canWrite: boolean;
+            };
+            data.flowId = flowId;
+            data.userId = userId;
+            data.canWrite = canWrite;
+
+            await handler.onOpen(event, ws as any);
+          },
         });
-        if (!decision.ok) {
-          ws.close(decision.code, decision.reason);
-          return;
-        }
-
-        // Attach flowId, userId and the access decision to the websocket
-        const data = ws.raw as unknown as {
-          flowId: string;
-          userId: string;
-          canWrite: boolean;
-        };
-        data.flowId = flowId;
-        data.userId = decision.userId;
-        data.canWrite = decision.canWrite;
-
-        handler.onOpen(event, ws as any);
       },
       onMessage: (event: MessageEvent, ws: WSContext) => {
         handler.onMessage(event, ws as any);

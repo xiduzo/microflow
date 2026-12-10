@@ -82,6 +82,36 @@ describe("reading a flow", () => {
     await expect(as(OWNER).flow.get({ id: "no-such-flow" })).rejects.toThrow("Flow not found");
   });
 
+  test("getMeta answers each role like get, without the document", async () => {
+    const metas = await Promise.all(
+      [OWNER, EDITOR, VIEWER].map((userId) => as(userId).flow.getMeta({ id: flowId })),
+    );
+
+    expect(metas.map((f) => [f.role, f.isOwner])).toEqual([
+      ["owner", true],
+      ["editor", false],
+      ["viewer", false],
+    ]);
+    expect(metas.every((f) => !("ydocBase64" in f))).toBe(true);
+    expect(metas[2]!).toMatchObject({ id: flowId, name: "Blinky", publishedAt: null });
+    expect(metas[2]!.owner.id).toBe(OWNER);
+    expect(metas[2]!.collaborators.map((c) => `${c.user.id}:${c.role}`).sort()).toEqual([
+      `${EDITOR}:editor`,
+      `${VIEWER}:viewer`,
+    ]);
+  });
+
+  test("getMeta refuses whom get refuses, and follows a role change at once", async () => {
+    await expect(as(STRANGER).flow.getMeta({ id: flowId })).rejects.toThrow("Access denied");
+    await expect(as(OWNER).flow.getMeta({ id: "no-such-flow" })).rejects.toThrow("Flow not found");
+    await expect(as(null).flow.getMeta({ id: flowId })).rejects.toThrow("Authentication required");
+
+    await as(OWNER).flow.updateCollaboratorRole({ flowId, userId: VIEWER, role: "editor" });
+    expect((await as(VIEWER).flow.getMeta({ id: flowId })).role).toBe("editor");
+    await as(OWNER).flow.removeCollaborator({ flowId, userId: VIEWER });
+    await expect(as(VIEWER).flow.getMeta({ id: flowId })).rejects.toThrow("Access denied");
+  });
+
   test("each user's list holds what they own and what is shared with them", async () => {
     const owner = await as(OWNER).flow.list();
     const viewer = await as(VIEWER).flow.list();
@@ -318,6 +348,7 @@ describe("without a session", () => {
     for (const call of [
       () => anonymous.flow.list(),
       () => anonymous.flow.get({ id: flowId }),
+      () => anonymous.flow.getMeta({ id: flowId }),
       () => anonymous.flow.create({ name: "Nope" }),
       () => anonymous.flow.delete({ id: flowId }),
       () => anonymous.community.bookmarks({}),
@@ -354,6 +385,9 @@ describe("a refusal on the wire", () => {
         "Access denied",
       ],
       [() => owner.flow.get({ id: "no-such-flow" }), "NOT_FOUND", "Flow not found"],
+      // The layout tells a refusal from any other failure by these codes.
+      [() => as(STRANGER).flow.getMeta({ id: flowId }), "FORBIDDEN", "Access denied"],
+      [() => owner.flow.getMeta({ id: "no-such-flow" }), "NOT_FOUND", "Flow not found"],
       [() => as(null).community.get({ id: flowId }), "NOT_FOUND", "Flow not found"],
       [() => as(VIEWER).community.fork({ id: flowId }), "NOT_FOUND", "Flow not found"],
       [() => as(null).community.byAuthor({ userId: "nobody" }), "NOT_FOUND", "User not found"],
