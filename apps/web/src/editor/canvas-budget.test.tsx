@@ -12,6 +12,7 @@
  *   edges would keep pointing at where a handle used to be;
  * - one canvas render is one React Flow store write;
  * - a large selection does not mount a settings panel per node;
+ * - an unselected node builds no Leva store;
  * - a Monitor that receives nothing schedules nothing.
  */
 
@@ -43,7 +44,7 @@ import {
 } from "@/session";
 import { NODE_TYPES } from "@/nodes/node-types.generated";
 import { NODE_CATALOG } from "@/nodes/catalog.generated";
-import { MAX_SETTINGS_PANELS } from "@/nodes/_base/_base";
+import { MAX_SETTINGS_PANELS, liveLevaStores } from "@/nodes/_base/_base";
 import { nodeDataStore } from "@/nodes/live/node-data";
 import { EDGE_TYPES } from "./edges/edges.constants";
 import { SettingsPanel } from "./panels/settings-panel";
@@ -528,6 +529,79 @@ describe("settings panel budget", () => {
     select(store, 2, total);
     expect(panels()).toBe(2 * perNode);
     expect(overflow()).toBeNull();
+  });
+});
+
+describe("Leva store budget", () => {
+  /** Let the lazily loaded settings panel resolve and mount. */
+  async function loadPanels(): Promise<void> {
+    for (let i = 0; i < 5; i++) await settle();
+    frame();
+  }
+
+  test("mounting a flow of unselected nodes creates no Leva store", async () => {
+    const total = 120;
+    const { store } = await mount(flow(total), (expose) => (
+      <Flow nodeTypes={NODE_TYPES} expose={expose}>
+        <SettingsPanel />
+      </Flow>
+    ));
+    await loadPanels();
+
+    // A Leva store per node was ~0.13 ms of mount each, for a panel nobody
+    // could see. Only a selected node's panel builds one.
+    expect(liveLevaStores()).toBe(0);
+
+    act(() => {
+      store.getState().triggerNodeChanges([{ id: "n0", type: "select", selected: true }]);
+    });
+    await loadPanels();
+    expect(liveLevaStores()).toBe(1);
+
+    act(() => {
+      store.getState().triggerNodeChanges([{ id: "n0", type: "select", selected: false }]);
+    });
+    await loadPanels();
+    expect(liveLevaStores()).toBe(0);
+  });
+
+  test("opening a node's settings writes nothing; a doc edit reaches the open panel", async () => {
+    const total = 3;
+    const { store, session } = await mount(
+      flow(total),
+      (expose) => (
+        <Flow nodeTypes={NODE_TYPES} expose={expose}>
+          <SettingsPanel />
+        </Flow>
+      ),
+      { editable: true },
+    );
+    await loadPanels();
+    let writes = 0;
+    const unsubscribe = session!.doc.onAnyChange(() => {
+      writes += 1;
+    });
+
+    act(() => {
+      store.getState().triggerNodeChanges([{ id: "n0", type: "select", selected: true }]);
+    });
+    await loadPanels();
+    frame();
+    expect(liveLevaStores()).toBe(1);
+    expect(writes).toBe(0);
+
+    // A remote edit (or undo) while the panel is open replays into its
+    // controls, and the replay is not written back.
+    act(() => {
+      session!.doc.updateNodeData("n0", { period: 4321 });
+    });
+    await loadPanels();
+    frame();
+    unsubscribe();
+    expect(writes).toBe(1);
+    const panel = document.querySelector('[data-node-settings="n0"]')!;
+    const values = [...panel.querySelectorAll("input")].map((input) => input.value);
+    expect(values).toContain("4321");
   });
 });
 

@@ -1,4 +1,4 @@
-import { button, folder } from "leva";
+import { button, folder } from "../_base/controls";
 import { NodeHandles } from "../_base/node-handles";
 import {
   NodeContainer,

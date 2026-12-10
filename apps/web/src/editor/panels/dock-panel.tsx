@@ -21,7 +21,6 @@ import { cn } from "@/ui/utils";
 import { useActiveFlowStore } from "@/flows/active-flow";
 import { useNavigate } from "@tanstack/react-router";
 import { useFlowImportExport } from "@/flows/use-flow-import-export";
-import { applyAutoLayout } from "@/editor/auto-layout";
 
 // Takes no props, so memoised it renders on its own state only — not on every
 // canvas render, which a drag causes once per frame.
@@ -67,10 +66,13 @@ export const DockPanel = memo(function DockPanel() {
   };
 
   // One undo step, then frame the result — a layout you cannot see is
-  // indistinguishable from nothing having happened.
+  // indistinguishable from nothing having happened. The layout engine (dagre)
+  // is fetched on first use, not with the editor.
   const handleAutoLayout = () => {
-    applyAutoLayout(doc);
-    fitView({ duration: 250, padding: 0.25 });
+    void import("@/editor/auto-layout").then(({ applyAutoLayout }) => {
+      applyAutoLayout(doc);
+      fitView({ duration: 250, padding: 0.25 });
+    });
   };
 
   const handleSettings = () => {

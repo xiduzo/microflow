@@ -11,7 +11,7 @@ import { useNodeData } from "../_base/_base";
 import { type Data, dataSchema } from "./stepper.schema";
 import { pinsToOptions } from "@/board/pin-label";
 import { MODES, usePins } from "@/board/board-store";
-import { folder } from "leva";
+import { folder } from "../_base/controls";
 
 export function Stepper(props: Props) {
   return (

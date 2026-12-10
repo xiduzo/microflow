@@ -1,4 +1,4 @@
-import { folder } from "leva";
+import { folder } from "../_base/controls";
 import { NodeContainer, useNodeControls, useNodeData, type BaseNode } from "../_base/_base";
 import { NodeHandles } from "../_base/node-handles";
 import { useNodeValue } from "@/nodes/live/node-data";
