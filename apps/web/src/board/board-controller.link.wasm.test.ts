@@ -7,7 +7,7 @@
 //
 // Needs the generated module: `bun run build:wasm:firmata`.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { BringUpMachine, initSync } from "./generated/microflow_firmata_wasm.js";
 import {
@@ -37,6 +37,10 @@ import type { BringUpAction } from "./wasm";
 initSync({
   module: readFileSync(new URL("./generated/microflow_firmata_wasm_bg.wasm", import.meta.url)),
 });
+
+// A test that runs a whole flash on the fake clock takes 2.5-5 s of wall time on
+// a CI runner, against bun's 5 s default.
+setDefaultTimeout(20_000);
 
 type FakeReactor = ReactorHandle & {
   connection: BoardConnection | null;
