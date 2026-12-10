@@ -14,6 +14,10 @@
 // node's audio files); with no document attached the host keeps working on
 // what it has.
 //
+// The actor's events arrive on one `tauri::ipc::Channel` the host attaches on
+// start (`runtime_events_attach`, `src-tauri/src/runtime/webview_events.rs`),
+// as `{ event, payload }` messages in the order the actor sent them.
+//
 // Every platform touch is an injected dependency, so the host unit-tests with
 // a fake event bus and no Tauri, React or store (`desktop-runtime-host.test.ts`).
 // The production wiring is `use-desktop-runtime-host.ts`.
@@ -43,9 +47,49 @@ export type HostAudio = {
   dispose(): void;
 };
 
+/** One message on the runtime event channel (`webview_events::Message`). */
+export type RuntimeEventMessage =
+  | { event: "component-events"; payload: ComponentEvent[] }
+  | { event: "node-diagnostic"; payload: NodeDiagnostic }
+  | { event: "audio-request"; payload: CloudRequest }
+  | { event: "llm-request"; payload: CloudRequest }
+  | { event: "runtime-crashed"; payload: RuntimeCrash };
+
+/** Receive the actor's events, in order; resolves to the unsubscribe. */
+export type SubscribeRuntimeEvents = (onMessage: (message: RuntimeEventMessage) => void) => Promise<() => void>;
+
+/** The part of `@tauri-apps/api/core`'s `Channel` the adapter uses. */
+export type RuntimeEventChannel = { readonly id: number; onmessage: (message: RuntimeEventMessage) => void };
+
+/**
+ * The production {@link SubscribeRuntimeEvents}: a channel attached with
+ * `runtime_events_attach`. The unsubscribe silences the channel at once and
+ * detaches it by id, so a detach that lands after a successor attached leaves
+ * the successor's channel in place.
+ */
+export function subscribeOverChannel(
+  invoke: DesktopRuntimeHostDeps["invoke"],
+  createChannel: () => RuntimeEventChannel,
+): SubscribeRuntimeEvents {
+  return async (onMessage) => {
+    const channel = createChannel();
+    let live = true;
+    channel.onmessage = (message) => {
+      if (live) onMessage(message);
+    };
+    await invoke("runtime_events_attach", { channel });
+    return () => {
+      live = false;
+      invoke("runtime_events_detach", { id: channel.id }).catch((error: unknown) =>
+        console.error("[desktop-runtime-host] runtime_events_detach failed:", error),
+      );
+    };
+  };
+}
+
 export type DesktopRuntimeHostDeps = {
-  /** Subscribe to a Tauri event; resolves to the unsubscribe. */
-  listen: <T>(event: string, handler: (payload: T) => void) => Promise<() => void>;
+  /** Receive the actor's events (`subscribeOverChannel` in the app). */
+  subscribe: SubscribeRuntimeEvents;
   /** Invoke a Tauri command. */
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
   /** Apply one component event to the UI (`applyComponentEvent`). */
@@ -88,7 +132,7 @@ export function claimHost(scope: HostScope, create: () => DesktopRuntimeHost): D
 
 export class DesktopRuntimeHost {
   private started = false;
-  private unlistens: Array<Promise<() => void>> = [];
+  private unsubscribe: Promise<() => void> | null = null;
   private doc: HostDocument | null = null;
   private edges: ReadonlyArray<EdgeLike> = [];
   private llm: LlmPerformer | null = null;
@@ -119,30 +163,40 @@ export class DesktopRuntimeHost {
       (nodeId) => deps.dispatchPort(nodeId, "stop", false),
     );
 
-    this.on<ComponentEvent>("component-event", (event) => deps.ingest(event, this.edges));
-    this.on<ComponentEvent[]>("component-events", (events) => {
-      for (const event of events) deps.ingest(event, this.edges);
-    });
-    this.on<NodeDiagnostic>("node-diagnostic", deps.applyDiagnostic);
-    this.on<CloudRequest>("audio-request", (request) => {
-      if (request.kind === "audioPlay") {
-        this.audio?.play(request.source, request.track, request.volume, request.loop);
-      } else if (request.kind === "audioStop") {
-        this.audio?.stop(request.source);
-      }
-    });
-    this.on<CloudRequest>("llm-request", (request) => {
-      if (request.kind === "llmGenerate") void this.llm?.perform(request);
-    });
     const restart = async () => {
       await deps.invoke("runtime_restart");
     };
-    this.on<RuntimeCrash>("runtime-crashed", (crash) => {
-      // The badges belong to the runtime that panicked; a respawned one
-      // re-reports what is still true as it re-applies the flow.
-      deps.clearDiagnostics();
-      deps.onCrash(crash, restart, false);
+    this.unsubscribe = deps.subscribe((message) => {
+      switch (message.event) {
+        case "component-events":
+          for (const event of message.payload) deps.ingest(event, this.edges);
+          break;
+        case "node-diagnostic":
+          deps.applyDiagnostic(message.payload);
+          break;
+        case "audio-request": {
+          const request = message.payload;
+          if (request.kind === "audioPlay") {
+            this.audio?.play(request.source, request.track, request.volume, request.loop);
+          } else if (request.kind === "audioStop") {
+            this.audio?.stop(request.source);
+          }
+          break;
+        }
+        case "llm-request":
+          if (message.payload.kind === "llmGenerate") void this.llm?.perform(message.payload);
+          break;
+        case "runtime-crashed":
+          // The badges belong to the runtime that panicked; a respawned one
+          // re-reports what is still true as it re-applies the flow.
+          deps.clearDiagnostics();
+          deps.onCrash(message.payload, restart, false);
+          break;
+      }
     });
+    this.unsubscribe.catch((error: unknown) =>
+      console.error("[desktop-runtime-host] runtime_events_attach failed:", error),
+    );
 
     // A halt outlives the webview: a reload, or a dismissed error, must not
     // leave a halted runtime with nothing on screen. Show it again rather
@@ -171,10 +225,8 @@ export class DesktopRuntimeHost {
   stop(): void {
     if (!this.started) return;
     this.started = false;
-    for (const unlisten of this.unlistens) {
-      unlisten.then((fn) => fn()).catch((error: unknown) => console.error(error));
-    }
-    this.unlistens = [];
+    this.unsubscribe?.then((fn) => fn()).catch(() => {});
+    this.unsubscribe = null;
     this.llm?.dispose();
     this.audio?.dispose();
     this.llm = null;
@@ -208,9 +260,5 @@ export class DesktopRuntimeHost {
       this.doc = null;
       this.edges = [];
     };
-  }
-
-  private on<T>(event: string, handler: (payload: T) => void): void {
-    this.unlistens.push(this.deps.listen<T>(event, handler));
   }
 }

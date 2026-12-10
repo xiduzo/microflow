@@ -19,6 +19,8 @@
 
 import type { DesiredSub } from "@/lib/bindings/DesiredSub";
 import type { Effects } from "@/lib/bindings/Effects";
+import type { FlowSync } from "@/lib/bindings/FlowSync";
+import type { FlowSyncReply } from "@/lib/bindings/FlowSyncReply";
 import type { FlowUpdate } from "@/lib/bindings/FlowUpdate";
 
 /**
@@ -29,6 +31,7 @@ import type { FlowUpdate } from "@/lib/bindings/FlowUpdate";
 export interface FlowRuntimeCalls {
   setPins(pinsJson: string): void;
   updateFlow(json: string, nowMs: number): string;
+  syncFlow(json: string, nowMs: number): string;
   feedBytes(bytes: Uint8Array, nowMs: number): string;
   wake(nodeId: string, method: string, nowMs: number): string;
   dispatch(id: string, method: string, valueJson: string, nowMs: number): string;
@@ -122,6 +125,14 @@ export class RuntimeBridge {
     return this.effectsTurn("updateFlow", null, (rt) =>
       rt.updateFlow(JSON.stringify(flow), nowMs),
     );
+  }
+
+  /** Apply one flow sync — a snapshot or a delta (ADR-0005). The reply is
+   *  the turn's effects, or `resync` for a delta on another version. */
+  syncFlow(sync: FlowSync, nowMs: number): FlowSyncReply | undefined {
+    const reply = this.call("syncFlow", null, (rt) => rt.syncFlow(JSON.stringify(sync), nowMs));
+    if (reply === undefined) return undefined;
+    return this.decode<FlowSyncReply>("syncFlow", null, reply);
   }
 
   /** Feed raw inbound serial bytes. */

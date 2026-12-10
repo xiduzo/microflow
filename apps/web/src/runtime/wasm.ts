@@ -14,6 +14,7 @@
 
 import init, {
   FlowRuntime,
+  installFunctionEngine,
   figmaAnnounceActions as figmaAnnounceActionsRaw,
 } from "./generated/microflow_runtime_wasm.js";
 // `?url` asks Vite to emit the wasm as a hashed asset and hand us its URL.
@@ -49,6 +50,11 @@ export function figmaAnnounceActions(
     figmaAnnounceActionsRaw(JSON.stringify(prev), JSON.stringify(next)),
   ) as FigmaPublish[];
 }
+
+/** Run every Function node the runtime builds from now on in `engine`: the
+ *  JS engine module (./function-engine.ts, ADR-0059). Requires the wasm module
+ *  to be initialised (`ensureRuntimeReady`). */
+export { installFunctionEngine };
 
 /** One emitted component event. */
 export type { ComponentEvent } from "@/lib/bindings/ComponentEvent";

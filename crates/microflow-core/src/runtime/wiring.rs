@@ -73,6 +73,10 @@ pub struct BoardWiring {
     pub i2c_read_delay_us: Option<u32>,
     /// The read this component polls, if any.
     pub i2c_poll: Option<I2cPoll>,
+    /// The fastest I2C bus clock (kHz) this component's device takes, if it
+    /// is on the bus and known. The bus runs at 400 kHz only when every node
+    /// with an I2C listener says it takes 400 (and the firmware can set it).
+    pub i2c_clock_khz: Option<u16>,
 }
 
 /// Async, broker-dependent subscription a component requests against an MQTT

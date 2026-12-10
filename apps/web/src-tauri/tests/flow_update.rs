@@ -23,6 +23,7 @@ use app_lib::runtime::commands::{FlowUpdates, FrontendBrokerConfig};
 use app_lib::runtime::host::{ActorMsg, HostEvents};
 use app_lib::runtime::services::MqttBrokers;
 use microflow_core::flow::{FlowNode, FlowUpdate, Position};
+use microflow_core::flow_sync::FlowSync;
 use microflow_core::runtime::FlowRuntime;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -86,7 +87,11 @@ impl Rig {
             let mut flow_runtime = FlowRuntime::new();
             while let Some(message) = inbox.blocking_recv() {
                 match message {
-                    ActorMsg::FlowUpdate { flow, reply } => {
+                    ActorMsg::FlowUpdate { sync, reply } => {
+                        let FlowSync::Snapshot { flow, .. } = sync else {
+                            let _ = reply.send(Err("these tests send whole flows".to_string()));
+                            continue;
+                        };
                         // A flow the runtime does not take, for the tests of
                         // what a failed update answers.
                         if flow.nodes.iter().any(|node| node.id == REFUSED) {
@@ -112,7 +117,8 @@ impl Rig {
     /// giving the ones that are not connected `grace`. It has to resolve: an
     /// update that waits for something it was not to wait for fails the test.
     async fn update(&self, flow: FlowUpdate, brokers: &[FrontendBrokerConfig], grace: Duration) -> Result<(), String> {
-        tokio::time::timeout(PATIENCE, self.updates.update(flow, brokers, grace))
+        let sync = FlowSync::Snapshot { version: 0, flow };
+        tokio::time::timeout(PATIENCE, self.updates.update(sync, brokers, grace))
             .await
             .expect("the flow update resolved")
     }

@@ -1,4 +1,5 @@
-import type { FlowUpdate as CoreFlowUpdate } from "@/lib/bindings/FlowUpdate";
+import type { FlowUpdate } from "@/lib/bindings/FlowUpdate";
+import { FlowMirror, type FlowSync } from "./flow-sync";
 
 export type DispatchedBroker = {
   id: string;
@@ -16,21 +17,23 @@ export type DispatchedProvider = {
 };
 
 /**
- * Payload sent to either runtime host. `nodes`/`edges` are the core
- * `microflow_core::flow::FlowUpdate` shape (ts-rs binding) — normalised once in
- * `buildFlowUpdate`, so neither sender re-maps the flow. `brokers`/`providers`
- * are desktop-only infra config; the browser resolves cloud config live from
- * its stores (`CloudDeps`).
+ * Payload sent to either runtime host: one `FlowSync` (a snapshot, or a delta
+ * on the version the runtime holds — ADR-0005) plus, for the desktop, the
+ * brokers the flow needs and the LLM providers. The browser resolves cloud
+ * config live from its stores (`CloudDeps`), so only the sync crosses there.
  */
-export type FlowUpdate = CoreFlowUpdate & {
+export type FlowDispatch = {
+  sync: FlowSync;
   brokers: DispatchedBroker[];
   providers: DispatchedProvider[];
 };
 
-export type SendResult = { ok: true } | { ok: false; error: string };
+/** A send's outcome. `resync`: the runtime refused a delta built on another
+ *  version, and wants the whole flow. */
+export type SendResult = { ok: true } | { ok: false; error: string; resync?: boolean };
 
 /**
- * Transport abstraction for `FlowUpdate` payloads.
+ * Transport abstraction for `FlowDispatch` payloads.
  *
  * Production: `TauriFlowUpdateSender` (lives in its own file so tests can
  * import `RecordingFlowUpdateSender` without pulling Tauri / env into the
@@ -39,22 +42,33 @@ export type SendResult = { ok: true } | { ok: false; error: string };
  * production-vs-recording discipline from ADR-0025.
  */
 export interface FlowUpdateSender {
-  send(update: FlowUpdate): Promise<SendResult>;
+  send(dispatch: FlowDispatch): Promise<SendResult>;
 }
 
+/** One recorded send: what crossed, and the flow the runtime holds after it. */
+export type RecordedDispatch = FlowDispatch & Pick<FlowUpdate, "nodes" | "edges">;
+
+/**
+ * A sender that plays the runtime: it keeps the flow the syncs describe, and
+ * refuses a delta built on another version as a runtime does.
+ */
 export class RecordingFlowUpdateSender implements FlowUpdateSender {
-  readonly sent: FlowUpdate[] = [];
+  readonly sent: RecordedDispatch[] = [];
+  readonly runtime = new FlowMirror();
   private scriptedErrors: string[] = [];
 
-  /** Push a scripted error onto the queue; the next `send(...)` will fail. */
+  /** Push a scripted error onto the queue; the next `send(...)` will fail
+   *  without reaching the runtime. */
   scriptError(message: string): void {
     this.scriptedErrors.push(message);
   }
 
-  async send(update: FlowUpdate): Promise<SendResult> {
-    this.sent.push(update);
+  async send(dispatch: FlowDispatch): Promise<SendResult> {
     const error = this.scriptedErrors.shift();
-    if (error) return { ok: false, error };
+    const applied = error === undefined ? this.runtime.apply(dispatch.sync) : null;
+    this.sent.push({ ...dispatch, ...this.runtime.toUpdate() });
+    if (error !== undefined) return { ok: false, error };
+    if (applied && !applied.ok) return { ok: false, error: applied.error, resync: true };
     return { ok: true };
   }
 }

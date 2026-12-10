@@ -55,9 +55,10 @@ compose into a `buildFlowUpdate` function.
 │  gatherBrokers(brokerIds, allBrokers) → DispatchedBroker[] │
 │  gatherProviders(allProviders) → DispatchedProvider[]      │
 │  buildFlowUpdate(doc, snapshot, registry) → FlowUpdate     │
+│  FlowSyncBuilder.build(...) → { sync: FlowSync | null }    │
 └────────────────────────────────────────────────────────────┘
 ┌─ FlowUpdateSender (transport seam) ───────────────────────┐
-│  interface FlowUpdateSender { send(update) → Promise }     │
+│  interface FlowUpdateSender { send(dispatch) → Promise }   │
 │  class TauriFlowUpdateSender (production, wraps IPC)       │
 │  class RecordingFlowUpdateSender (test, captures + scripts)│
 └────────────────────────────────────────────────────────────┘
@@ -72,7 +73,7 @@ compose into a `buildFlowUpdate` function.
 │      - subscribes to session.doc.onAnyChange               │
 │      - fires one immediate dispatch on construction        │
 │  private requestDispatch() → scheduler.schedule(...)       │
-│  async dispatchNow() → buildFlowUpdate + sender.send       │
+│  async dispatchNow() → snapshot + sender.send              │
 │  destroy() → unobserve + scheduler.cancel; idempotent      │
 └────────────────────────────────────────────────────────────┘
 ┌─ React adapter (thin) ────────────────────────────────────┐
@@ -82,7 +83,7 @@ compose into a `buildFlowUpdate` function.
 └────────────────────────────────────────────────────────────┘
 ```
 
-Six sub-decisions:
+Seven sub-decisions:
 
 - **D1 — Class with injected dependencies, not closures over module
   imports.** Matches the
@@ -95,8 +96,10 @@ Six sub-decisions:
 
 - **D2 — `FlowUpdateSender` interface, with production + recording
   adapters from day one.** `TauriFlowUpdateSender` wraps the IPC
-  call; `RecordingFlowUpdateSender` captures every dispatched
-  `FlowUpdate` and accepts scripted errors via `scriptError(msg)`.
+  call; `WasmFlowUpdateSender` hands the sync to the browser runtime;
+  `RecordingFlowUpdateSender` captures every `FlowDispatch`, applies it
+  to a `FlowMirror` (so a test reads the whole flow the runtime holds)
+  and accepts scripted errors via `scriptError(msg)`.
   Mirrors `RemoteSyncAdapter` / `RecordingSyncAdapter` from
   [ADR-0025](0025-per-capability-service-traits.md). Production and
   test paths are split across two files (`flow-update-sender.ts`,
@@ -110,8 +113,8 @@ Six sub-decisions:
   which opens the next window. A discrete edit reaches the runtime at
   once; typing or a slider drag sends at most one update per 100 ms,
   and the final value always lands. Edits that change nothing the
-  runtime reads (a node move or selection) are skipped by the
-  dispatcher's key check, not by the scheduler. The same scheduler
+  runtime reads (a node move or selection) build an empty sync and
+  send nothing (D7), not by the scheduler. The same scheduler
   serves the browser (wasm) runtime and the desktop host: both sit
   behind `FlowUpdateSender`. `ManualDispatchScheduler` exposes a
   `.flush()` method for tests so they can drive dispatch timing
@@ -150,6 +153,61 @@ Six sub-decisions:
   the helpers tells you *what* each step does. The current
   implementation had all four jobs inlined in one debounced
   async callback.
+
+- <a id="flow-sync-snapshot-then-deltas"></a>**D7 — Flow sync: a
+  snapshot, then deltas.** What crosses to the runtime is a `FlowSync`
+  (`crates/microflow-core/src/flow_sync.rs`, ts-rs bound), tagged `kind`:
+
+  ```text
+  { kind: "snapshot", version, flow: { nodes, edges } }
+  { kind: "delta", base, version, nodes, removedNodes, edges, removedEdges }
+  ```
+
+  A delta carries each added or changed node whole (by `id`) and each
+  added or changed edge whole (by its key: the edge `id`, or
+  `source/sourceHandle/target/targetHandle` when it has none), plus the
+  ids and keys that went. A changed item keeps its place in the order;
+  a new one goes last; a snapshot sets the order. Edge order is fan-out
+  order, so a flow reached by deltas routes exactly as the same flow
+  sent whole.
+
+  `FlowSyncBuilder` keeps what it last sent: per node, the projection
+  (`type`, host-adapter-patched `data`) keyed by the node's object
+  identity in `FlowDocument` and by the host state the adapters read, so
+  only a node the edit touched is projected and compared. A move or a
+  selection changes neither, and builds no sync. Host state an adapter
+  patches in (the Figma Bridge ID) changes the host key and re-sends the
+  nodes it patches. Brokers and providers travel beside every sync
+  (D4); a change to them alone sends an empty delta.
+
+  **Versions and resync.** Each sync is one version past the last; a
+  delta names its `base`. `FlowModel` in core holds the flow and its
+  version, and applies a delta only on that base. A delta on another
+  base changes nothing and is refused with an error that starts with
+  `RESYNC_PREFIX` (`"flow version mismatch"`); the browser runtime
+  answers `syncFlow` with `{ kind: "resync" }` in place of the effects.
+  A snapshot is never refused. The editor sends a snapshot:
+
+  - on its first dispatch, and on `dispatchNow()`;
+  - after any failed send (a dead actor, a refused flow, a fault), as
+    the runtime may not hold what the failed send carried;
+  - after a `resync` answer, at once and on the current doc.
+
+  The runtime side keeps the flow too. The desktop actor holds a
+  `FlowModel` and starts a rebuilt runtime (board connect, respawn after
+  a panic) on `to_snapshot()` at the same version, so the next delta
+  still applies. The browser `BoardController` holds a `FlowMirror` and
+  starts each reactor it attaches on its snapshot.
+
+  **Core applies a delta in O(changed).** `FlowModel::apply` returns
+  the `FlowChange` (nodes upserted or removed, edges in and out);
+  `FlowRuntime::sync_flow` builds, reconfigures
+  ([ADR-0052](0052-a-changed-node-may-take-its-settings-in-place.md)) or
+  removes only those nodes, updates the router edge by edge, judges pins
+  again only for nodes whose node or incoming edges changed, and plans
+  the board again only when a touched node's wiring changed. Both hosts
+  run this one path. `FlowRuntime::update_flow` (a whole flow) is a
+  snapshot one version on.
 
 ## Consequences
 
@@ -206,10 +264,19 @@ Six sub-decisions:
   still the call from
   [`routes/flow/$flowId.tsx`](../../apps/web/src/routes/flow/$flowId.tsx).
   The hook's internals were rewritten; no migration at call sites.
-- **`TauriFlowUpdateSender` is a thin pass-through today.** If the
-  IPC payload shape changes, the sender absorbs it without touching
-  the dispatcher. The split file is also where a `BatchingSender` or
-  retry logic would land if needed.
+- **`TauriFlowUpdateSender` is a thin pass-through.** It sends the
+  `FlowDispatch` over IPC and marks a `RESYNC_PREFIX` error as `resync`.
+- **Cost of one settings change (D7).** 232 B cross per dispatch at any
+  flow size (the whole flow was 10 KB at 50 nodes, 215 KB at 1000), and
+  core applies it in about 2 µs at 50 to 1000 nodes. The editor still
+  walks the node and edge list by object identity to find the change,
+  and the desktop host still reconciles MQTT and MIDI subscriptions over
+  the whole flow per update.
+- **A sync that waits for a broker can be replaced.** While a broker
+  comes up, a newer `flow_update` replaces the waiting one on the
+  desktop; when a delta is replaced, the next one is on a base the actor
+  never saw and is answered with a resync, so that edit costs one
+  snapshot.
 
 ## Glossary
 

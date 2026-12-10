@@ -1,6 +1,5 @@
 import { useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 
 import { resolveStoredLlmProvider } from "@/ai/llm-performer";
@@ -8,7 +7,14 @@ import { useNodeDiagnosticsStore } from "@/nodes/live/node-diagnostics";
 import { isDesktop } from "@/platform/platform";
 import { AudioPerformer } from "@/runtime/audio/audio-performer";
 import { dispatchPort } from "@/runtime/dispatch-port";
-import { claimHost, DesktopRuntimeHost, type HostDocument, type HostScope } from "@/runtime/desktop-runtime-host";
+import {
+  claimHost,
+  DesktopRuntimeHost,
+  subscribeOverChannel,
+  type HostDocument,
+  type HostScope,
+  type RuntimeEventMessage,
+} from "@/runtime/desktop-runtime-host";
 import { applyComponentEvent } from "@/runtime/event-ingest";
 import { surfaceRuntimeCrash } from "@/runtime/runtime-crash";
 
@@ -22,7 +28,7 @@ function desktopRuntimeHost(): DesktopRuntimeHost {
 
 function createHost(): DesktopRuntimeHost {
   return new DesktopRuntimeHost({
-    listen: (event, handler) => listen(event, (e) => handler(e.payload as never)),
+    subscribe: subscribeOverChannel(invoke, () => new Channel<RuntimeEventMessage>()),
     invoke: (command, args) => invoke(command, args),
     ingest: applyComponentEvent,
     applyDiagnostic: (diagnostic) => useNodeDiagnosticsStore.getState().apply(diagnostic),

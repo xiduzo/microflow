@@ -377,19 +377,32 @@ fn function_runtime(code: &str) -> FlowRuntime {
 /// timed is what the node spends around the user's code rather than the code
 /// itself.
 ///
-/// - `trigger`: `return input * 2;` — code the node keeps one JS engine for.
+/// - `trigger`: `return input * 2;`.
 /// - `trigger_slot_changing`: a `{{msg}}` slot that takes a new string before
 ///   every trigger, as one fed by MQTT or serial text does. Each iteration is
 ///   two dispatches: the slot's value, then the trigger.
-/// - `trigger_engine_per_call`: code that touches `this`, which the node
-///   cannot keep an engine for — it makes a new one for every trigger.
-/// - `trigger_engine_per_call_slot_changing`: the same, with the slot.
+/// - `trigger_modern`: a class, destructuring and a date, so the cost of what
+///   such code does shows next to `trigger`.
+/// - `trigger_map`: a `Map` and a `Set` made and filled by every trigger.
 #[cfg(feature = "js")]
 fn bench_function(c: &mut Criterion) {
     let mut group = c.benchmark_group("function");
     group.throughput(Throughput::Elements(1));
 
-    for (name, code) in [("trigger", "return input * 2;"), ("trigger_engine_per_call", "this; return input * 2;")] {
+    for (name, code) in [
+        ("trigger", "return input * 2;"),
+        (
+            "trigger_modern",
+            "class Scale { constructor(k) { this.k = k; } scale(v) { return v * this.k; } } \
+             const { k = 2 } = { k: new Date(0).getTime() + 2 }; \
+             const [value] = [input]; return new Scale(k).scale(value ?? 0);",
+        ),
+        (
+            "trigger_map",
+            "const m = new Map([['a', input]]); const s = new Set([input, input]); \
+             return m.get('a') * 2 + s.size - 1;",
+        ),
+    ] {
         let mut runtime = function_runtime(code);
         let doubled = runtime.dispatch("f", "trigger", ComponentValue::Number(21.0));
         assert!(
@@ -406,10 +419,8 @@ fn bench_function(c: &mut Criterion) {
         });
     }
 
-    for (name, code) in [
-        ("trigger_slot_changing", "return {{msg}}.length + input;"),
-        ("trigger_engine_per_call_slot_changing", "this; return {{msg}}.length + input;"),
-    ] {
+    {
+        let (name, code) = ("trigger_slot_changing", "return {{msg}}.length + input;");
         let mut runtime = function_runtime(code);
         runtime.dispatch("f", "msg", ComponentValue::String("four".to_string()));
         let measured = runtime.dispatch("f", "trigger", ComponentValue::Number(1.0));

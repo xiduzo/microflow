@@ -85,12 +85,13 @@ describe("FlowReactor host input", () => {
       cloudRequests: [],
       nodeDiagnostics: [],
     });
+    const applied = JSON.stringify({ kind: "applied", effects: JSON.parse(empty) });
     let reject = false;
     const runtime = {
       setPins: () => undefined,
-      updateFlow: () => {
+      syncFlow: () => {
         if (reject) throw new Error("unknown node type 'Bogus'");
-        return empty;
+        return applied;
       },
       // No `reconcileSubscriptions`: the bridge contains that fault, so the
       // reconcile stops before the cloud performer (which needs the wasm
@@ -116,7 +117,7 @@ describe("FlowReactor host input", () => {
     try {
       const runtime = {
         setPins: () => undefined,
-        updateFlow: () => {
+        syncFlow: () => {
           throw new WebAssembly.RuntimeError("unreachable executed");
         },
       } as unknown as FlowRuntimeCalls;
@@ -220,14 +221,17 @@ describe("FlowReactor.dispose", () => {
       const runtime = {
         setPins: () => undefined,
         // The flow starts its Music node playing, and listens to MIDI.
-        updateFlow: () =>
+        syncFlow: () =>
           JSON.stringify({
-            outboundBytes: [],
-            componentEvents: [],
-            wakeups: [],
-            cancellations: [],
-            cloudRequests: [{ source: "music-1", kind: "audioPlay", track: 0, volume: 1, loop: true }],
-            nodeDiagnostics: [],
+            kind: "applied",
+            effects: {
+              outboundBytes: [],
+              componentEvents: [],
+              wakeups: [],
+              cancellations: [],
+              cloudRequests: [{ source: "music-1", kind: "audioPlay", track: 0, volume: 1, loop: true }],
+              nodeDiagnostics: [],
+            },
           }),
         reconcileSubscriptions: () => "[]",
         listensToMidi: () => true,

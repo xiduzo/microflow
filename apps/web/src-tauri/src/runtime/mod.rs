@@ -14,11 +14,13 @@
 //! - [`host`] — the actor thread: owns the core `FlowRuntime` + the serial port,
 //!   applies each turn's `Effects` via its `EffectsSink` (serial writes,
 //!   wakeup timers, cloud calls through the `CloudPerformer`, and
-//!   `component-events` emits); cloud results re-enter as `ActorMsg::Inject`.
+//!   `component-events` sends); cloud results re-enter as `ActorMsg::Inject`.
 //! - [`event_batch`] — the `EventBatch`: holds the actor's component events so
 //!   the webview gets at most one `component-events` message per frame.
 //! - [`services`] — the `MqttBrokers` Capability Trait the `CloudPerformer`
 //!   reaches the broker pool through, and its recording adapter.
+//! - [`webview_events`] — `WebviewEvents`: the one `tauri::ipc::Channel` the
+//!   webview attaches, which carries every actor event to it in order.
 //! - [`supervisor`] — the crash-loop guard and panic fingerprint behind the
 //!   actor's respawn-on-panic (a turn that panics rebuilds the runtime).
 //!
@@ -34,3 +36,4 @@ pub mod host;
 pub mod midi;
 pub mod services;
 pub mod supervisor;
+pub mod webview_events;

@@ -17,9 +17,9 @@ the canonical ADR-0008/0009 order:
 | 1 | `write_bytes` | `serialport::write_all` | in the turn |
 | 2 | `cancel_wakeup` | `AbortHandle::abort` | in the turn |
 | 3 | `arm_wakeup` | Tokio `sleep` task sending `ActorMsg::Wake` | in the turn |
-| 4 | `perform_cloud` | `MidiManager::send`, an `audio-request` / `llm-request` emit, else `CloudPerformer` | in the turn |
+| 4 | `perform_cloud` | `MidiManager::send`, an `audio-request` / `llm-request` message, else `CloudPerformer` | in the turn |
 | 5 | `dispatch_events` | `EventBatch::offer` | now, or with the frame's batch |
-| 6 | `report_diagnostic` | one `AppHandle::emit` per diagnostic | in the turn |
+| 6 | `report_diagnostic` | one `node-diagnostic` message per diagnostic | in the turn |
 
 Steps 1–4 and 6 are done before the turn returns: what the board, the timers and the
 brokers see does not depend on the webview. Step 5 is display. The webview's stores keep
@@ -29,10 +29,10 @@ one effect that can wait for the frame.
 ## The frame batch
 
 `EventBatch` (`apps/web/src-tauri/src/runtime/event_batch.rs`) sits between
-`dispatch_events` and the `component-events` emit. It sends at most one message per
+`dispatch_events` and the `component-events` message. It sends at most one message per
 `FLUSH_INTERVAL` (16 ms, one frame at 60 Hz):
 
-- A turn that arrives 16 ms or more after the last message is emitted at once, as its own
+- A turn that arrives 16 ms or more after the last message is sent at once, as its own
   message. A flow slower than the frame rate — one sensor at 50 Hz, a button — is not
   delayed at all.
 - A turn that arrives sooner is held. Every held turn's events are appended to one buffer
@@ -69,16 +69,78 @@ The batch holds no timer and reads no clock; the actor does both.
   disconnects, a session ends on a read or write failure, the runtime restarts, the actor
   shuts down or its channel closes (`ActorMsg::ends_event_batch`, `Actor::run`).
 - **Other webview events.** `node-diagnostic`, `audio-request`, `llm-request` and
-  `runtime-crashed` are emitted through `Actor::emit_in_order`, which sends the held
+  `runtime-crashed` are sent through `Actor::emit_in_order`, which sends the held
   component events first. The webview therefore receives every event of the actor's in
   the order the turns produced them, whatever was held.
 
+## Transport: one channel
+
+The actor does not use Tauri's global events. On start, `DesktopRuntimeHost` creates a
+`Channel` and passes it to the `runtime_events_attach` command
+(`subscribeOverChannel`, `apps/web/src/runtime/desktop-runtime-host.ts`).
+`WebviewEvents` (`apps/web/src-tauri/src/runtime/webview_events.rs`) holds it and is the
+actor's `HostEvents`: every actor event goes over that one channel as
+`{ event, payload }`.
+
+- **One channel for every event.** Tauri evaluates a message under 8192 bytes of JSON
+  directly in the webview, and hands a larger one over by a fetch the webview makes
+  (`tauri::ipc::channel`, `MAX_JSON_DIRECT_EXECUTE_THRESHOLD`). A large batch therefore
+  completes after a small message sent later. The webview `Channel` re-orders by message
+  index, so delivery order is send order, but only within one channel. An actor event on
+  a second transport could overtake a large batch.
+- **Lifetime.** A new attach replaces the channel before it (a hot reload's new host). A
+  detach names its channel id, so a retired host's late detach leaves its successor
+  attached. A document load in the webview (a reload) drops the channel
+  (`WebviewEvents::page_gone`, from `on_page_load`). With no channel, the actor's events
+  are dropped. A send to a closed webview is an error that is logged, never a panic.
+- **Unsubscribe.** The web adapter stops passing messages to the host at once, before
+  the detach reaches Rust.
+
+### Why a channel
+
+Tauri's `emit` (tauri 2.11 `Manager::emit` → `Listeners::emit_js` →
+`event::emit_js_script`) evaluates the payload as a JavaScript object literal inside a
+dispatch function, in every webview with a listener. A channel message under 8 kB is a
+top-level `runCallback(id, { message, index })` script. A larger one is parsed by
+`response.json()` (`scripts/ipc-protocol.js`).
+
+Rust-side cost per batch, serialize and script assembly, the platform `eval` excluded
+(both paths are dominated by `serde_json`):
+
+| events (JSON bytes) | `emit` | channel |
+| --- | --- | --- |
+| 5 (475 B) | 0.9 µs | 1.0 µs |
+| 80 (7.6 kB) | 10.5 µs | 9.6 µs |
+| 1024 (98 kB) | 111 µs | 108 µs |
+
+Webview-side cost per batch in JavaScriptCore (Bun 1.4, the engine WKWebView uses on
+macOS): the script's parse and evaluation and the dispatch to the handler. The fetch path
+row is `JSON.parse` alone. The `ipc://` round trip is not in it.
+
+| events (JSON bytes) | `emit` eval | channel eval (< 8 kB) | channel fetch (≥ 8 kB) |
+| --- | --- | --- | --- |
+| 1 (94 B) | 8.1 µs | 4.6 µs | — |
+| 5 (498 B) | 16.9 µs | 9.3 µs | — |
+| 20 (2 kB) | 38.5 µs | 27.0 µs | — |
+| 256 (27 kB) | 433 µs | — | 37 µs |
+| 1024 (109 kB) | 1.78 ms | — | 0.15 ms |
+
+At 64 full batches a second (a runaway flow) the `emit` path parses for about 115 ms of
+every second on the webview's main thread. The channel path parses for about 10 ms, plus
+64 `ipc://` round trips. The small-batch gain depends on how the script is evaluated:
+under a `new Function` harness both eval paths cost the same.
+
+
 ## Wire contract
 
-| Tauri event | payload | emitted |
+Each channel message is `{ event, payload }` (`RuntimeEventMessage`):
+
+| `event` | `payload` | sent |
 | --- | --- | --- |
 | `component-events` | `ComponentEvent[]` | at most once per 16 ms while turns produce events; early on a full batch or an edge |
 | `node-diagnostic` | `NodeDiagnostic` | once per diagnostic |
+| `audio-request`, `llm-request` | `CloudRequest` | once per request |
+| `runtime-crashed` | `RuntimeCrash` | once per panic |
 
 `ComponentEvent` and `NodeDiagnostic` are the ts-rs-generated types
 (`crates/microflow-core/src/runtime/value.rs`, `context.rs`); see
@@ -90,7 +152,7 @@ must apply it in that order (`DesktopRuntimeHost` loops `ingest` over it). Array
 carries meaning; `ComponentEvent::sequence` is the runtime's own stamp and is not a
 substitute for position. A message boundary carries none: it is not a turn boundary.
 
-An empty turn emits nothing: `Effects::apply` guards on
+An empty turn sends nothing: `Effects::apply` guards on
 `!self.component_events.is_empty()` before calling the hook, so an idle turn costs zero
 IPC and arms no timer.
 
@@ -162,8 +224,11 @@ the cache stays correct without a rebuild.
   log and the wire animation have seen every event.
 - Only component events are held. Serial writes, timer arm/cancel and cloud requests
   leave in the turn that produced them.
-- Every other webview event the actor emits goes through `Actor::emit_in_order`. An emit
+- Every other webview event the actor sends goes through `Actor::emit_in_order`. A send
   that bypasses it can overtake held component events.
+- Every actor event goes over the one attached channel. A second transport for any of
+  them (a global `emit`, a second channel) can overtake a large batch that is still being
+  fetched.
 - Held events never outlive a run of flow turns: each edge in
   `ActorMsg::ends_event_batch` flushes. A new message that stops or replaces the flow,
   the board or the runtime belongs in that list.

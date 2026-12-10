@@ -59,7 +59,18 @@ pub struct DesiredBoard {
     pub max_i2c_delay_us: Option<u32>,
     /// The reads to poll this turn, by the node they are polled for.
     pub i2c_polls: BTreeMap<String, I2cPoll>,
+    /// Whether every node with an I2C listener takes a 400 kHz bus.
+    pub i2c_fast_ok: bool,
+    /// The bus clock (kHz) to configure, when the firmware can set one
+    /// (filled in by the runtime, which knows the firmware). `None`: the
+    /// stock `I2C_CONFIG`, which leaves the clock at 100 kHz.
+    pub i2c_clock_khz: Option<u16>,
 }
+
+/// The I2C bus clock (kHz) when every device on it takes fast mode.
+pub const I2C_FAST_KHZ: u16 = 400;
+/// The I2C bus clock (kHz) otherwise (`Wire`'s default).
+pub const I2C_STANDARD_KHZ: u16 = 100;
 
 /// What the runtime last put on the board's I2C bus — the previous state
 /// [`plan_board`] diffs the desired one against. The default is a board fresh
@@ -68,6 +79,8 @@ pub struct DesiredBoard {
 pub struct AppliedBus {
     /// The `I2C_CONFIG` read-delay (µs) on the board; `None` = never configured.
     pub i2c_config_delay: Option<i32>,
+    /// The bus clock (kHz) that config set, if the firmware takes one.
+    pub i2c_clock_khz: Option<u16>,
     /// The reads being polled, by node.
     pub i2c_polls: BTreeMap<String, I2cPoll>,
 }
@@ -80,6 +93,7 @@ impl AppliedBus {
             // A bus nothing listens on is forgotten, so the next I2C node
             // configures it again (and gets its pins back in I2C mode).
             i2c_config_delay: wanted_i2c_delay(desired),
+            i2c_clock_khz: wanted_i2c_delay(desired).and(desired.i2c_clock_khz),
             i2c_polls: desired.i2c_polls.clone(),
         }
     }
@@ -109,6 +123,9 @@ pub struct BoardPlan {
     /// I2C bus config with the reconciled read-delay (µs), if any I2C listener
     /// and the board does not hold it already.
     pub i2c_config_delay: Option<i32>,
+    /// The bus clock (kHz) to send with that config, on firmware that takes
+    /// one ([`DesiredBoard::i2c_clock_khz`]).
+    pub i2c_config_clock: Option<u16>,
     // --- arm phase (after per-node initialize) ---
     /// Analog channels to start reporting (pin numbers; independent per channel).
     /// After initialize, so the first report reads the pin as an analog input.
@@ -156,8 +173,10 @@ where
     let mut tables = ListenerTables::default();
     let mut desired = DesiredBoard::default();
     let mut report: HashMap<u8, bool> = HashMap::new();
+    let mut slow_device = false;
 
     for (id, listeners, board) in wirings {
+        let on_bus = listeners.iter().any(|w| matches!(w, ListenerWiring::I2cAddress { .. }));
         for wiring in listeners {
             match wiring {
                 ListenerWiring::DigitalPin { pin } => {
@@ -189,6 +208,9 @@ where
         if let Some(poll) = board.i2c_poll {
             desired.i2c_polls.insert(id.to_string(), poll);
         }
+        if on_bus && board.i2c_clock_khz.unwrap_or(0) < I2C_FAST_KHZ {
+            slow_device = true;
+        }
     }
 
     for ids in tables.key_listeners.values_mut() {
@@ -196,6 +218,7 @@ where
     }
     tables.midi_listeners.sort();
     desired.has_i2c_listeners = !tables.i2c_listeners.is_empty();
+    desired.i2c_fast_ok = desired.has_i2c_listeners && !slow_device;
     desired.report = report;
     (tables, desired)
 }
@@ -215,7 +238,11 @@ impl BoardPlan {
             let _ = writer.disable_digital_reporting(sel);
         }
         if let Some(delay) = self.i2c_config_delay {
-            if let Err(e) = writer.i2c_config(delay) {
+            let sent = match self.i2c_config_clock {
+                Some(khz) => writer.i2c_config_clock(delay, khz),
+                None => writer.i2c_config(delay),
+            };
+            if let Err(e) = sent {
                 log::warn!("i2c_config (read-delay {delay}us) failed: {e}");
             }
         }
@@ -292,7 +319,9 @@ pub fn plan_board(prev_report: &HashMap<u8, bool>, prev_bus: &AppliedBus, desire
     let digital_disable = sorted(prev.difference(&needed).map(|&p| p * 8).collect());
 
     // The bus config, only when the board does not hold it already.
-    let i2c_config_delay = wanted_i2c_delay(desired).filter(|&delay| prev_bus.i2c_config_delay != Some(delay));
+    let held = |delay: i32| prev_bus.i2c_config_delay == Some(delay) && prev_bus.i2c_clock_khz == desired.i2c_clock_khz;
+    let i2c_config_delay = wanted_i2c_delay(desired).filter(|&delay| !held(delay));
+    let i2c_config_clock = i2c_config_delay.and(desired.i2c_clock_khz);
 
     // Polls, per node: one that is as it was keeps its cadence.
     let i2c_polls_started = desired
@@ -308,6 +337,7 @@ pub fn plan_board(prev_report: &HashMap<u8, bool>, prev_bus: &AppliedBus, desire
         analog_disable,
         digital_disable,
         i2c_config_delay,
+        i2c_config_clock,
         analog_enable,
         digital_enable,
         i2c_polls_started,
@@ -410,7 +440,7 @@ mod tests {
     }
 
     fn bus(entries: &[(&str, I2cPoll)]) -> AppliedBus {
-        AppliedBus { i2c_config_delay: Some(0), i2c_polls: polls(entries) }
+        AppliedBus { i2c_config_delay: Some(0), i2c_clock_khz: None, i2c_polls: polls(entries) }
     }
 
     fn wanting(entries: &[(&str, I2cPoll)]) -> DesiredBoard {
@@ -535,12 +565,12 @@ mod tests {
             (
                 "accel",
                 vec![ListenerWiring::I2cAddress { address: 0x68, register: 0x3B }],
-                BoardWiring { i2c_read_delay_us: Some(100), i2c_poll: Some(poll(0x68, 0x3B, 100)) },
+                BoardWiring { i2c_read_delay_us: Some(100), i2c_poll: Some(poll(0x68, 0x3B, 100)), i2c_clock_khz: None },
             ),
             (
                 "gyro",
                 vec![ListenerWiring::I2cAddress { address: 0x68, register: 0x43 }],
-                BoardWiring { i2c_read_delay_us: Some(300), i2c_poll: Some(poll(0x68, 0x43, 20)) },
+                BoardWiring { i2c_read_delay_us: Some(300), i2c_poll: Some(poll(0x68, 0x43, 20)), i2c_clock_khz: None },
             ),
         ]);
 

@@ -35,6 +35,7 @@ function throwingRuntime(error: unknown): { runtime: FlowRuntimeCalls; calls: ()
   const runtime = {
     setPins: unused,
     updateFlow: unused,
+    syncFlow: unused,
     wake: (nodeId: string) => {
       calls += 1;
       void nodeId;

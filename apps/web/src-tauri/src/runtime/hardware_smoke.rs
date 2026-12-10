@@ -216,7 +216,12 @@ impl Board {
 
     fn apply_wired(&self, nodes: Vec<FlowNode>, edges: Vec<FlowEdge>) {
         let (reply, rx) = oneshot::channel();
-        self.tx.send(ActorMsg::FlowUpdate { flow: FlowUpdate { nodes, edges }, reply }).unwrap();
+        self.tx
+            .send(ActorMsg::FlowUpdate {
+                sync: microflow_core::flow_sync::FlowSync::Snapshot { version: 0, flow: microflow_core::flow::FlowUpdate { nodes, edges } },
+                reply,
+            })
+            .unwrap();
         let applied = rx.blocking_recv().expect("the actor replied to the flow update");
         applied.expect("the flow applied");
     }

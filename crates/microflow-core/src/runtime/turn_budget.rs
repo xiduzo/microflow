@@ -55,7 +55,10 @@ pub(crate) const TRACE_TAIL: u32 = 256;
 /// or more nodes, or one with a self-edge) they belong to. Sorted. Empty when
 /// none of them is on a cycle — the turn ran long without a loop.
 #[must_use]
-pub(crate) fn loop_members(tail: &HashSet<Arc<str>>, edges: &[FlowEdge]) -> Vec<Arc<str>> {
+pub(crate) fn loop_members<'a>(
+    tail: &HashSet<Arc<str>>,
+    edges: impl IntoIterator<Item = &'a FlowEdge>,
+) -> Vec<Arc<str>> {
     let graph = Graph::new(edges);
     let component = graph.strongly_connected_components();
     let mut size = vec![0usize; graph.names.len()];
@@ -84,9 +87,12 @@ pub(crate) fn loop_members(tail: &HashSet<Arc<str>>, edges: &[FlowEdge]) -> Vec<
 /// runaway as it was; any other change to it releases the loop to be judged
 /// again.
 #[must_use]
-pub(crate) fn edges_touching(nodes: &HashSet<Arc<str>>, edges: &[FlowEdge]) -> Vec<[String; 4]> {
+pub(crate) fn edges_touching<'a>(
+    nodes: &HashSet<Arc<str>>,
+    edges: impl IntoIterator<Item = &'a FlowEdge>,
+) -> Vec<[String; 4]> {
     let mut within: Vec<[String; 4]> = edges
-        .iter()
+        .into_iter()
         .filter(|e| nodes.contains(e.source.as_str()) || nodes.contains(e.target.as_str()))
         .map(|e| {
             [e.source.clone(), e.source_handle.clone(), e.target.clone(), e.target_handle.clone()]
@@ -106,7 +112,7 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn new(edges: &'a [FlowEdge]) -> Self {
+    fn new(edges: impl IntoIterator<Item = &'a FlowEdge>) -> Self {
         let mut graph = Self {
             names: Vec::new(),
             index: HashMap::new(),

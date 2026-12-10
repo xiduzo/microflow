@@ -2,17 +2,20 @@
  * What does one accepted edit cost on the way to the runtime?
  *
  * `FlowUpdateDispatcher` observes every doc change — local edits and remote
- * sync arrivals alike — and each accepted dispatch builds a full `FlowUpdate`
- * and computes `runtimeRelevantKey`, which sorts and JSON-stringifies the
- * whole flow. That work used to happen twice per successful dispatch.
+ * sync arrivals alike. It used to build the whole `FlowUpdate`, key it (sort
+ * and `JSON.stringify` the whole flow) to skip a no-op, and send the whole flow
+ * across IPC or into wasm, which serialises it again. It now sends a delta of
+ * what changed (ADR-0005). "before" below is an inline re-implementation of the
+ * whole-flow path; both columns include serialising what crosses.
  *
  * Run: bun run bench (from apps/web)
  */
 
 import { FlowDocument, type FlowNode } from "@microflow/collab";
+import { projectFlowStructure } from "@microflow/collab/schema";
 import {
   buildFlowUpdate,
-  runtimeRelevantKey,
+  FlowSyncBuilder,
   type HostSnapshot,
   type NodeAdapterRegistry,
 } from "./flow-update-dispatcher";
@@ -60,113 +63,74 @@ function seed(nodeCount: number): FlowDocument {
   return doc;
 }
 
-header("FlowUpdateDispatcher — per-dispatch cost");
+/** The previous dispatch: the whole flow, keyed, then serialised to cross. */
+function wholeFlowDispatch(doc: FlowDocument): number {
+  const update = buildFlowUpdate(doc, snapshot(), EMPTY_REGISTRY);
+  JSON.stringify({
+    structure: projectFlowStructure(update.nodes, update.edges),
+    brokers: update.brokers,
+    providers: update.providers,
+  });
+  return JSON.stringify({ flow: { nodes: update.nodes, edges: update.edges }, brokers: [], providers: [] })
+    .length;
+}
 
-section("Building the update and keying it (1000 dispatches)");
+header("FlowUpdateDispatcher — one node's settings changed");
+section("Bytes that cross, and main-thread time per dispatch");
 console.log(
-  "'before' computes runtimeRelevantKey twice per dispatch, as the previous\n" +
-    "code did on every successful send; 'after' computes it once.\n",
-);
-console.log(
-  formatRow(["flow size", "payload", "before", "after", "saved"], [12, 12, 12, 12, 10]),
+  formatRow(
+    ["flow size", "bytes before", "bytes after", "time before", "time after"],
+    [12, 14, 14, 14, 14],
+  ),
 );
 
-for (const nodeCount of [25, 100, 300, 1000]) {
+for (const nodeCount of [50, 200, 500, 1000]) {
   const doc = seed(nodeCount);
-  const payloadBytes = JSON.stringify(buildFlowUpdate(doc, snapshot(), EMPTY_REGISTRY)).length;
+  const builder = new FlowSyncBuilder();
+  builder.build(doc, snapshot(), EMPTY_REGISTRY); // the snapshot on start
+  let pin = 0;
+  const edit = () => {
+    pin = (pin + 1) % 14;
+    doc.updateNodeData("n1", { instance: "Led", pin, label: "LED 1" });
+  };
+  const deltaDispatch = (): number => {
+    const { sync } = builder.build(doc, snapshot(), EMPTY_REGISTRY);
+    return JSON.stringify({ sync, brokers: [], providers: [] }).length;
+  };
 
+  edit();
+  const bytesBefore = wholeFlowDispatch(doc);
+  edit();
+  const bytesAfter = deltaDispatch();
+
+  const rounds = 200;
   const before = () => {
-    for (let i = 0; i < 1000; i++) {
-      const update = buildFlowUpdate(doc, snapshot(), EMPTY_REGISTRY);
-      runtimeRelevantKey(update);
-      runtimeRelevantKey(update);
+    for (let i = 0; i < rounds; i++) {
+      edit();
+      wholeFlowDispatch(doc);
     }
   };
   const after = () => {
-    for (let i = 0; i < 1000; i++) {
-      const update = buildFlowUpdate(doc, snapshot(), EMPTY_REGISTRY);
-      runtimeRelevantKey(update);
+    for (let i = 0; i < rounds; i++) {
+      edit();
+      deltaDispatch();
     }
   };
-
   before();
   after();
-  const beforeMs = timeMedian(3, before);
-  const afterMs = timeMedian(3, after);
+  const beforeMs = timeMedian(3, before) / rounds;
+  const afterMs = timeMedian(3, after) / rounds;
 
   console.log(
     formatRow(
       [
         `${nodeCount} nodes`,
-        `${(payloadBytes / 1024).toFixed(0)} KB`,
-        `${beforeMs.toFixed(0)}ms`,
-        `${afterMs.toFixed(0)}ms`,
-        `${(100 - (afterMs / beforeMs) * 100).toFixed(0)}%`,
+        `${(bytesBefore / 1024).toFixed(1)} KB`,
+        `${bytesAfter} B`,
+        `${beforeMs.toFixed(3)}ms`,
+        `${afterMs.toFixed(3)}ms`,
       ],
-      [12, 12, 12, 12, 10],
-    ),
-  );
-  doc.destroy();
-}
-
-section("Per-dispatch, and what a busy room costs");
-console.log(
-  "Each accepted change from any contributor triggers one dispatch on every\n" +
-    "desktop client in the room. Times are for a single dispatch.\n",
-);
-console.log(
-  formatRow(["flow size", "before", "after", "at 10 dispatch/s (after)"], [12, 12, 12, 26]),
-);
-
-for (const nodeCount of [25, 100, 300, 1000]) {
-  const doc = seed(nodeCount);
-
-  const once = (double: boolean) => () => {
-    for (let i = 0; i < 200; i++) {
-      const update = buildFlowUpdate(doc, snapshot(), EMPTY_REGISTRY);
-      runtimeRelevantKey(update);
-      if (double) runtimeRelevantKey(update);
-    }
-  };
-
-  once(true)();
-  once(false)();
-  const beforeMs = timeMedian(3, once(true)) / 200;
-  const afterMs = timeMedian(3, once(false)) / 200;
-
-  console.log(
-    formatRow(
-      [
-        `${nodeCount} nodes`,
-        `${beforeMs.toFixed(2)}ms`,
-        `${afterMs.toFixed(2)}ms`,
-        `${(afterMs * 10).toFixed(1)}ms/s of main thread`,
-      ],
-      [12, 12, 12, 26],
-    ),
-  );
-  doc.destroy();
-}
-
-section("IPC payload sent to the Tauri runtime per dispatch");
-console.log(
-  "The whole flow crosses the IPC boundary on every dispatch, even when one\n" +
-    "node's `data` changed. Core already diffs per node on the far side; this is\n" +
-    "the cost of getting there. (Item 13 in the audit — not yet addressed.)\n",
-);
-console.log(formatRow(["flow size", "payload", "at 10 dispatch/s"], [12, 14, 20]));
-
-for (const nodeCount of [25, 100, 300, 1000]) {
-  const doc = seed(nodeCount);
-  const bytes = JSON.stringify(buildFlowUpdate(doc, snapshot(), EMPTY_REGISTRY)).length;
-  console.log(
-    formatRow(
-      [
-        `${nodeCount} nodes`,
-        `${(bytes / 1024).toFixed(0)} KB`,
-        `${((bytes * 10) / 1024 / 1024).toFixed(2)} MB/s`,
-      ],
-      [12, 14, 20],
+      [12, 14, 14, 14, 14],
     ),
   );
   doc.destroy();
