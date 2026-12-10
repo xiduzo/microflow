@@ -3,6 +3,7 @@ import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
+import { routePreloadPlugin } from "./vite-plugins/route-preload";
 
 /**
  * Vite plugin to redirect zod imports from @tscircuit/* packages to zod 3.x.
@@ -33,7 +34,26 @@ function tscircuitZodPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [tscircuitZodPlugin(), tailwindcss(), tanstackRouter({ autoCodeSplitting: true }), react()],
+  plugins: [
+    tscircuitZodPlugin(),
+    tailwindcss(),
+    tanstackRouter({ autoCodeSplitting: true }),
+    react(),
+    // index.html starts fetching the opened route's chunks and the fonts.
+    routePreloadPlugin({
+      routesDir: path.resolve(__dirname, "./src/routes"),
+      required: [
+        "",
+        "community",
+        "community/$flowId",
+        "flow/$flowId",
+        "flow/$flowId/graph",
+        "flow/$flowId/code",
+        "flow/$flowId/circuit",
+        "flow/$flowId/settings",
+      ],
+    }),
+  ],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
