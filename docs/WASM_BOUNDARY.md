@@ -13,6 +13,7 @@ same core natively, so neither host is the source of truth for behaviour.
 | Module | Surface | Host code |
 |---|---|---|
 | `microflow-runtime-wasm` | `FlowRuntime` — the flow engine | `runtime/runtime-bridge.ts`, held by `runtime/flow-reactor.ts` |
+| `microflow-js-wasm` | `FunctionScript` — the Function node's JS engine (boa), installed into the runtime; `checkFunctionCode` | `runtime/function-engine.ts`, `runtime/function-code.ts` ([ADR-0059](adr/0059-the-function-nodes-js-engine-is-its-own-wasm-module.md)) |
 | `microflow-firmata-wasm` | `FirmataSession` (codec), `BringUpMachine`, `FlashSession` | `board/board-link.ts`, `board/board-controller-core.ts`, `board/web-serial.ts` |
 | `microflow-codegen-wasm` | Arduino sketch generation | `sketch/codegen/` |
 

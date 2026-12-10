@@ -1,0 +1,28 @@
+[package]
+name = "microflow-js-wasm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77.2"
+description = "WebAssembly module holding the Function node's JS engine (boa) and its code checker, loaded by the browser only when a flow has a Function node"
+license = "GPL-3.0"
+repository = "https://github.com/xiduzo/microflow"
+
+[lib]
+# cdylib is required for `wasm-pack build`; rlib keeps the crate usable as a
+# normal Rust dependency (e.g. for `cargo test`/clippy on the host).
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# `js`: boa, the checker in front of it, and the `Script` a Function node runs
+# (ADR-0059). Nothing else of the runtime is reached, so the linker drops it.
+microflow-core = { path = "../microflow-core", default-features = false, features = ["js"] }
+wasm-bindgen = "0.2"
+serde_json = "1.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Surface Rust panics as readable console errors.
+console_error_panic_hook = "0.1"
+# boa pulls `getrandom` for `Math.random`; on wasm32-unknown-unknown it needs
+# the `js` feature to source entropy from the browser's Web Crypto. Stated here
+# so feature unification enables it on boa's copy.
+getrandom = { version = "0.2", features = ["js"] }

@@ -103,12 +103,53 @@ return ensureRange(input, {{min}}, {{max}});
 
 ## Runtime
 
-User code executes in an embedded JavaScript engine (boa) inside the flow runtime — natively in the desktop app, and compiled to WebAssembly in the browser. There are no network round-trips.
+User code executes in an embedded JavaScript engine (boa) inside the flow runtime — natively in the desktop app, and compiled to WebAssembly in the browser. There are no network round-trips. In the browser the engine is downloaded only for a flow that has a Function node; while it loads, the node shows "Loading JavaScript…".
 
 Two limits stop runaway code from freezing the runtime:
 
 - **Loops:** one function call can run at most 10,000 loop iterations (`for`, `while`, `do…while`, `for…in`, `for…of`). The count is shared by every loop in that call. A function you call from your code gets its own count of 10,000.
 - **Recursion:** functions can nest at most 512 calls deep.
+
+Your code runs in strict mode. Inside it, `this` is an empty object made for that one run; in a function you call on its own, `this` is `undefined`.
+
+### What you can use
+
+Each run starts clean, so nothing one value does can affect the next: not a variable, not a property on `this`, not a static field of a class. Microflow checks your code before it runs and allows what keeps it that way:
+
+- Variables, functions, arrow functions, destructuring, spread, optional chaining (`?.`), `??`, template literals.
+- Classes you declare, `extends` between them, `super`, getters, setters, static and private fields.
+- `new Map()` and `new Set()`, with `get`, `set`, `has`, `add`, `delete`, `clear`, `size` and looping over them.
+- `new Date()`, `Date.now()` and the methods of a date.
+- `Math`, `JSON`, `Object.keys`, `Object.values`, `Object.entries`, `Object.assign`, `Object.fromEntries`, `Array.isArray`, `Array.from`, `Number.isInteger` and similar, the helpers above, and the usual methods of arrays, strings and numbers (`map`, `filter`, `split`, `toFixed`, …).
+- `value[i]` with an index that is a number.
+
+### Not available
+
+When your code uses one of these, the node does not run it. The editor underlines the spot as you type, and the node shows the reason on its badge.
+
+| Construct | Use instead |
+| --- | --- |
+| `globalThis`, `window`, assigning to a name you did not declare | A variable you declare with `let` or `const` |
+| `WeakMap`, `WeakSet` | `Map`, `Set` |
+| `Symbol` | A string key |
+| `eval`, `Function` | Write the code directly |
+| `Promise`, `async`, `await`, `setTimeout` | A Delay or Interval node |
+| Generators (`function*`) | Build an array and return it |
+| `RegExp(…)` | A regular expression literal, like `/ab+c/i` |
+| Typed arrays (`Uint8Array`, …), `ArrayBuffer` | A plain array |
+| `console` | Return the value to see it on the output |
+| `Object.freeze`, `Object.defineProperty`, `Object.create`, `Object.getPrototypeOf` | A class, a plain object, or a plain assignment |
+| `value[key]` where `key` might be text | `value.name`, a number index, or a `Map` |
+| `.constructor`, `.__proto__` | `typeof` or `Array.isArray` |
+| A built-in method used without calling it (`const f = Math.max`) | Wrap it: `x => Math.max(x, 0)` |
+| Your own method named `apply`, `call` or `bind` | Another name |
+| Assigning to `super.name` (`super.x = 1`, `super.x++`) | `this.name` |
+| `extends` of a built-in (`extends Array`) | A class that holds an array |
+| Changing a `{{variable}}` (`{{k}} = 1`) | Copy it first: `let k = {{k}};` |
+| A `{{variable}}` inside text (`'k is {{k}}'`) | Join it: `'k is ' + {{k}}` |
+| Tagged templates (`` tag`…` ``), `with`, `import()`, `new.target` | Plain calls and names |
+
+`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` on a date throw an error, because the engine has no locale data. Use `toISOString()`, or build the text from `getHours()`, `getMinutes()` and the like.
 
 Past a limit, your code throws an error. If your code throws an error, the node's output keeps its last successful value and nothing new is sent, so the rest of the flow keeps running.
 

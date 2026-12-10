@@ -128,8 +128,9 @@ const REFUSED: &[(&str, bool)] = &[
     ("return input + {{gain}};", true),
     ("return;", true),
     ("const a = input;", true),
+    // A legacy octal literal: the live Node's code is strict, which rejects it.
+    ("return 010;", true),
     // The live Node runs it; the board cannot run it the same way.
-    ("return 010;", false),
     ("return 0x10;", false),
     ("return --input;", false),
     ("return input-- - 1;", false),

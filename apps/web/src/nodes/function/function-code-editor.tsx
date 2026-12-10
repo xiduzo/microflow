@@ -14,6 +14,7 @@ import {
 } from "@/ui/dialog";
 import { Button } from "@/ui/button";
 import { useTheme } from "@/ui/theme-provider";
+import { checkFunctionCode, type FunctionCodeProblem } from "@/runtime/function-code";
 
 // Use local bundle + workers instead of CDN (required for offline Tauri)
 (window as Window & { MonacoEnvironment?: unknown }).MonacoEnvironment = {
@@ -86,6 +87,7 @@ export function FunctionCodeEditor({ code, dynamicVars, onSave, onClose }: Props
       publishDeclarations(dynamicVars);
       lockWrapperLines(editor);
       setupTemplateSupport(editor, m);
+      setupRefusalMarkers(editor, m);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
@@ -220,6 +222,67 @@ function setupTemplateSupport(editor: MonacoEditor.IStandaloneCodeEditor, m: Mon
 
   model.onDidChangeContent(() => update());
   setTimeout(update, 300);
+}
+
+/** The owner of the refusal markers, apart from the TypeScript ones. */
+const REFUSAL_OWNER = "microflow-function";
+
+/** How long typing must pause before the code is checked. */
+const CHECK_DELAY_MS = 300;
+
+/**
+ * Mark where the node would refuse the code, and why, as the code is typed: the
+ * same check and message as the node's badge (`checkFunctionCode`). Read-only:
+ * it never changes the code.
+ */
+function setupRefusalMarkers(editor: MonacoEditor.IStandaloneCodeEditor, m: Monaco) {
+  const model = editor.getModel();
+  if (!model) return;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let latest = 0;
+
+  const check = async () => {
+    const run = ++latest;
+    const body = unwrap(model.getValue());
+    let problem: FunctionCodeProblem | null;
+    try {
+      problem = await checkFunctionCode(body);
+    } catch {
+      return; // No wasm (yet): the node's badge still says why.
+    }
+    if (run !== latest || model.isDisposed()) return;
+    m.editor.setModelMarkers(model, REFUSAL_OWNER, problem ? [toMarker(model, problem)] : []);
+  };
+
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => void check(), CHECK_DELAY_MS);
+  };
+
+  model.onDidChangeContent(schedule);
+  model.onWillDispose(() => clearTimeout(timer));
+  schedule();
+}
+
+/** A problem's place in the code, as a marker in the wrapped editor text: one
+ *  line down for the wrapper's first line, and two columns right where the line
+ *  carries the wrapper's indent. */
+function toMarker(model: MonacoEditor.ITextModel, problem: FunctionCodeProblem): MonacoEditor.IMarkerData {
+  const lastBodyLine = Math.max(2, model.getLineCount() - 1);
+  const line = (bodyLine: number) => Math.min(Math.max(bodyLine + 1, 2), lastBodyLine);
+  const column = (editorLine: number, bodyColumn: number) =>
+    bodyColumn + (model.getLineContent(editorLine).startsWith("  ") ? 2 : 0);
+  const startLineNumber = line(problem.startLine);
+  const endLineNumber = line(problem.endLine);
+  return {
+    severity: monaco.MarkerSeverity.Error,
+    message: problem.message,
+    startLineNumber,
+    startColumn: column(startLineNumber, problem.startColumn),
+    endLineNumber,
+    endColumn: column(endLineNumber, problem.endColumn),
+  };
 }
 
 /** Built-in utility function type declarations available inside the function editor. */

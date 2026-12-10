@@ -3174,11 +3174,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "microflow-runtime-wasm"
+name = "microflow-js-wasm"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "getrandom 0.2.17",
+ "microflow-core",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "microflow-runtime-wasm"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "log",
  "microflow-core",
  "serde_json",
  "tracing-log",
