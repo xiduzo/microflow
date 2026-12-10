@@ -348,6 +348,8 @@ A device that does not answer is polled once a second instead of at its interval
 
 For one-shot reads (triggered by the "trigger" handle), the component sends a standard `I2cRead` which uses read-once mode.
 
+**Board-side streams, on Microflow's firmware ([ADR-0060](adr/0060-i2c-streams-on-microflow-firmware.md)):** a board whose capability response lists pin mode `0x76` on its I2C pins runs Microflow's `StandardFirmata.ino` 2.6 or later. There the runtime arms one continuous read per distinct (address, register) with that read's own interval (`I2C_REQUEST` continuous with 2 more bytes), and the board reads it on its own clock; the host sends nothing per read. The no-ACK throttle re-arms the stream at 1 s. The bus runs at 400 kHz when every device on it is a known fast-mode preset (`max_clock_khz`), else at 100 kHz. More than 12 distinct reads, or any other firmware, falls back to the host polls above.
+
 ---
 
 ## Frontend Node Component

@@ -8,7 +8,7 @@ import {
   type HostSnapshot,
   type NodeAdapterRegistry,
 } from "./flow-update-dispatcher";
-import type { FlowUpdate, FlowUpdateSender, SendResult } from "./flow-update-sender";
+import type { FlowDispatch, FlowUpdateSender, SendResult } from "./flow-update-sender";
 import type { FlowSession } from "@/session";
 
 const EMPTY_REGISTRY: NodeAdapterRegistry = {};
@@ -96,11 +96,11 @@ describe("DebounceScheduler", () => {
 describe("FlowUpdateDispatcher ordering", () => {
   /** A sender whose sends resolve when the test says so, out of order. */
   class GatedSender implements FlowUpdateSender {
-    readonly sent: FlowUpdate[] = [];
+    readonly sent: FlowDispatch[] = [];
     private readonly gates: Array<() => void> = [];
 
-    send(update: FlowUpdate): Promise<SendResult> {
-      this.sent.push(update);
+    send(dispatch: FlowDispatch): Promise<SendResult> {
+      this.sent.push(dispatch);
       return new Promise<SendResult>((resolve) => {
         this.gates.push(() => resolve({ ok: true }));
       });
@@ -112,7 +112,7 @@ describe("FlowUpdateDispatcher ordering", () => {
     }
   }
 
-  test("an out-of-order response does not install a stale dispatch key", async () => {
+  test("a delta is built on one still in flight, and out-of-order answers change nothing", async () => {
     const doc = FlowDocument.createEmpty();
     const sender = new GatedSender();
     const scheduler = new ManualDispatchScheduler();
@@ -124,30 +124,39 @@ describe("FlowUpdateDispatcher ordering", () => {
       EMPTY_REGISTRY,
     );
 
-    // Send A: the empty flow.
+    // Send A: the empty flow, as a snapshot.
     scheduler.flush();
     expect(sender.sent).toHaveLength(1);
 
-    // Send B: one node. Overlaps A, and finishes first.
+    // Send B: one node, on A's version. Overlaps A, and finishes first.
     doc.addNode(mkNode("n1"));
     scheduler.flush();
     expect(sender.sent).toHaveLength(2);
 
     sender.release(1); // B completes
     await Promise.resolve();
-    sender.release(0); // A completes late, carrying the older key
+    sender.release(0); // A completes late
     await Promise.resolve();
     await Promise.resolve();
 
-    // The dispatcher's remembered key must describe B (one node), not A
-    // (empty). If A's key won, going back to an empty flow would look like a
-    // repeat and be skipped.
+    // Going back to an empty flow is a change from B, and is sent as one.
     doc.removeNode("n1");
     scheduler.flush();
     await Promise.resolve();
 
-    expect(sender.sent).toHaveLength(3);
-    expect(sender.sent[2]!.nodes).toHaveLength(0);
+    expect(sender.sent.map((d) => d.sync)).toEqual([
+      { kind: "snapshot", version: 1, flow: { nodes: [], edges: [] } },
+      {
+        kind: "delta",
+        base: 1,
+        version: 2,
+        nodes: [{ id: "n1", type: "Led", data: {}, position: { x: 0, y: 0 } }],
+        removedNodes: [],
+        edges: [],
+        removedEdges: [],
+      },
+      { kind: "delta", base: 2, version: 3, nodes: [], removedNodes: ["n1"], edges: [], removedEdges: [] },
+    ]);
 
     dispatcher.destroy();
   });
@@ -213,15 +222,16 @@ describe("LeadingEdgeScheduler", () => {
 
 describe("FlowUpdateDispatcher with the leading-edge scheduler", () => {
   class RecordingSender implements FlowUpdateSender {
-    readonly sent: FlowUpdate[] = [];
-    async send(update: FlowUpdate): Promise<SendResult> {
-      this.sent.push(update);
+    readonly sent: FlowDispatch[] = [];
+    async send(dispatch: FlowDispatch): Promise<SendResult> {
+      this.sent.push(dispatch);
       return { ok: true };
     }
   }
 
   const WINDOW_MS = 100;
-  const nameOf = (update: FlowUpdate) => (update.nodes[0]?.data as { name?: string })?.name;
+  const nameOf = ({ sync }: FlowDispatch) =>
+    ((sync.kind === "snapshot" ? sync.flow.nodes : sync.nodes)[0]?.data as { name?: string })?.name;
 
   /** A dispatcher whose mount dispatch has landed and whose window has closed. */
   async function settled(doc: FlowDocument) {

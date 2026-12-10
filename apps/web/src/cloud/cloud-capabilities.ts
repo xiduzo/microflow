@@ -171,7 +171,7 @@ export function probeLlmStatuses(
 const figma: CloudCapability = {
   name: "figma",
   // No push: the Bridge ID reaches the runtime through the Figma node's Host
-  // Adapter `prepareData` patch in `buildFlowUpdate`, not a sync command.
+  // Adapter `prepareData` patch in the dispatcher's sync, not a sync command.
   snapshot: () => ({ figma: { uniqueId: bridgeIdOf(useDesignBridgeStore.getState()) } }),
   watchSnapshot: (onChange) => {
     let last = bridgeIdOf(useDesignBridgeStore.getState());

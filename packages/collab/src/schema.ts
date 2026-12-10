@@ -920,10 +920,18 @@ export class FlowDocument {
     return new FlowDocument();
   }
 
-  destroy(): void {
+  /**
+   * Stop observing the doc and leave it intact, for a `FlowDocument` that was
+   * wrapped around a doc somebody else owns (a live room's) just to read it.
+   */
+  detach(): void {
     this.unobserveCache();
     this.nodeCache.clear();
     this.undoManager.destroy();
+  }
+
+  destroy(): void {
+    this.detach();
     this.doc.destroy();
   }
 }

@@ -1,5 +1,5 @@
 import { KeyboardMusicIcon, MusicIcon } from "lucide-react";
-import { button, folder } from "leva";
+import { button, folder } from "../_base/controls";
 import { useMemo, useState } from "react";
 import { NodeHandles } from "../_base/node-handles";
 import { IconWithValue } from "../_base/icon-with-value";

@@ -82,10 +82,12 @@ The room's statement wins and keeps winning for the life of the session, as in
 ADR-0015. A session built with the role already known (a cached `flow.get`)
 starts with that role. `flow.get` never goes stale on its own, because a
 refetched document would be thrown away; so when a flow opens on an answer
-older than 30 seconds, the layout asks once more (`revalidateFlowAccess`). The
-new answer changes the role or refuses the user. Its document is handed to
-the session like any snapshot, which never reaches a session whose socket is
-open.
+older than 30 seconds, the layout asks once more (`revalidateFlowAccess`), and
+asks `flow.getMeta`: the same access rule and the same role, without the
+document. A newer role it answers is carried into the cached `flow.get`
+(`syncFlowAccess`) with that answer's document kept as it was; a refusal
+refuses the user. The settings page reads `flow.getMeta` too, so neither
+downloads the flow's document.
 
 The editing surface follows the session's access in place: the canvas bridge
 takes the new access (`ReactFlowBridge.setAccess`) and nothing is remounted,
@@ -150,7 +152,7 @@ to a demotion during a session.
 | When | What is deleted |
 |---|---|
 | The room closes with a terminal code (4400–4499: revoked, forbidden, flow gone) | this user's copy of the flow |
-| `flow.get` answers `FORBIDDEN` or `NOT_FOUND` | this user's copy of the flow |
+| `flow.get`, or a `flow.getMeta` newer than it, answers `FORBIDDEN` or `NOT_FOUND` | this user's copy of the flow |
 | The user deletes a flow | every user's copy of it on the device |
 | The room grants read access to a copy holding unconfirmed edits | this user's copy of the flow |
 | The user's sign-in ends: they sign out, in this tab or another, or the auth server says the session is over | every copy that user holds, and the device's memory of that user |

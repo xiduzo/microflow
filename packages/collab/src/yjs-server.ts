@@ -242,6 +242,8 @@ export class YjsServer {
   private shuttingDown = false;
   /** Flows discarded by `dropRoom()`; never loaded again by this process. */
   private readonly droppedFlows = new Set<string>();
+  /** Outstanding `prefetch` holds per flow id. */
+  private readonly prefetches = new Map<string, number>();
 
   constructor(options: YjsServerOptions) {
     this.store = options.store;
@@ -318,6 +320,45 @@ export class YjsServer {
     return connection;
   }
 
+  /**
+   * Start loading `flowId`'s room before the caller has decided whether to
+   * `join` it, so the store round trip runs alongside the caller's access
+   * check instead of after it. Returns the release: call it once the socket
+   * has joined, or was refused.
+   *
+   * Loading sends nothing to anyone: a room's bytes reach a socket only
+   * through `join`, which the caller makes after access is confirmed. While
+   * held, a loaded room with no connections is kept (a peer leaving does not
+   * tear it down under a pending join); on the last release it is torn down
+   * as any idle room is, so a refused socket leaves nothing in memory. A load
+   * that fails here is ignored: `join` loads again and reports it.
+   */
+  prefetch(flowId: string): () => void {
+    this.prefetches.set(flowId, (this.prefetches.get(flowId) ?? 0) + 1);
+    const loading = this.getOrCreateRoom(flowId).catch(() => null);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.prefetches.get(flowId) ?? 1) - 1;
+      if (remaining > 0) {
+        this.prefetches.set(flowId, remaining);
+        return;
+      }
+      this.prefetches.delete(flowId);
+      // Released before the load finished: tear the room down once it is in.
+      void loading.then(() => this.releaseIfUnused(flowId));
+    };
+  }
+
+  /** Tear `flowId`'s room down if nobody is connected to it or holding it. */
+  private releaseIfUnused(flowId: string): void {
+    if (this.prefetches.has(flowId)) return;
+    const room = this.rooms.get(flowId);
+    if (!room || room.destroyed || room.connections.size > 0) return;
+    this.releaseIdleRoom(flowId, room);
+  }
+
   /** Detach a connection. Called by `RoomConnection.close()`. */
   leave(connection: RoomConnectionImpl): void {
     const room = this.rooms.get(connection.flowId);
@@ -335,7 +376,8 @@ export class YjsServer {
       `[YJS] Room ${connection.flowId}: ${room.connections.size} connection(s) after disconnect`,
     );
 
-    if (room.connections.size === 0) {
+    // A held room (see `prefetch`) waits for its release instead.
+    if (room.connections.size === 0 && !this.prefetches.has(connection.flowId)) {
       this.releaseIdleRoom(connection.flowId, room);
     }
   }
@@ -637,7 +679,11 @@ export class YjsServer {
     room.lastPersistedAt = at;
     if (room.persistence.isSettled) this.broadcastAck(room, at);
     console.log(`[YJS] Persisted room ${flowId}`);
-    if (room.connections.size === 0 && room.persistence.isSettled) {
+    if (
+      room.connections.size === 0 &&
+      room.persistence.isSettled &&
+      !this.prefetches.has(flowId)
+    ) {
       this.destroyRoom(flowId, room);
     }
   }
@@ -714,6 +760,7 @@ export class YjsServer {
         doc,
         this.store,
         this.persistPolicy,
+        persisted,
         (at) => this.onRoomPersisted(flowId, room, at),
         // Withdraw any ack the room's clients are showing: their edits are
         // only in this process's memory until a retry lands.

@@ -6,6 +6,7 @@ import { EarthIcon, Loader2, Share2, UserPlus, X, Copy, Check, Search, Mail } fr
 import { toast } from "sonner";
 
 import { trpc } from "@/lib/trpc";
+import { invalidateFlowMeta } from "@/lib/flow-cache";
 import { track } from "@/lib/analytics";
 import { isDesktop } from "@/platform/platform";
 import { env } from "@microflow/env/web";
@@ -47,9 +48,7 @@ export function ShareFlowDialog({ flowId, flowName, trigger, open: controlledOpe
 
   const addCollaboratorMutation = useMutation(trpc.flow.addCollaboratorByEmail.mutationOptions({
     onSuccess: (data) => {
-      queryClient.invalidateQueries({
-        queryKey: trpc.flow.get.queryKey({ id: flowId }),
-      });
+      void invalidateFlowMeta(queryClient, flowId);
       queryClient.invalidateQueries({
         queryKey: trpc.flow.pendingInvites.queryKey({ flowId }),
       });
@@ -231,6 +230,8 @@ function PublishSection({ flowId, open }: { flowId: string; open: boolean }) {
       queryKey: trpc.flow.publishInfo.queryKey({ id: flowId }),
     });
     queryClient.invalidateQueries({ queryKey: trpc.community.pathKey() });
+    // `flow.getMeta` carries the published state too.
+    void invalidateFlowMeta(queryClient, flowId);
   };
 
   const publishMutation = useMutation(

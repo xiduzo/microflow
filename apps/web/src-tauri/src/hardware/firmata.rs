@@ -102,7 +102,20 @@ pub(super) struct Found {
 /// Run the shared handshake on an open port. `None` when no Firmata answered
 /// or the port failed.
 pub(super) fn run_probe(port: &mut impl ProbePort) -> Option<Found> {
-    let mut machine = Probe::new(BaudSwitch::InPlace);
+    run_probe_with(port, Probe::new(BaudSwitch::InPlace).switching_to_fast_baud_if(fast_baud_enabled()))
+}
+
+/// Whether the probe switches Microflow's firmware to the fast baud
+/// (`probe::FAST_BAUD`): `MICROFLOW_FAST_BAUD=1`. Off by default until a
+/// board that resets mid-session is reconnected at the first baud (see
+/// `Probe::switching_to_fast_baud`).
+pub(super) fn fast_baud_enabled() -> bool {
+    std::env::var("MICROFLOW_FAST_BAUD").is_ok_and(|v| v == "1")
+}
+
+/// [`run_probe`] with a probe of the caller's (the hardware smoke tests pick
+/// the baud policy).
+pub(super) fn run_probe_with(port: &mut impl ProbePort, mut machine: Probe) -> Option<Found> {
     let mut client = FirmataClient::new();
     let mut observed = Observed::default();
     loop {
@@ -122,8 +135,17 @@ pub(super) fn run_probe(port: &mut impl ProbePort) -> Option<Found> {
             Action::QueryCapabilities => port
                 .write(&client.encode_query_capabilities())
                 .and_then(|()| port.write(&client.encode_query_analog_mapping())),
+            Action::RequestBaud { baud } => port.write(&client.encode_baud_request(baud)),
+            Action::SwitchBaud { baud } => {
+                log::info!("Switching the board to {baud} baud");
+                client.discard_pending();
+                client.baud_ack = None;
+                probe::observe_codec(&mut observed, &client);
+                port.set_baud(baud)
+            }
             Action::Poll { delay_ms } => port.read(delay_ms).map(|bytes| {
                 probe::observe(&mut observed, &client.feed(&bytes));
+                probe::observe_codec(&mut observed, &client);
             }),
             Action::Connected { baud } => return Some(Found { client, baud }),
             Action::NoFirmata => return None,

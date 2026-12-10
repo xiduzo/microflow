@@ -38,6 +38,8 @@ pub fn analog_write_like_arduino(
 /// Drivers reach it via [`RuntimeContext::i2c`](crate::runtime::RuntimeContext::i2c).
 pub trait I2cBus {
     fn i2c_config(&mut self, delay: i32) -> Result<(), RuntimeError>;
+    /// `I2C_CONFIG` with the bus clock (Microflow firmware only).
+    fn i2c_config_clock(&mut self, delay: i32, clock_khz: u16) -> Result<(), RuntimeError>;
     fn i2c_read(&mut self, address: i32, size: i32) -> Result<(), RuntimeError>;
     fn i2c_read_continuous(
         &mut self,
@@ -210,6 +212,11 @@ impl BoardWriter for BufferBoardWriter<'_> {
 impl I2cBus for BufferBoardWriter<'_> {
     fn i2c_config(&mut self, delay: i32) -> Result<(), RuntimeError> {
         self.out.extend_from_slice(&self.client.encode_i2c_config(delay));
+        Ok(())
+    }
+
+    fn i2c_config_clock(&mut self, delay: i32, clock_khz: u16) -> Result<(), RuntimeError> {
+        self.out.extend_from_slice(&self.client.encode_i2c_config_clock(delay, clock_khz));
         Ok(())
     }
 

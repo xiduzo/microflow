@@ -14,7 +14,9 @@
 
 ## Context
 
-A flow update carries the whole flow. The runtime diffs it by node id and
+A flow sync carries the nodes that changed (a delta) or the whole flow (a
+snapshot, [ADR-0005 D7](0005-flow-update-dispatcher.md#flow-sync-snapshot-then-deltas)).
+The runtime compares each node it receives with the one it holds, by id and
 `data`: an unchanged node stays, a changed one is replaced. Replacing is right
 for a node whose settings decide what it is wired to (a pin, a broker, a
 topic), and it is the only safe default. For a node that holds a running
@@ -33,9 +35,10 @@ reads `data` through `config::resolve`, the one resolution step
 `data` it cannot read — so an unreadable config takes the build path and is
 reported exactly as on a build.
 
-**D2 — `update_flow` asks before it replaces.** For a node whose `data`
+**D2 — A flow sync asks before it replaces.** For a node whose `data`
 changed and whose component is of the same type (`component_type()` equals the
-node's instance name), `update_flow` calls `reconfigure`. On `true` the
+node's instance name), `FlowRuntime::sync_flow` calls `reconfigure`. A delta
+and a snapshot take this one path. On `true` the
 component stays: it is not destroyed, not initialized and not started again
 (`on_start` does not run), its pending wakeups stay armed, and the runtime
 records the new `data` as the node's. On `false`, or for a node whose type
@@ -92,6 +95,6 @@ node's behaviour may have changed.
 ## References
 
 - `crates/microflow-core/src/runtime/component.rs` — `Component::reconfigure`.
-- `crates/microflow-core/src/runtime/mod.rs` — `FlowRuntime::update_flow`, step 1.
+- `crates/microflow-core/src/runtime/mod.rs` — `FlowRuntime::sync_flow` → `apply_change`, step 1.
 - `crates/microflow-core/src/nodes/oscillator/runtime.rs`, `smooth/runtime.rs`, `counter/runtime.rs` — the three nodes.
 - `crates/microflow-core/src/runtime/mod.rs` tests — `an_oscillator_whose_wave_changes_keeps_running_from_its_start` and its neighbours.

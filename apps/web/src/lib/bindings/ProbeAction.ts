@@ -4,4 +4,4 @@
  * What the host does next. After every action but the two outcomes it calls
  * [`Probe::advance`] again.
  */
-export type ProbeAction = { "type": "reset", pulseMs: number, } | { "type": "setBaud", baud: number, } | { "type": "queryFirmware" } | { "type": "queryCapabilities" } | { "type": "poll", delayMs: number, } | { "type": "connected", baud: number, } | { "type": "noFirmata" };
+export type ProbeAction = { "type": "reset", pulseMs: number, } | { "type": "setBaud", baud: number, } | { "type": "queryFirmware" } | { "type": "queryCapabilities" } | { "type": "requestBaud", baud: number, } | { "type": "switchBaud", baud: number, } | { "type": "poll", delayMs: number, } | { "type": "connected", baud: number, } | { "type": "noFirmata" };

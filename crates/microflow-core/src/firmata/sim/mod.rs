@@ -79,7 +79,14 @@ pub enum Extension {
     Pixel,
     /// `ConfigurableFirmata`'s `AccelStepper` (sysex `0x62`).
     AccelStepper,
+    /// Microflow's `StandardFirmata` 2.6 I2C extensions: streams with
+    /// intervals of their own, the stop by register, the bus clock in
+    /// `I2C_CONFIG`. Advertised as `PIN_MODE_MICROFLOW_I2C` on the I2C pins.
+    MicroflowI2c,
 }
+
+/// Microflow's `I2C_MAX_QUERIES`.
+const MICROFLOW_I2C_MAX_QUERIES: usize = 12;
 
 /// One pin as the firmware holds it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -160,6 +167,11 @@ pub struct I2cQuery {
     /// `None` when the request carried no register.
     pub register: Option<u8>,
     pub length: usize,
+    /// A stream's own interval (Microflow firmware); `None` reads every
+    /// sampling interval.
+    pub interval_ms: Option<u32>,
+    /// When a stream reads next, on the board's clock.
+    pub due_ms: u64,
 }
 
 /// The host → board stream parser, byte at a time like `FirmataParser::parse`:
@@ -197,6 +209,10 @@ pub struct SimBoard {
     i2c_read_delay_us: u32,
     i2c_devices: BTreeMap<u8, SimI2cDevice>,
     i2c_queries: Vec<I2cQuery>,
+    /// The I2C bus clock (kHz).
+    i2c_clock_khz: u32,
+    /// The board's clock (ms), as the host last set it.
+    clock_ms: u64,
     pixel: Option<PixelStrip>,
     steppers: BTreeMap<u8, SimStepper>,
     matrices: Vec<Max7219Chain>,
@@ -240,6 +256,8 @@ impl SimBoard {
             i2c_read_delay_us: 0,
             i2c_devices: BTreeMap::new(),
             i2c_queries: Vec::new(),
+            i2c_clock_khz: 100,
+            clock_ms: 0,
             pixel: None,
             steppers: BTreeMap::new(),
             matrices: Vec::new(),
@@ -348,6 +366,38 @@ impl SimBoard {
             }
         }
         for query in self.i2c_queries.clone() {
+            if query.interval_ms.is_none() {
+                self.read_and_report(query.address, query.register, query.length);
+            }
+        }
+    }
+
+    /// Set the board's clock (the rig keeps it with its own).
+    pub fn set_clock(&mut self, now_ms: u64) {
+        self.clock_ms = self.clock_ms.max(now_ms);
+    }
+
+    /// When the next stream reads, if any streams.
+    #[must_use]
+    pub fn next_stream_due(&self) -> Option<u64> {
+        self.i2c_queries.iter().filter(|q| q.interval_ms.is_some()).map(|q| q.due_ms).min()
+    }
+
+    /// Run every stream due by `now_ms`, as the sketch's loop does: each on
+    /// its own interval; one that fell more than an interval behind skips.
+    pub fn run_streams(&mut self, now_ms: u64) {
+        self.set_clock(now_ms);
+        for i in 0..self.i2c_queries.len() {
+            let query = self.i2c_queries[i];
+            let Some(interval) = query.interval_ms else { continue };
+            if query.due_ms > now_ms {
+                continue;
+            }
+            let mut due = query.due_ms + u64::from(interval);
+            if due <= now_ms {
+                due = now_ms + u64::from(interval);
+            }
+            self.i2c_queries[i].due_ms = due;
             self.read_and_report(query.address, query.register, query.length);
         }
     }
@@ -463,6 +513,12 @@ impl SimBoard {
     #[must_use]
     pub fn i2c_reads(&self, address: u8) -> usize {
         self.i2c_reads_served.get(&address).copied().unwrap_or(0)
+    }
+
+    /// The I2C bus clock (kHz) the board runs.
+    #[must_use]
+    pub fn i2c_clock_khz(&self) -> u32 {
+        self.i2c_clock_khz
     }
 
     /// The continuous reads the board is streaming, in query order.
@@ -616,7 +672,13 @@ impl SimBoard {
             }
             I2C_CONFIG => {
                 let delay = seven(0);
-                if argv.len() > 1 && delay > 0 {
+                if argv.len() >= 4 && self.extensions.contains(&Extension::MicroflowI2c) {
+                    self.i2c_read_delay_us = delay;
+                    let khz = seven(2);
+                    if (10..=1000).contains(&khz) {
+                        self.i2c_clock_khz = khz;
+                    }
+                } else if argv.len() > 1 && delay > 0 {
                     self.i2c_read_delay_us = delay;
                 }
                 if !self.i2c_enabled {
@@ -643,6 +705,7 @@ impl SimBoard {
         if self.i2c_enabled {
             self.i2c_enabled = false;
             self.i2c_queries.clear();
+            self.i2c_clock_khz = 100;
         }
         self.report_digital.fill(false);
         self.port_inputs.fill(0);
@@ -849,6 +912,35 @@ impl SimBoard {
         let seven = |i: usize| -> usize {
             usize::from(argv.get(i).copied().unwrap_or(0)) | (usize::from(argv.get(i + 1).copied().unwrap_or(0)) << 7)
         };
+        let microflow = self.extensions.contains(&Extension::MicroflowI2c);
+        if microflow && flags & 0x18 == 0x10 && argv.len() == 8 {
+            let (register, length, interval) = (seven(2) as u8, seven(4), (seven(6) as u32).max(1));
+            let due_ms = self.clock_ms + u64::from(interval);
+            let stream = I2cQuery { address, register: Some(register), length, interval_ms: Some(interval), due_ms };
+            if let Some(q) = self
+                .i2c_queries
+                .iter_mut()
+                .find(|q| q.interval_ms.is_some() && q.address == address && q.register == Some(register))
+            {
+                *q = stream;
+            } else if self.i2c_queries.len() >= MICROFLOW_I2C_MAX_QUERIES {
+                self.send_string("too many queries");
+            } else {
+                self.i2c_queries.push(stream);
+            }
+            return;
+        }
+        if microflow && flags & 0x18 == 0x18 && argv.len() == 4 {
+            let register = seven(2) as u8;
+            if let Some(at) = self
+                .i2c_queries
+                .iter()
+                .position(|q| q.interval_ms.is_some() && q.address == address && q.register == Some(register))
+            {
+                self.i2c_queries.remove(at);
+            }
+            return;
+        }
         let (register, length) = if argv.len() == 6 {
             (Some(seven(2) as u8), seven(4))
         } else {
@@ -866,7 +958,7 @@ impl SimBoard {
                 if self.i2c_queries.len() >= I2C_MAX_QUERIES {
                     self.send_string("too many queries");
                 } else {
-                    self.i2c_queries.push(I2cQuery { address, register, length });
+                    self.i2c_queries.push(I2cQuery { address, register, length, interval_ms: None, due_ms: 0 });
                 }
             }
             _ => {
@@ -934,12 +1026,15 @@ impl SimBoard {
             for (mode, resolution) in pin.caps.modes() {
                 frame.extend([mode, resolution]);
             }
-            if pin.caps.digital {
-                for extension in &self.extensions {
-                    frame.extend(match extension {
-                        Extension::Pixel => [super::PIN_MODE_PIXEL, 1],
-                        Extension::AccelStepper => [super::PIN_MODE_STEPPER, 21],
-                    });
+            for extension in &self.extensions {
+                match extension {
+                    Extension::Pixel if pin.caps.digital => frame.extend([super::PIN_MODE_PIXEL, 1]),
+                    Extension::AccelStepper if pin.caps.digital => frame.extend([super::PIN_MODE_STEPPER, 21]),
+                    // Streams and the bus clock; the sim has no baud.
+                    Extension::MicroflowI2c if pin.caps.i2c => {
+                        frame.extend([super::PIN_MODE_MICROFLOW_I2C, 0x03]);
+                    }
+                    _ => {}
                 }
             }
             frame.push(127);

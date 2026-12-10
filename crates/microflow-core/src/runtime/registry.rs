@@ -176,7 +176,8 @@ impl ComponentRegistry {
         self.register::<nodes::gate::runtime::Gate>("Gate");
         self.register::<nodes::range_map::runtime::RangeMap>("RangeMap");
         self.register::<nodes::smooth::runtime::Smooth>("Smooth");
-        #[cfg(feature = "js")]
+        // The JS engine is the host's (ADR-0059): boa in process with `js`,
+        // or one the host installs.
         self.register::<nodes::function::runtime::Function>("Function");
 
         // cloud (sans-IO; the host's `EffectsSink::perform_cloud` does the I/O).

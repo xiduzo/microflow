@@ -67,6 +67,51 @@ pub fn nano_saturated_analog_stream() -> Vec<u8> {
     parse(include_str!("nano_ch340_analog_saturated.hex"))
 }
 
+/// The recorded firmware report, as Microflow's `StandardFirmata` 2.6 sends it.
+#[must_use]
+pub fn microflow_firmware_report() -> Vec<u8> {
+    let mut report = nano_firmware_report();
+    // [F0, 79, major, minor, name.., F7]
+    report[3] = 6;
+    report
+}
+
+/// The recorded capability and analog-mapping answers as Microflow's
+/// `StandardFirmata` sends them: its I2C pins also advertise
+/// [`PIN_MODE_MICROFLOW_I2C`](super::PIN_MODE_MICROFLOW_I2C) with the
+/// `features` bit set.
+#[must_use]
+pub fn microflow_capabilities(features: u8) -> Vec<u8> {
+    let recorded = nano_capabilities();
+    let mut out = Vec::with_capacity(recorded.len() + 8);
+    let end = recorded.iter().position(|&b| b == super::END_SYSEX).expect("a capability frame");
+    let mut pin_has_i2c = false;
+    let mut i = 0;
+    while i <= end {
+        let b = recorded[i];
+        if i >= 2 && i < end && b == 0x7F {
+            if pin_has_i2c {
+                out.extend([super::PIN_MODE_MICROFLOW_I2C, features]);
+            }
+            pin_has_i2c = false;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if i >= 2 && i + 1 < end {
+            // a (mode, resolution) pair
+            pin_has_i2c |= b == super::MODE_I2C;
+            out.extend([b, recorded[i + 1]]);
+            i += 2;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    out.extend_from_slice(&recorded[end + 1..]);
+    out
+}
+
 /// A board on a simulated clock: it boots when reset, announces itself, and
 /// answers the handshake's queries with the recorded bytes after the recorded
 /// delays. Bytes written at another baud than its sketch's are noise to it,
@@ -80,6 +125,12 @@ pub struct ScriptedBoard {
     resets_on_dtr: bool,
     answers_capabilities: bool,
     noise_after_baud_switch: Vec<u8>,
+    /// Microflow's firmware: its feature bits ([`microflow_capabilities`]).
+    microflow: Option<u8>,
+    /// The bridge cannot carry [`FAST_BAUD`](super::probe::FAST_BAUD).
+    bridge_without_fast_baud: bool,
+    /// A baud switch not yet confirmed: the baud to go back to, and when.
+    baud_revert: Option<(u32, f64)>,
     resets: usize,
     /// When the bootloader hands over to the sketch, and when the sketch has
     /// announced itself and serves its input.
@@ -87,8 +138,9 @@ pub struct ScriptedBoard {
     ready_at: f64,
     /// When the board has finished sending everything it owes so far.
     busy_until: f64,
-    /// What the board has sent or will send: when each chunk is complete.
-    outbox: VecDeque<(f64, Vec<u8>)>,
+    /// What the board has sent or will send: when each chunk is complete, and
+    /// the baud it went out at (`None`: line noise, heard at any baud).
+    outbox: VecDeque<(f64, Vec<u8>, Option<u32>)>,
     /// Input not yet forming a whole query.
     pending: Vec<u8>,
 }
@@ -105,6 +157,9 @@ impl ScriptedBoard {
             resets_on_dtr: true,
             answers_capabilities: true,
             noise_after_baud_switch: Vec::new(),
+            microflow: None,
+            bridge_without_fast_baud: false,
+            baud_revert: None,
             resets: 0,
             sketch_starts_at: f64::NEG_INFINITY,
             ready_at: f64::NEG_INFINITY,
@@ -148,6 +203,30 @@ impl ScriptedBoard {
         self
     }
 
+    /// Microflow's `StandardFirmata` 2.6 with the `features` bit set
+    /// ([`MicroflowFeatures`](super::MicroflowFeatures)): it reports 2.6,
+    /// advertises the features on its I2C pins, and switches its baud when
+    /// asked (with [`MicroflowFeatures::BAUD`](super::MicroflowFeatures::BAUD)).
+    #[must_use]
+    pub fn microflow(mut self, features: u8) -> Self {
+        self.microflow = Some(features);
+        self
+    }
+
+    /// A bridge chip whose driver cannot set [`FAST_BAUD`](super::probe::FAST_BAUD):
+    /// nothing gets through at it.
+    #[must_use]
+    pub fn bridge_without_fast_baud(mut self) -> Self {
+        self.bridge_without_fast_baud = true;
+        self
+    }
+
+    /// The baud the sketch runs at now.
+    #[must_use]
+    pub fn sketch_baud(&self) -> Option<u32> {
+        self.sketch_baud
+    }
+
     /// How many times the board has been reset.
     #[must_use]
     pub fn resets(&self) -> usize {
@@ -162,11 +241,23 @@ impl ScriptedBoard {
         self.resets += 1;
         self.outbox.clear();
         self.pending.clear();
+        // A reset starts the sketch at its default baud.
+        if let Some((baud, _)) = self.baud_revert.take() {
+            self.sketch_baud = Some(baud);
+        }
+        if self.microflow.is_some() && self.sketch_baud.is_some() {
+            self.sketch_baud = Some(super::probe::FIRST_BAUD);
+        }
         self.ready_at = now + self.boot_ms;
         self.sketch_starts_at = self.ready_at - NANO_BLINK_MS.min(self.boot_ms);
         self.busy_until = self.ready_at;
         if self.sketch_baud.is_some() {
-            self.outbox.push_back((self.ready_at, nano_boot_announcement()));
+            let mut announcement = nano_boot_announcement();
+            if self.microflow.is_some() {
+                announcement.truncate(3);
+                announcement.extend(microflow_firmware_report());
+            }
+            self.outbox.push_back((self.ready_at, announcement, self.sketch_baud));
         }
     }
 
@@ -175,7 +266,7 @@ impl ScriptedBoard {
         self.host_baud = baud;
         if !self.noise_after_baud_switch.is_empty() {
             let noise = std::mem::take(&mut self.noise_after_baud_switch);
-            self.outbox.push_front((f64::NEG_INFINITY, noise));
+            self.outbox.push_front((f64::NEG_INFINITY, noise, None));
         }
     }
 
@@ -185,19 +276,34 @@ impl ScriptedBoard {
         self.sketch_starts_at += by;
         self.ready_at += by;
         self.busy_until += by;
-        for (at, _) in &mut self.outbox {
+        for (at, _, _) in &mut self.outbox {
             *at += by;
         }
     }
 
     fn hears_the_host(&self) -> bool {
-        self.sketch_baud == Some(self.host_baud)
+        self.sketch_baud == Some(self.host_baud) && self.line_carries(self.host_baud)
+    }
+
+    fn line_carries(&self, baud: u32) -> bool {
+        !(self.bridge_without_fast_baud && baud == super::probe::FAST_BAUD)
+    }
+
+    /// An unconfirmed baud switch goes back once its time is up.
+    fn settle(&mut self, now: f64) {
+        if let Some((baud, at)) = self.baud_revert {
+            if now >= at {
+                self.sketch_baud = Some(baud);
+                self.baud_revert = None;
+            }
+        }
     }
 
     /// The host writes `bytes` at `now`. The bootloader swallows them — and,
     /// past its first moments, waits for a programmer all over again; the
     /// sketch buffers them through its start-up and answers in order.
     pub fn write(&mut self, now: f64, bytes: &[u8]) {
+        self.settle(now);
         if now < self.sketch_starts_at {
             let bootloader_since = self.ready_at - self.boot_ms;
             if now - bootloader_since > BOOTLOADER_GRACE_MS {
@@ -213,33 +319,59 @@ impl ScriptedBoard {
             let frame: Vec<u8> = self.pending.drain(..=end).collect();
             let (answer, takes) = match frame.as_slice() {
                 [super::START_SYSEX, super::REPORT_FIRMWARE, super::END_SYSEX] => {
-                    (nano_firmware_report(), NANO_QUERY_MS)
+                    let report = if self.microflow.is_some() { microflow_firmware_report() } else { nano_firmware_report() };
+                    (report, NANO_QUERY_MS)
+                }
+                [super::START_SYSEX, super::MICROFLOW_BAUD, a, b, c, super::END_SYSEX] => {
+                    let Some(features) = self.microflow else { continue };
+                    let wanted = u32::from(*a) | (u32::from(*b) << 7) | (u32::from(*c) << 14);
+                    let current = self.sketch_baud.unwrap_or(0);
+                    let client = super::FirmataClient::new();
+                    if features & super::MicroflowFeatures::BAUD == 0 {
+                        (client.encode_baud_request(0), NANO_QUERY_MS)
+                    } else if wanted == current {
+                        self.baud_revert = None;
+                        (client.encode_baud_request(current), NANO_QUERY_MS)
+                    } else {
+                        // Acknowledged at the old baud, then switched.
+                        self.busy_until = self.busy_until.max(now) + NANO_QUERY_MS;
+                        self.outbox.push_back((self.busy_until, client.encode_baud_request(wanted), self.sketch_baud));
+                        self.sketch_baud = Some(wanted);
+                        self.baud_revert = Some((current, self.busy_until + f64::from(super::probe::BOARD_BAUD_REVERT_MS)));
+                        self.pending.clear();
+                        return;
+                    }
                 }
                 [super::START_SYSEX, super::CAPABILITY_QUERY, super::END_SYSEX] if self.answers_capabilities => {
-                    let both = nano_capabilities();
+                    let both = self.capabilities();
                     let split = both.iter().position(|&b| b == super::END_SYSEX).map_or(both.len(), |i| i + 1);
                     (both[..split].to_vec(), NANO_CAPABILITY_MS - 4.0)
                 }
                 [super::START_SYSEX, super::ANALOG_MAPPING_QUERY, super::END_SYSEX] if self.answers_capabilities => {
-                    let both = nano_capabilities();
+                    let both = self.capabilities();
                     let split = both.iter().position(|&b| b == super::END_SYSEX).map_or(both.len(), |i| i + 1);
                     (both[split..].to_vec(), 4.0)
                 }
                 _ => continue,
             };
             self.busy_until = self.busy_until.max(now) + takes;
-            self.outbox.push_back((self.busy_until, answer));
+            self.outbox.push_back((self.busy_until, answer, self.sketch_baud));
         }
+    }
+
+    fn capabilities(&self) -> Vec<u8> {
+        self.microflow.map_or_else(nano_capabilities, microflow_capabilities)
     }
 
     /// Everything the host's port has received by `now` and not yet read.
     pub fn read(&mut self, now: f64) -> Vec<u8> {
+        self.settle(now);
         let mut bytes = Vec::new();
-        while self.outbox.front().is_some_and(|(at, _)| *at <= now) {
-            let (_, chunk) = self.outbox.pop_front().expect("checked");
-            // A sketch at another baud reads as silence (measured: no bytes
-            // at all, not garbage); injected noise has no baud.
-            if self.hears_the_host() || self.sketch_baud.is_none() {
+        while self.outbox.front().is_some_and(|(at, _, _)| *at <= now) {
+            let (_, chunk, baud) = self.outbox.pop_front().expect("checked");
+            // A chunk sent at another baud reads as silence (measured: no
+            // bytes at all, not garbage); injected noise has no baud.
+            if baud.map_or(true, |baud| baud == self.host_baud && self.line_carries(baud)) {
                 bytes.extend(chunk);
             }
         }

@@ -13,7 +13,7 @@ import { useState } from "react";
 import { MODES } from "@/board/board-store";
 import { usePins } from "@/board/board-store";
 import { pinsToOptions } from "@/board/pin-label";
-import { button, folder } from "leva";
+import { button, folder } from "../_base/controls";
 import { PixelEditor } from "./pixel-editor";
 import {
   Dialog,

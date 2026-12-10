@@ -13,7 +13,7 @@ import {
 import { Switch } from "@/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/ui/tooltip";
 import { CloudOffIcon, VariableIcon } from "lucide-react";
-import { button } from "leva";
+import { button } from "../_base/controls";
 import { useMemo } from "react";
 import { toast } from "sonner";
 import { NodeHandles } from "../_base/node-handles";

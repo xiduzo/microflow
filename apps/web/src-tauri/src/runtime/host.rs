@@ -41,8 +41,9 @@
 use crate::hardware::SessionId;
 use crate::runtime::cloud_performer::{CloudPerformer, Reconciled};
 use crate::runtime::event_batch::{EventBatch, Offer};
+use crate::runtime::webview_events::WebviewEvents;
 use crate::runtime::supervisor::{self, CrashGuard, Fault, RuntimeCrash, RuntimeStatus, Verdict};
-use microflow_core::flow::FlowUpdate;
+use microflow_core::flow_sync::{FlowModel, FlowSync};
 use microflow_core::runtime::{
     CloudRequest, CloudRequestKind, ComponentEvent, ComponentValue, Effects,
     EffectsSink, FlowRuntime, NodeDiagnostic, Wakeup, WakeupId,
@@ -84,11 +85,13 @@ pub enum ActorMsg {
     },
     /// The board link ended the connection: drop the port, keep the flow state.
     Disconnect,
-    /// A flow update (`flow_update` command). Replies once the flow is applied
-    /// to the runtime, with the [`Reconciled`] of its MQTT subscriptions: the
-    /// command waits on it, so it returns with the flow's topics subscribed.
+    /// A flow update (`flow_update` command): a snapshot, or a delta on the
+    /// held version (ADR-0005). Replies once the flow is applied to the
+    /// runtime, with the [`Reconciled`] of its MQTT subscriptions: the command
+    /// waits on it, so it returns with the flow's topics subscribed. A delta on
+    /// another version is refused with a `RESYNC_PREFIX` error.
     FlowUpdate {
-        flow: FlowUpdate,
+        sync: FlowSync,
         reply: oneshot::Sender<Result<Reconciled, String>>,
     },
     /// An external component call (`component_call` command).
@@ -203,8 +206,9 @@ impl ActorMsg {
     }
 }
 
-/// Where the actor's events to the webview go: the Tauri `AppHandle` in the
-/// app, a recorder in the tests — the seam that keeps the actor (and its
+/// Where events to the webview go: the actor's through [`WebviewEvents`] (the
+/// webview's channel), the brokers' through the Tauri `AppHandle`, a recorder
+/// in the tests — the seam that keeps the actor (and its
 /// supervision) testable without a Tauri app.
 pub trait HostEvents {
     fn emit<S: Serialize + Clone>(&self, event: &str, payload: S);
@@ -234,13 +238,13 @@ pub fn run_actor(
     rx: UnboundedReceiver<ActorMsg>,
     self_tx: UnboundedSender<ActorMsg>,
     session_ended: Sender<SessionId>,
-    app: AppHandle,
+    events: WebviewEvents,
     rt_handle: Handle,
     cloud: Arc<CloudPerformer>,
 ) -> ActorStopped {
     supervisor::install_panic_hook();
     spawn_actor(rx, move || {
-        Actor::new(app, rt_handle, cloud, self_tx, session_ended, Box::new(FlowRuntime::new))
+        Actor::new(events, rt_handle, cloud, self_tx, session_ended, Box::new(FlowRuntime::new))
     })
 }
 
@@ -607,8 +611,10 @@ struct Actor<E: HostEvents> {
     /// The live session's pin table (`FirmataSession.pinsJson` shape), kept so
     /// a respawned runtime is seeded exactly as the connect seeded the last one.
     pins_json: Option<String>,
-    /// Last flow, re-applied on (re)connect for clean board init.
-    last_flow: Option<FlowUpdate>,
+    /// The flow as the editor last synced it, kept apart from the runtime so a
+    /// rebuilt one (on (re)connect, after a panic) starts on it as a snapshot
+    /// at the same version — the editor's next delta still applies.
+    flow: FlowModel,
     /// The crash-loop guard.
     guard: CrashGuard,
     /// The guard tripped: no runtime drives the board until `Restart`.
@@ -658,7 +664,7 @@ impl<E: HostEvents> Actor<E> {
             epoch: 0,
             session: None,
             pins_json: None,
-            last_flow: None,
+            flow: FlowModel::new(),
             guard: CrashGuard::default(),
             halted: false,
             halt_crash: None,
@@ -864,10 +870,12 @@ impl<E: HostEvents> Actor<E> {
     /// Re-apply the last flow to the current runtime: clean pin-mode/reporting
     /// init on the board.
     fn apply_last_flow(&mut self) {
-        if let Some(flow) = self.last_flow.clone() {
+        if let Some(snapshot) = self.flow.to_snapshot() {
             self.set_now();
-            let effects = self.rt.update_flow(flow);
-            self.apply(effects);
+            match self.rt.sync_flow(snapshot) {
+                Ok(effects) => self.apply(effects),
+                Err(e) => log::error!("[actor] a snapshot was refused: {e}"),
+            }
         }
     }
 
@@ -937,16 +945,30 @@ impl<E: HostEvents> Actor<E> {
                 self.session = None;
                 log::info!("[actor] board disconnected");
             }
-            ActorMsg::FlowUpdate { flow, reply } if self.halted => {
+            ActorMsg::FlowUpdate { sync, reply } if self.halted => {
                 // Kept for the restart (which reconciles the subscriptions),
                 // but not running: say so rather than ack it.
-                self.last_flow = Some(flow);
-                let _ = reply.send(Err(HALTED.to_string()));
+                let kept = self.flow.apply(sync).map_err(|e| e.to_string());
+                let _ = reply.send(Err(kept.err().unwrap_or_else(|| HALTED.to_string())));
             }
-            ActorMsg::FlowUpdate { flow, reply } => {
-                self.last_flow = Some(flow.clone());
-                self.set_now();
-                let effects = self.rt.update_flow(flow);
+            ActorMsg::FlowUpdate { sync, reply } => {
+                // The actor's copy decides: a delta it cannot take is the
+                // editor's to answer with a snapshot, and the runtime never
+                // sees it.
+                if let Err(e) = self.flow.apply(sync.clone()) {
+                    let _ = reply.send(Err(e.to_string()));
+                    return true;
+                }
+                let effects = match self.rt.sync_flow(sync) {
+                    Ok(effects) => effects,
+                    // The runtime is on another version than the actor's copy
+                    // (it cannot be: each rebuild starts it on the copy). Put
+                    // it on the copy.
+                    Err(e) => {
+                        log::warn!("[actor] runtime refused a flow update the actor took ({e}); resyncing it");
+                        self.flow.to_snapshot().and_then(|s| self.rt.sync_flow(s).ok()).unwrap_or_default()
+                    }
+                };
                 self.apply(effects);
                 // The webview has every event up to and including this update's
                 // on its way before the command resolves.
@@ -1204,6 +1226,12 @@ mod hardware_smoke;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microflow_core::flow::FlowUpdate;
+
+    /// A whole flow as the `flow_update` command carries it.
+    fn snapshot(flow: FlowUpdate) -> FlowSync {
+        FlowSync::Snapshot { version: 0, flow }
+    }
     use crate::runtime::services::RecordingMqttBrokers;
     use microflow_core::flow::{FlowEdge, FlowNode, Position};
 
@@ -1585,7 +1613,7 @@ mod tests {
 
         fn send_flow(&mut self, nodes: Vec<FlowNode>) -> Result<FlowReply, oneshot::error::TryRecvError> {
             let (reply, mut rx) = oneshot::channel();
-            assert!(self.actor.step(ActorMsg::FlowUpdate { flow: FlowUpdate { nodes, edges: vec![] }, reply }));
+            assert!(self.actor.step(ActorMsg::FlowUpdate { sync: snapshot(FlowUpdate { nodes, edges: vec![] }), reply }));
             rx.try_recv().map(|reply| reply.map(|_reconciled| ()))
         }
 
@@ -1735,6 +1763,33 @@ mod tests {
     }
 
     #[test]
+    fn a_respawned_runtime_takes_the_next_delta_and_a_stale_one_asks_for_the_flow() {
+        use microflow_core::flow_sync::{FlowDelta, RESYNC_PREFIX};
+        let mut rig = Rig::connected();
+        let led = |pin: u32| node("led", "Led", serde_json::json!({ "instance": "Led", "pin": pin }));
+        let send = |rig: &mut Rig, sync: FlowSync| {
+            let (reply, mut rx) = oneshot::channel();
+            assert!(rig.actor.step(ActorMsg::FlowUpdate { sync, reply }));
+            rx.try_recv().expect("answered at once").map(|_reconciled| ())
+        };
+        let flow = FlowUpdate { nodes: vec![node("p", "Panicker", serde_json::json!({})), led(13)], edges: vec![] };
+        assert_eq!(send(&mut rig, FlowSync::Snapshot { version: 4, flow }), Ok(()));
+
+        // The panic rebuilds the runtime from the actor's copy, at version 4.
+        rig.call("boom");
+        assert_eq!(rig.actor.rt.flow().version(), Some(4));
+
+        let delta = |base: u64, pin: u32| FlowSync::Delta(FlowDelta { base, version: base + 1, nodes: vec![led(pin)], ..FlowDelta::default() });
+        let refused = send(&mut rig, delta(3, 12)).expect_err("a delta on version 3");
+        assert!(refused.starts_with(RESYNC_PREFIX), "{refused}");
+        assert_eq!(rig.actor.rt.flow().node("led").unwrap().data["pin"], 13, "a refused delta changes nothing");
+
+        assert_eq!(send(&mut rig, delta(4, 12)), Ok(()));
+        assert_eq!(rig.actor.rt.flow().version(), Some(5));
+        assert_eq!(rig.actor.rt.flow().node("led").unwrap().data["pin"], 12);
+    }
+
+    #[test]
     fn a_panic_lowers_what_the_flow_drove_on_the_sim_board() {
         use microflow_core::firmata::sim::{BoardLayout, SimBoard};
         let mut rig = Rig::connected();
@@ -1746,7 +1801,7 @@ mod tests {
             ],
             edges: vec![],
         };
-        assert!(rig.actor.step(ActorMsg::FlowUpdate { flow, reply }));
+        assert!(rig.actor.step(ActorMsg::FlowUpdate { sync: snapshot(flow), reply }));
         rig.actor.step(ActorMsg::Call { id: "led".into(), method: "true".into(), value: ComponentValue::Bool(true) });
 
         let mut board = SimBoard::new(BoardLayout::uno());
@@ -1782,7 +1837,7 @@ mod tests {
                 nodes: vec![node("led", "Led", serde_json::json!({ "instance": "Led", "pin": 13 }))],
                 edges: vec![],
             };
-            rig.actor.step(ActorMsg::FlowUpdate { flow, reply });
+            rig.actor.step(ActorMsg::FlowUpdate { sync: snapshot(flow), reply });
             rig.actor.step(ActorMsg::Call { id: "led".into(), method: "true".into(), value: ComponentValue::Bool(true) });
             rig.actor
         });

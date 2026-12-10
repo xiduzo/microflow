@@ -152,12 +152,10 @@ impl FlowRuntime {
         //    sent, and every poll starts its cadence over. Same two phases as
         //    `update_flow`, so modes are still set before reporting is switched
         //    on.
-        let (_, desired) = reconcile::gather_wiring(
-            self.components
-                .iter()
-                .map(|(id, c)| (id.as_str(), c.listener_wiring(), c.board_wiring())),
-        );
+        let (_, desired) = self.gather_wiring();
         self.no_ack.clear();
+        // The board forgot its streams with the rest of its RAM.
+        self.streams.clear();
         let fresh = reconcile::AppliedBus::default();
         let plan = reconcile::plan_board(&HashMap::new(), &fresh, &desired);
         self.bus = fresh.after(&desired);
@@ -179,7 +177,7 @@ impl FlowRuntime {
             }
         }
         plan.encode_arm(&mut BufferBoardWriter::new(&mut self.client, out));
-        self.start_and_stop_polls(&plan, reqs);
+        self.start_and_stop_polls(&plan, out, reqs);
     }
 
     /// Once the board has been quiet for [`RESET_STORM_QUIET_MS`], restore the

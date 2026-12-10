@@ -5,6 +5,7 @@
 use super::cloud_performer::Reconciled;
 use super::host::ActorMsg;
 use super::supervisor::RuntimeStatus;
+use super::webview_events::WebviewEvents;
 use crate::codegen::board::{target_by_id, BoardTarget};
 use crate::codegen::credentials::{Credentials, MissingCredential};
 use crate::codegen::GenerationOutcome;
@@ -12,6 +13,7 @@ use crate::AppState;
 use crate::mqtt::broker::BrokerConfig;
 use crate::mqtt::MqttManager;
 use microflow_core::flow::FlowUpdate;
+use microflow_core::flow_sync::FlowSync;
 use microflow_core::runtime::ComponentValue;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -53,33 +55,44 @@ pub struct FrontendBrokerConfig {
 /// still short enough for an edit to feel applied.
 pub const BROKER_GRACE: Duration = Duration::from_secs(2);
 
-/// Update the flow with new nodes and edges
+/// Bring the runtime onto the editor's flow: a snapshot, or a delta on the
+/// version the runtime holds (ADR-0005).
 ///
 /// Flow updates are applied in the order they arrive ([`FlowUpdates`]). The
 /// answer says whether the runtime is on a flow **at least as new** as this
 /// one:
 ///
-/// - `Ok` — this flow was applied, or a newer flow update arrived while this
-///   one was still waiting for its brokers and that one was applied in its
-///   place. An update that was replaced is never applied, and is not an error:
-///   the webview answers an error by sending the flow it has again, and it has
+/// - `Ok` — this update was applied, or a newer one arrived while this one was
+///   still waiting for its brokers and that one was applied in its place. An
+///   update that was replaced is never applied, and is not an error: the
+///   webview answers an error by sending the flow it has again, and it has
 ///   already sent the newer one.
-/// - `Err` — this flow was refused, or the one that replaced it was: the
-///   runtime is on neither.
+/// - `Err` — this update was refused, or the one that replaced it was: the
+///   runtime is on neither. An error that starts with
+///   [`RESYNC_PREFIX`](microflow_core::flow_sync::RESYNC_PREFIX) is a delta
+///   built on another version — one that follows a replaced delta is — and
+///   the webview answers it with a snapshot.
 ///
 /// An update that was replaced answers when the one that replaced it does, not
 /// before: until then nobody knows which flow the runtime ends up on.
 #[tauri::command]
 pub async fn flow_update(
-    flow: FlowUpdate,
+    sync: FlowSync,
     brokers: Option<Vec<FrontendBrokerConfig>>,
     providers: Option<Vec<FrontendProviderConfig>>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    log::info!(
-        "=== FLOW UPDATE COMMAND === {} nodes, {} edges, {} brokers",
-        flow.nodes.len(),
-        flow.edges.len(),
+    log::debug!(
+        "flow update: {} with {} brokers",
+        match &sync {
+            FlowSync::Snapshot { flow, .. } => format!("snapshot of {} nodes, {} edges", flow.nodes.len(), flow.edges.len()),
+            FlowSync::Delta(d) => format!(
+                "delta of {} nodes, {} edges, {} removed",
+                d.nodes.len(),
+                d.edges.len(),
+                d.removed_nodes.len() + d.removed_edges.len()
+            ),
+        },
         brokers.as_ref().map_or(0, std::vec::Vec::len)
     );
 
@@ -89,7 +102,7 @@ pub async fn flow_update(
     // parameter is still accepted so an older frontend does not fail to invoke.
     let _ = providers;
 
-    state.flow_updates.update(flow, brokers.as_deref().unwrap_or_default(), BROKER_GRACE).await
+    state.flow_updates.update(sync, brokers.as_deref().unwrap_or_default(), BROKER_GRACE).await
 }
 
 /// How a flow update ended, and which one it was.
@@ -185,7 +198,7 @@ impl FlowUpdates {
     /// Apply `flow`, having given the brokers in `brokers` that are not
     /// connected `grace` to come up. See [`FlowUpdates`] for the order of
     /// updates and `flow_update` for what the answer means.
-    pub async fn update(&self, flow: FlowUpdate, brokers: &[FrontendBrokerConfig], grace: Duration) -> Result<(), String> {
+    pub async fn update(&self, flow: FlowSync, brokers: &[FrontendBrokerConfig], grace: Duration) -> Result<(), String> {
         let mut number = 0;
         self.arrived.send_modify(|arrived| {
             *arrived += 1;
@@ -217,7 +230,7 @@ impl FlowUpdates {
 
     /// Put `flow` in the actor's queue if update `number` is still the newest
     /// that arrived; `None` if it is not. `Some(Err)` when the actor is gone.
-    fn hand_over(&self, number: u64, flow: FlowUpdate) -> Option<Result<Applying, String>> {
+    fn hand_over(&self, number: u64, flow: FlowSync) -> Option<Result<Applying, String>> {
         let newest = self.arrived.borrow();
         (*newest == number).then(|| send_flow(&self.actor, flow))
     }
@@ -394,12 +407,27 @@ pub async fn runtime_status(state: tauri::State<'_, AppState>) -> Result<Runtime
     rx.await.map_err(|_| "runtime actor dropped the status reply".to_string())
 }
 
+/// Send the actor's events to the webview over `channel` from now on, in place
+/// of any channel attached before (`DesktopRuntimeHost` attaches one on start).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn runtime_events_attach(channel: tauri::ipc::Channel, events: tauri::State<'_, WebviewEvents>) {
+    events.attach(channel);
+}
+
+/// Stop sending to the channel `id`; a later attach is left in place.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn runtime_events_detach(id: u32, events: tauri::State<'_, WebviewEvents>) {
+    events.detach(id);
+}
+
 /// The actor's half of a flow update — queue the flow, wait until it is
 /// applied — without the brokers and the ordering before it: for the actor's
 /// own tests.
 #[cfg(test)]
 pub(crate) async fn apply_flow(actor: &UnboundedSender<ActorMsg>, flow: FlowUpdate) -> Result<(), String> {
-    applied(send_flow(actor, flow)?).await
+    applied(send_flow(actor, FlowSync::Snapshot { version: 0, flow })?).await
 }
 
 /// A flow in the actor's queue: the actor's reply to it.
@@ -412,9 +440,9 @@ type Applying = tokio::sync::oneshot::Receiver<Result<Reconciled, String>>;
 /// emits the pin-mode/reporting init; it re-applies this flow on every
 /// (re)connect and owns the "pending flow" state, so there is no
 /// board-connected branch here.
-fn send_flow(actor: &UnboundedSender<ActorMsg>, flow: FlowUpdate) -> Result<Applying, String> {
+fn send_flow(actor: &UnboundedSender<ActorMsg>, sync: FlowSync) -> Result<Applying, String> {
     let (reply, applying) = tokio::sync::oneshot::channel();
-    actor.send(ActorMsg::FlowUpdate { flow, reply }).map_err(|_| "runtime actor is gone".to_string())?;
+    actor.send(ActorMsg::FlowUpdate { sync, reply }).map_err(|_| "runtime actor is gone".to_string())?;
     Ok(applying)
 }
 

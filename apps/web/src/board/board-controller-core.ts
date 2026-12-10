@@ -19,8 +19,8 @@
 // - the board store, written through `publish`, so a latched engine fault can
 //   never be painted over by a later phase.
 //
-// Every import below is type-only, so this module pulls in no store, no toast
-// library and no wasm. `board-controller.ts` is the composition root that binds
+// Every import below is type-only or pure, so this module pulls in no store, no
+// toast library and no wasm. `board-controller.ts` is the composition root that binds
 // the real ones; a test binds fakes and drives the whole
 // dispatch → perform → applyPhase sequence without a browser.
 
@@ -28,6 +28,7 @@ import type * as WebSerial from "./web-serial";
 import type * as Analytics from "@/lib/analytics";
 import type { BoardConnection, LinkLoss, ProbeHooks } from "./board-link";
 import type { Clock, TimerHandle } from "./clock";
+import { flashProgressLabel } from "./flash-progress";
 import type { WebSerialPort } from "./serial-port";
 import type {
   BringUpAction,
@@ -37,15 +38,17 @@ import type {
 } from "./wasm";
 import type { BoardState } from "@/lib/bindings/BoardState";
 import type { FlowUpdate as CoreFlowUpdate } from "@/lib/bindings/FlowUpdate";
+import { FlowMirror, type FlowSync } from "@/runtime/flow-sync";
 
 /** The part of a `FlowReactor` this module drives. Named so a test can stand in
  *  for it without a wasm module. */
 /** Whether a flow update reached a live runtime (the dispatcher's `SendResult`
- *  shape). */
-export type FlowApplyResult = { ok: true } | { ok: false; error: string };
+ *  shape). `resync`: a delta built on another version — send the whole flow. */
+export type FlowApplyResult = { ok: true } | { ok: false; error: string; resync?: boolean };
 
 export interface ReactorHandle {
-  applyFlow(flow: CoreFlowUpdate): FlowApplyResult;
+  /** Apply one sync (ADR-0005); `flow` is the whole flow it leaves. */
+  applySync(sync: FlowSync, flow: FlowMirror): FlowApplyResult;
   feedBytes(bytes: Uint8Array): void;
   dispatchToNode(nodeId: string, port: string, value: unknown): void;
   keyEvent(accelerator: string, pressed: boolean): void;
@@ -142,7 +145,9 @@ export class BoardController {
    *  boardless otherwise. */
   private reactor: ReactorHandle | null = null;
   /** Latest core `FlowUpdate`, applied when a board attaches. */
-  private latestFlow: CoreFlowUpdate | null = null;
+  /** The flow the syncs describe, so a runtime that attaches later starts on
+   *  it (as a snapshot at the same version: the next delta still applies). */
+  private readonly flow = new FlowMirror();
   /** The shared bring-up policy machine (lazy: wasm loads on first use). */
   private machinePromise: Promise<BringUpMachine> | null = null;
   private started = false;
@@ -191,21 +196,34 @@ export class BoardController {
   }
 
   /**
-   * Push the latest flow graph to the runtime. Called by `WasmFlowUpdateSender`
-   * on every graph change; stored so a board connecting later starts on the
-   * current flow.
+   * Push one flow sync (a snapshot, or a delta — ADR-0005) to the runtime.
+   * Called by `WasmFlowUpdateSender` on every graph change; the flow it leaves
+   * is kept so a board connecting later starts on the current flow.
    *
    * The result is honest so the dispatcher's retry policy can act on it: the
    * runtime's own verdict when one is up, a failure when the engine is dead,
-   * and success when no runtime exists *yet* (still loading, or swapping
-   * between the boardless and a board-backed one) — the stored flow is applied
-   * the moment one attaches, so there is nothing for a retry to do.
+   * `resync` for a delta on another version than the one held, and success
+   * when no runtime exists *yet* (still loading, or swapping between the
+   * boardless and a board-backed one) — the kept flow is applied the moment
+   * one attaches, so there is nothing for a retry to do.
    */
-  pushFlowUpdate(flow: CoreFlowUpdate): FlowApplyResult {
-    this.latestFlow = flow;
-    if (this.reactor !== null) return this.reactor.applyFlow(flow);
+  pushFlowSync(sync: FlowSync): FlowApplyResult {
+    const held = this.flow.apply(sync);
+    if (!held.ok) return { ok: false, error: held.error, resync: true };
+    if (this.reactor !== null) return this.reactor.applySync(sync, this.flow);
     if (this.engineFault !== null) return { ok: false, error: this.engineFault };
     return { ok: true };
+  }
+
+  /** Push a whole flow, one version past the held one. */
+  pushFlowUpdate(flow: CoreFlowUpdate): FlowApplyResult {
+    return this.pushFlowSync({ kind: "snapshot", version: (this.flow.version ?? 0) + 1, flow });
+  }
+
+  /** Start `reactor` on the kept flow, if there is one. */
+  private startOnFlow(reactor: ReactorHandle): void {
+    const snapshot = this.flow.toSnapshot();
+    if (snapshot !== null) reactor.applySync(snapshot, this.flow);
   }
 
   /**
@@ -255,7 +273,7 @@ export class BoardController {
           return;
         }
         this.reactor = reactor;
-        if (this.latestFlow) reactor.applyFlow(this.latestFlow);
+        this.startOnFlow(reactor);
       } catch (error) {
         console.error("[board-controller] boardless reactor attach failed:", error);
         this.reactor = null;
@@ -363,7 +381,9 @@ export class BoardController {
         }
         if (connection) {
           this.link = connection;
-          await this.dispatch({ type: "probeOk" });
+          // An older build of the bundled firmware: the machine offers the update.
+          const firmware = connection.session.outdatedFirmware();
+          await this.dispatch(firmware ? { type: "probeOutdated", firmware } : { type: "probeOk" });
         } else {
           await this.dispatch({ type: "probeFailed" });
         }
@@ -382,7 +402,7 @@ export class BoardController {
           await this.deps.serial.flashPort(a.port, {
             // The machine's board: identified, or confirmed by the user.
             board: action.board,
-            onProgress: (done, total) => void this.dispatch({ type: "flashProgress", done, total }),
+            onProgress: (progress) => void this.dispatch({ type: "flashProgress", progress }),
           });
           await this.dispatch({ type: "flashOk" });
         } catch (error) {
@@ -404,12 +424,19 @@ export class BoardController {
         this.startRetry();
         break;
       case "notifyFlashProgress": {
-        if (this.attempt?.flashToast !== undefined) {
-          this.attempt.flashToast = this.deps.notify.loading(
-            `Flashing StandardFirmata… ${action.percent}%`,
-            { id: this.attempt.flashToast },
-          );
+        const a = this.attempt;
+        if (!a) break;
+        if (a.flashToast !== undefined) {
+          a.flashToast = this.deps.notify.loading(`Flashing StandardFirmata… ${flashProgressLabel(action.progress)}`, {
+            id: a.flashToast,
+          });
         }
+        this.publish({
+          state: "flashing",
+          port: this.deps.serial.portLabel(a.port.getInfo()),
+          board: a.board,
+          progress: action.progress,
+        });
         break;
       }
       case "notify":
@@ -480,6 +507,7 @@ export class BoardController {
           state: "flashing",
           port: a ? this.deps.serial.portLabel(a.port.getInfo()) : "Serial port",
           board: phase.board,
+          progress: { phase: "syncing", percent: 0 },
         });
         break;
       }
@@ -513,7 +541,8 @@ export class BoardController {
         break;
       case "confirmFlash":
         // No Firmata, and the board is only guessed from a generic USB-serial
-        // chip: the store's `confirmFlash` puts up the shared "Flash as …?"
+        // chip — or (`outdated`) it runs an older build of the bundled
+        // firmware: the store's `confirmFlash` puts up the shared "Flash as …?"
         // prompt (flash-offer.ts), answered via confirmFlash()/declineFlash().
         // The attempt stays: a yes flashes its port.
         this.publish({
@@ -522,6 +551,7 @@ export class BoardController {
           board: phase.board,
           vid: a?.port.getInfo().usbVendorId ?? 0,
           pid: a?.port.getInfo().usbProductId ?? 0,
+          ...(phase.outdated ? { outdated: phase.outdated } : {}),
         });
         break;
       case "error":
@@ -569,7 +599,7 @@ export class BoardController {
       return;
     }
     this.reactor = reactor;
-    if (this.latestFlow) reactor.applyFlow(this.latestFlow);
+    this.startOnFlow(reactor);
     link.attachInbound((bytes) => reactor.feedBytes(bytes));
   }
 

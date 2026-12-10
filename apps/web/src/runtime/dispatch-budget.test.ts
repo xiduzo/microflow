@@ -3,21 +3,20 @@
  * runtime, counted rather than timed.
  *
  * `FlowUpdateDispatcher` is the canvas's only channel into the flow engine —
- * every edit funnels through it and comes out as one `FlowUpdate` crossing into
+ * every edit funnels through it and comes out as one `FlowSync` crossing into
  * Rust (Tauri IPC on the desktop, a wasm call in the browser). Two budgets
  * matter, and both are exact integers:
  *
  * 1. **Crossings.** How many times an edit actually reaches the runtime. A node
  *    the user merely dragged must not, or every drag tears down and rebuilds the
  *    flow's MQTT and Figma subscriptions.
- * 2. **Serialisations.** How much work is spent deciding whether to cross.
- *    `runtimeRelevantKey` sorts and `JSON.stringify`s the entire flow, so on a
- *    large canvas the deciding costs real time — and it used to run twice per
- *    dispatch, once to compare and once to remember.
+ * 2. **Serialisations.** How much work is spent deciding what to cross. Only
+ *    the nodes an edit touched are serialised (to compare against what the
+ *    runtime was sent), so the count must not grow with the flow.
  *
  * Counting `JSON.stringify` calls is a crude instrument, but it is a *stable*
  * one: it does not care how fast the machine is, and it fails loudly if someone
- * reintroduces a second full serialisation of the flow.
+ * reintroduces a serialisation of the whole flow.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -91,9 +90,9 @@ async function setup(nodeCount = 25) {
     scheduler,
     EMPTY_REGISTRY,
   );
-  // Construction requests the initial dispatch; run it — and let it settle, so
-  // the dispatcher has recorded its key — and the tests below start from a
-  // runtime that already holds the current flow.
+  // Construction requests the initial dispatch; run it — and let it settle —
+  // and the tests below start from a runtime that already holds the current
+  // flow.
   scheduler.flush();
   await Promise.resolve();
   return { doc, sender, scheduler, dispatcher };
@@ -107,10 +106,6 @@ describe("dispatch budget — crossings into the runtime", () => {
     for (let i = 0; i < 20; i++) {
       doc.updateNode("n3", { position: { x: i, y: i } });
       scheduler.flush();
-      // The dispatcher records the key it sent only once `send` resolves, so a
-      // skip needs the previous dispatch to have settled. Production gets that
-      // for free — the real scheduler is debounced, so dispatches are never
-      // back-to-back within a microtask the way a manual `flush()` makes them.
       await Promise.resolve();
     }
 
@@ -146,33 +141,31 @@ describe("dispatch budget — crossings into the runtime", () => {
 });
 
 describe("dispatch budget — serialisations per dispatch", () => {
-  test("a dispatch that crosses serialises the flow once, not twice", async () => {
-    const { doc, scheduler } = await setup();
-
-    doc.updateNodeData("n3", { instance: "Led", pin: 9 });
+  /** `JSON.stringify` calls for one edit, on a flow of `nodeCount` nodes. */
+  async function serialisationsFor(nodeCount: number, edit: (doc: FlowDocument) => void) {
+    const { doc, scheduler } = await setup(nodeCount);
+    edit(doc);
     stringifyCalls = 0;
     scheduler.flush();
     await Promise.resolve();
+    return stringifyCalls;
+  }
 
-    // One `runtimeRelevantKey`: computed to compare, then handed to `send` to
-    // remember. Before this branch `send` derived it a second time, so a
-    // dispatch cost two full sorts + stringifies of the whole flow.
-    expect(stringifyCalls).toBe(1);
+  test("a dispatch that crosses serialises what changed, not the flow", async () => {
+    const edit = (doc: FlowDocument) => doc.updateNodeData("n3", { instance: "Led", pin: 9 });
+    const small = await serialisationsFor(25, edit);
+    const large = await serialisationsFor(250, edit);
+    // The changed node, the host state its adapter reads, and the brokers and
+    // providers the sync travels with.
+    expect(small).toBeLessThanOrEqual(3);
+    expect(large).toBe(small);
   });
 
-  test("a skipped dispatch serialises once and stops", async () => {
-    const { doc, scheduler } = await setup();
-    doc.updateNodeData("n3", { instance: "Led", pin: 9 });
-    scheduler.flush();
-    await Promise.resolve();
-
-    // No runtime-relevant change this time: the key is computed, compared,
-    // and the dispatch is dropped before any further work.
-    doc.updateNode("n3", { position: { x: 99, y: 99 } });
-    stringifyCalls = 0;
-    scheduler.flush();
-    await Promise.resolve();
-
-    expect(stringifyCalls).toBe(1);
+  test("a move serialises the moved node and stops", async () => {
+    const edit = (doc: FlowDocument) => doc.updateNode("n3", { position: { x: 99, y: 99 } });
+    const small = await serialisationsFor(25, edit);
+    const large = await serialisationsFor(250, edit);
+    expect(small).toBeLessThanOrEqual(3);
+    expect(large).toBe(small);
   });
 });

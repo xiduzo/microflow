@@ -8,7 +8,7 @@ import { useEffect, useRef } from "react";
 // ./bindings/ during `cargo test`. Always import event-payload types from
 // there so the Rust struct stays the single source of truth.
 import type { BoardState } from "@/lib/bindings/BoardState";
-import type { FlowUpdate } from "@/lib/bindings/FlowUpdate";
+import type { FlowSync } from "@/lib/bindings/FlowSync";
 import type { BoardTarget } from "@/lib/bindings/BoardTarget";
 import type { BrokerStatus } from "@/lib/bindings/BrokerStatus";
 import type { Credentials } from "@/lib/bindings/Credentials";
@@ -57,10 +57,11 @@ type BrokerConfig = {
 
 type Flow = {
   type: "flow_update";
-  // The core `microflow_core::flow::FlowUpdate` shape (ts-rs binding) — the
-  // Rust command deserialises exactly this, so the sender must not pass raw
-  // React Flow nodes/edges (core requires non-optional edge handles).
-  flow: FlowUpdate;
+  // The core `microflow_core::flow_sync::FlowSync` shape (ts-rs binding): a
+  // snapshot or a delta (ADR-0005). The Rust command deserialises exactly
+  // this, so the sender must not pass raw React Flow nodes/edges (core
+  // requires non-optional edge handles).
+  sync: FlowSync;
   brokers?: BrokerConfig[];
   providers?: ProviderConfig[];
 };

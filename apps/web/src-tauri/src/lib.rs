@@ -206,12 +206,15 @@ pub fn run() {
 
             // Spawn the single runtime actor thread: it owns the !Send
             // core::FlowRuntime + the serial port, and applies each turn's
-            // Effects (write bytes, emit "component-event", arm wakeup timers).
+            // Effects (write bytes, send "component-events", arm wakeup timers).
+            // Its webview events go over the channel the page attaches.
+            let webview_events = runtime::webview_events::WebviewEvents::default();
+            tauri::Manager::manage(app, webview_events.clone());
             let stopped = host::run_actor(
                 actor_rx,
                 actor_tx.clone(),
                 session_ended_tx,
-                app.handle().clone(),
+                webview_events,
                 rt_handle,
                 cloud,
             );
@@ -278,6 +281,10 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move { pool.forget_console().await });
                 // The page's agent CLI runs and its flow tool session go with it.
                 cli_llm::page_gone(tauri::Manager::app_handle(webview));
+                // The page's runtime event channel goes with it.
+                if let Some(events) = tauri::Manager::try_state::<runtime::webview_events::WebviewEvents>(webview) {
+                    events.page_gone();
+                }
             }
         })
         .manage(app_state)
@@ -296,6 +303,8 @@ pub fn run() {
             runtime::commands::llm_result,
             runtime::commands::runtime_restart,
             runtime::commands::runtime_status,
+            runtime::commands::runtime_events_attach,
+            runtime::commands::runtime_events_detach,
             runtime::commands::generate_sketch,
             runtime::commands::check_credentials,
             runtime::commands::list_board_targets,

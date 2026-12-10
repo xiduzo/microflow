@@ -7,7 +7,7 @@
 //
 // Needs the generated module: `bun run build:wasm:firmata`.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { BringUpMachine, initSync } from "./generated/microflow_firmata_wasm.js";
 import {
@@ -37,6 +37,10 @@ import type { BringUpAction } from "./wasm";
 initSync({
   module: readFileSync(new URL("./generated/microflow_firmata_wasm_bg.wasm", import.meta.url)),
 });
+
+// A test that runs a whole flash on the fake clock takes 2.5-5 s of wall time on
+// a CI runner, against bun's 5 s default.
+setDefaultTimeout(20_000);
 
 type FakeReactor = ReactorHandle & {
   connection: BoardConnection | null;
@@ -91,6 +95,7 @@ function linked(usb: UsbIdentity = { identified: "uno", guessed: "uno" }) {
       flashPort: async (_port, opts) => {
         flashes += 1;
         flashedBoards.push(opts?.board);
+        opts?.onProgress?.({ phase: "writing", percent: 50 });
         return opts?.board ?? "uno";
       },
       onConnectivity: (handlers) => watchConnectivity(serial, handlers),
@@ -116,7 +121,7 @@ function linked(usb: UsbIdentity = { identified: "uno", guessed: "uno" }) {
         fed: [],
         disposed: false,
         fault: hooks.onEngineFault,
-        applyFlow: () => ({ ok: true }),
+        applySync: () => ({ ok: true }),
         feedBytes(bytes) {
           reactor.fed.push(...bytes);
         },
@@ -442,6 +447,12 @@ describe("auto-flash needs a positively identified board", () => {
 
     expect(h.flashedBoards).toEqual(["uno"]);
     expect(h.states.some((s) => s.state === "confirmFlash")).toBe(false);
+    // The badge shows where the flash is, from the start.
+    const flashing = h.states.flatMap((s) => (s.state === "flashing" ? [s.progress] : []));
+    expect(flashing).toEqual([
+      { phase: "syncing", percent: 0 },
+      { phase: "writing", percent: 50 },
+    ]);
   });
 
   /** The open offer as the store shows it (what the prompt answers with). */

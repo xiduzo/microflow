@@ -45,6 +45,7 @@ struct Host<'a> {
 
 impl EffectsSink for Host<'_> {
     fn write_bytes(&mut self, bytes: &[u8]) {
+        self.board.set_clock(self.now_ms);
         self.board.receive(bytes);
     }
 
@@ -197,12 +198,20 @@ impl SimRig {
         loop {
             let interval = u64::from(self.board.sampling_interval_ms().max(1));
             let next_sample = (self.last_sample_ms + interval).max(self.now_ms);
-            if next_sample > until {
+            let next_stream = self.board.next_stream_due().map(|due| due.max(self.now_ms));
+            let next = next_stream.map_or(next_sample, |s| s.min(next_sample));
+            if next > until {
                 break;
             }
-            self.advance(next_sample - self.now_ms);
-            self.last_sample_ms = next_sample;
-            self.sample();
+            self.advance(next - self.now_ms);
+            if next_stream == Some(next) {
+                self.board.run_streams(next);
+                self.pump();
+            }
+            if next_sample == next {
+                self.last_sample_ms = next_sample;
+                self.sample();
+            }
         }
         self.advance(until - self.now_ms);
     }

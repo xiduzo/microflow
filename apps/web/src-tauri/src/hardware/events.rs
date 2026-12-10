@@ -4,7 +4,7 @@
 //! consistent event naming and payload structure.
 
 use super::port_monitor::SerialPortInfo;
-use super::types::BoardState;
+use super::types::{BoardState, FlashProgress};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::Emitter;
@@ -66,10 +66,11 @@ impl EventEmitter {
     }
 
     /// Emit flashing state
-    pub fn board_flashing(&self, port: &str, board: &str) {
+    pub fn board_flashing(&self, port: &str, board: &str, progress: FlashProgress) {
         self.board_state(&BoardState::Flashing {
             port: port.to_string(),
             board: board.to_string(),
+            progress,
         });
     }
 

@@ -1,4 +1,4 @@
-import { folder } from "leva";
+import { folder } from "../_base/controls";
 import { NodeHandles } from "../_base/node-handles";
 import { NodeContainer, useNodeControls, useNodeData, type BaseNode } from "../_base/_base";
 import { IconWithValue } from "../_base/icon-with-value";

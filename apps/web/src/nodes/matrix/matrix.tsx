@@ -1,6 +1,6 @@
 import { NodeContainer } from "../_base/_base";
 import { NodeHandles } from "../_base/node-handles";
-import { button, folder } from "leva";
+import { button, folder } from "../_base/controls";
 import { useNodeData } from "../_base/_base";
 import { useNodeValue } from "@/nodes/live/node-data";
 import { MatrixDisplay } from "./matrix-display";

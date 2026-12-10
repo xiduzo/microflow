@@ -13,14 +13,21 @@
 //! performs (LLM via `fetch`, MQTT/Figma via WSS) and feeds back through
 //! [`inject_event`](FlowRuntime::inject_event).
 //!
+//! The Function node's JS engine is not in this module (ADR-0059): boa is a
+//! module of its own (`microflow-js-wasm`) the browser loads when a flow has a
+//! Function node and installs here ([`install_function_engine_js`]).
+//!
 //! Every entry point returns the turn's `Effects` as JSON, ready to `JSON.parse`.
 
 use microflow_core::flow::FlowUpdate;
+use microflow_core::function_code::{install_function_engine, wire, FunctionCodeProblem, FunctionEngine, FunctionScript};
+use microflow_core::flow_sync::FlowSync;
 use microflow_core::runtime::{
     figma_announce_actions, midi_device_matches, reconcile_desired, ComponentValue, Effects,
     FlowRuntime as CoreRuntime,
 };
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 /// Install a panic hook so a Rust panic surfaces as a readable `console.error`.
@@ -101,6 +108,22 @@ impl FlowRuntime {
             .map_err(|e| JsError::new(&format!("invalid flow update: {e}")))?;
         self.inner.set_now(now_ms);
         effects_json(&self.inner.update_flow(update))
+    }
+
+    /// Apply a flow sync (`FlowSync` JSON: a snapshot, or a delta on the held
+    /// version — ADR-0005). Returns a `FlowSyncReply` as JSON: the setup
+    /// `Effects`, or `resync` when the delta was built on another version, in
+    /// which case nothing changed and the editor sends the whole flow.
+    ///
+    /// # Errors
+    /// `JsError` if the JSON is not a valid `FlowSync`.
+    #[wasm_bindgen(js_name = syncFlow)]
+    pub fn sync_flow(&mut self, json: &str, now_ms: f64) -> Result<String, JsError> {
+        let sync: FlowSync = serde_json::from_str(json)
+            .map_err(|e| JsError::new(&format!("invalid flow sync: {e}")))?;
+        self.inner.set_now(now_ms);
+        serde_json::to_string(&self.inner.sync_flow_reply(sync))
+            .map_err(|e| JsError::new(&format!("failed to serialize the flow sync reply: {e}")))
     }
 
     /// Feed raw inbound serial bytes. Returns the cascade `Effects`.
@@ -285,6 +308,111 @@ pub fn figma_announce_actions_js(prev_json: &str, next_json: &str) -> Result<Str
         .map_err(|e| JsError::new(&format!("invalid next uids: {e}")))?;
     serde_json::to_string(&figma_announce_actions(&prev, &next))
         .map_err(|e| JsError::new(&format!("failed to serialize figma actions: {e}")))
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// The Function node's JS engine, from `microflow-js-wasm`: an object
+    /// whose `script(code)` makes that module's `FunctionScript`.
+    pub type JsEngine;
+    #[wasm_bindgen(method, catch)]
+    fn script(this: &JsEngine, code: &str) -> Result<JsScript, JsValue>;
+
+    /// A `FunctionScript` of `microflow-js-wasm`.
+    type JsScript;
+    #[wasm_bindgen(method)]
+    fn problem(this: &JsScript) -> String;
+    #[wasm_bindgen(method, catch, js_name = setVariable)]
+    fn set_variable(this: &JsScript, name: &str, value: &[u8]) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    fn run(this: &JsScript, input: &[u8]) -> Result<Vec<u8>, JsValue>;
+    #[wasm_bindgen(method)]
+    fn free(this: &JsScript);
+}
+
+/// Run every Function node built from now on in `engine` — the JS engine
+/// module (`microflow-js-wasm`), loaded apart from this one (ADR-0059). A node
+/// built before any engine was installed makes its script at its next
+/// message. Every call into the engine is synchronous.
+#[wasm_bindgen(js_name = installFunctionEngine)]
+pub fn install_function_engine_js(engine: JsEngine) {
+    install_function_engine(Rc::new(EngineModule(engine)));
+}
+
+/// The JS engine module, as core's [`FunctionEngine`].
+struct EngineModule(JsEngine);
+
+impl FunctionEngine for EngineModule {
+    fn script(&self, code: &str) -> Box<dyn FunctionScript> {
+        match self.0.script(code) {
+            Ok(script) => Box::new(ModuleScript(script)),
+            Err(error) => Box::new(Broken(describe(&error))),
+        }
+    }
+}
+
+/// What a thrown JS value says.
+fn describe(error: &JsValue) -> String {
+    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+}
+
+/// One Function node's script, held in the engine module.
+struct ModuleScript(JsScript);
+
+impl FunctionScript for ModuleScript {
+    fn problem(&self) -> Option<FunctionCodeProblem> {
+        let json = self.0.problem();
+        if json.is_empty() {
+            return None;
+        }
+        serde_json::from_str(&json).ok()
+    }
+
+    fn set_variable(&mut self, name: &str, value: microflow_core::runtime::ComponentValue) {
+        if let Err(error) = self.0.set_variable(name, &wire::encode_value(&value)) {
+            log::warn!("[Function] the JavaScript engine failed: {}", describe(&error));
+        }
+    }
+
+    fn run(
+        &mut self,
+        input: &microflow_core::runtime::ComponentValue,
+    ) -> Option<Result<microflow_core::runtime::ComponentValue, String>> {
+        match self.0.run(&wire::encode_value(input)) {
+            Ok(bytes) => wire::decode_outcome(&bytes),
+            Err(error) => Some(Err(format!("the JavaScript engine failed: {}", describe(&error)))),
+        }
+    }
+}
+
+impl Drop for ModuleScript {
+    fn drop(&mut self) {
+        self.0.free();
+    }
+}
+
+/// A script the engine module would not make: it runs nothing, and says why.
+struct Broken(String);
+
+impl FunctionScript for Broken {
+    fn problem(&self) -> Option<FunctionCodeProblem> {
+        Some(FunctionCodeProblem {
+            message: format!("The JavaScript engine failed: {}", self.0),
+            start_line: 1,
+            start_column: 1,
+            end_line: 1,
+            end_column: 1,
+        })
+    }
+
+    fn set_variable(&mut self, _name: &str, _value: microflow_core::runtime::ComponentValue) {}
+
+    fn run(
+        &mut self,
+        _input: &microflow_core::runtime::ComponentValue,
+    ) -> Option<Result<microflow_core::runtime::ComponentValue, String>> {
+        None
+    }
 }
 
 /// Serialize a turn's `Effects` for the JS host — or return `""` when the turn

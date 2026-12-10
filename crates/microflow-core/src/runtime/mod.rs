@@ -26,6 +26,8 @@ pub mod registry;
 pub mod router;
 pub(crate) mod i2c_throttle;
 mod session;
+#[cfg(test)]
+mod sync_tests;
 pub mod subscriptions;
 pub mod turn_budget;
 pub mod value;
@@ -69,16 +71,22 @@ pub use error::MqttError;
 
 use crate::firmata::FirmataClient;
 use crate::flow::{FlowEdge, FlowNode, FlowUpdate};
+use crate::flow_sync::{FlowChange, FlowModel, FlowSync, FlowSyncError};
 use context::TimerRequest;
 use health::NodeHealth;
 use rustc_hash::FxHashMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The engine-clock timer a polled I2C read runs on, on the id of the node it
 /// is polled for (see `reconcile` and `i2c_throttle`). Handled by the runtime,
 /// never dispatched to the node.
 const I2C_POLL_METHOD: &str = "_i2c_poll";
+
+/// How many I2C streams Microflow's firmware holds (`I2C_MAX_QUERIES` in the
+/// sketch). A flow that reads more distinct registers polls them all from the
+/// host instead.
+pub const I2C_STREAM_SLOTS: usize = 12;
 
 /// Reserved runtime handle names — the `source_handle`s the executor treats as
 /// plumbing rather than edge **Port**s. All are [`INTERNAL_PREFIX`]-prefixed
@@ -137,6 +145,17 @@ impl ComponentLookup for ComponentMapLookup<'_> {
     }
 }
 
+/// A runtime's answer to a [`FlowSync`], as a host hands it to the editor: the
+/// turn's effects, or — for a delta on a version it does not hold — a request
+/// for the whole flow.
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum FlowSyncReply {
+    Applied { effects: Effects },
+    Resync { message: String },
+}
+
 /// The synchronous, single-threaded flow runtime.
 pub struct FlowRuntime {
     /// Sans-IO Firmata codec: encodes outbound ops, decodes inbound bytes, and
@@ -151,8 +170,17 @@ pub struct FlowRuntime {
     /// means nothing: whatever is built by walking it is sorted by the builder
     /// (`reconcile::gather_wiring`, `plan_board`, `session`, `host_input`).
     components: FxHashMap<String, Box<dyn Component>>,
-    /// Last-seen node `data` JSON per id, for the incremental update diff.
+    /// The flow as the editor last synced it, with its version (ADR-0005).
+    flow: FlowModel,
+    /// The `data` each running component was built (or reconfigured) on.
     node_data: HashMap<String, serde_json::Value>,
+    /// Each component's wiring as the last board reconcile gathered it, for
+    /// the components that wire anything: a flow update reconciles the board
+    /// only when a component it touched wires differently.
+    wiring: FxHashMap<String, (Vec<ListenerWiring>, BoardWiring)>,
+    /// The board's pins were re-seeded: the next flow update judges every
+    /// node's pins again, not only the changed ones.
+    pins_changed: bool,
     /// Pins currently reporting, with their analog/digital kind. The
     /// reconciliation target diffed on each `update_flow`.
     report_set: HashMap<u8, bool>,
@@ -163,7 +191,11 @@ pub struct FlowRuntime {
     /// `i2c_throttle`).
     no_ack: i2c_throttle::NoAckThrottle,
     /// Engine-clock time each node's poll started its cadence at, by node id.
+    /// A node is in it exactly while its read is polled on a host timer.
     poll_origin: HashMap<String, f64>,
+    /// The I2C streams on the board (Microflow firmware), by `(address,
+    /// register)`: `(length, interval ms)`. Empty while the host polls.
+    streams: std::collections::BTreeMap<(u8, u8), (u8, u32)>,
     /// Shared emit queue every component pushes into; drained per turn.
     sink: EventSink,
     /// Flow version, bumped on every `update_flow`; stamps inbound events so
@@ -227,11 +259,15 @@ impl FlowRuntime {
             router: FlowRouter::new(),
             registry: ComponentRegistry::new(),
             components: FxHashMap::default(),
+            flow: FlowModel::new(),
             node_data: HashMap::new(),
+            wiring: FxHashMap::default(),
+            pins_changed: false,
             report_set: HashMap::new(),
             bus: reconcile::AppliedBus::default(),
             no_ack: i2c_throttle::NoAckThrottle::default(),
             poll_origin: HashMap::new(),
+            streams: std::collections::BTreeMap::new(),
             sink: EventSink::default(),
             current_sequence: 0,
             now_ms: 0.0,
@@ -281,163 +317,286 @@ impl FlowRuntime {
     pub fn seed_pins(&mut self, pins_json: &str) -> Result<(), serde_json::Error> {
         let infos: Vec<crate::firmata::PinInfo> = serde_json::from_str(pins_json)?;
         self.client.set_profile(crate::firmata::PinProfile::from_pin_infos(&infos));
+        self.pins_changed = true;
         Ok(())
     }
 
     // --- Host entry points (each returns the turn's Effects) -----------------
 
-    /// Rebuild the flow from an update: bump the sequence (so leftover events
-    /// gate out as stale), incrementally diff nodes by id + `data`, build/destroy
-    /// components, reconcile Firmata reporting from the new wiring (emitting
-    /// enable/disable bytes), initialize newly-built hardware (pin modes), and
-    /// rebuild edges. Returns the setup `Effects`.
+    /// Apply one flow sync from the editor (ADR-0005): a snapshot, or a delta
+    /// on the version this runtime holds. What changed — and only that — is
+    /// reconciled: see [`update_flow`](Self::update_flow) for the steps.
+    ///
+    /// # Errors
+    /// [`FlowSyncError::VersionMismatch`] for a delta not built on the held
+    /// version. Nothing changes; the editor answers with a snapshot.
+    pub fn sync_flow(&mut self, sync: FlowSync) -> Result<Effects, FlowSyncError> {
+        let change = self.flow.apply(sync)?;
+        Ok(self.apply_change(&change))
+    }
+
+    /// [`sync_flow`](Self::sync_flow) as a [`FlowSyncReply`].
+    pub fn sync_flow_reply(&mut self, sync: FlowSync) -> FlowSyncReply {
+        match self.sync_flow(sync) {
+            Ok(effects) => FlowSyncReply::Applied { effects },
+            Err(e) => FlowSyncReply::Resync { message: e.to_string() },
+        }
+    }
+
+    /// Apply a whole flow as a snapshot one version past the held one, for a
+    /// caller that keeps no version of its own (tests, benches, tools).
+    ///
+    /// Either way a flow update bumps the sequence (so leftover events gate
+    /// out as stale), builds and destroys the components of the nodes that
+    /// were added, removed or changed (a changed node may take its new data in
+    /// place, ADR-0052), routes the edges that changed, judges the pins of the
+    /// nodes whose node or incoming edges changed, reconciles Firmata
+    /// reporting and the I2C bus when a component's wiring changed, and
+    /// initializes the newly built hardware. Returns the setup `Effects`.
     pub fn update_flow(&mut self, update: FlowUpdate) -> Effects {
-        let FlowUpdate { nodes, edges } = update;
+        let version = self.flow.version().map_or(1, |v| v + 1);
+        let change = self.flow.apply_snapshot(version, update);
+        self.apply_change(&change)
+    }
+
+    /// The flow this runtime holds, with its version.
+    #[must_use]
+    pub fn flow(&self) -> &FlowModel {
+        &self.flow
+    }
+
+    /// Reconcile the runtime to one applied [`FlowChange`]. Its cost follows
+    /// the change, not the flow: nothing here walks every node or edge except
+    /// the board reconcile, and that only when a component's wiring changed.
+    fn apply_change(&mut self, change: &FlowChange) -> Effects {
         self.current_sequence += 1;
         let mut out = Vec::new();
         let mut reqs = ScheduleRequests::default();
 
-        // 1. Diff: removed = present but gone; to_add = new or data-changed.
-        //    A data-changed node whose component takes the change in place
+        // 1. Diff: removed = left the flow; to_add = new or data-changed. A
+        //    data-changed node whose component takes the change in place
         //    (`Component::reconfigure`) is neither: it stays as it is, on its
         //    new `data`. `changed` names every data-changed node, kept or not.
-        let new_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
-        let edges = drop_dangling_edges(edges, &new_ids);
-        let mut removed: Vec<String> = self
-            .components
-            .keys()
-            .filter(|id| !new_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-        let mut to_add: Vec<&FlowNode> = Vec::new();
-        let mut changed: Vec<&FlowNode> = Vec::new();
-        for node in &nodes {
-            let unchanged = self.node_data.get(&node.id).is_some_and(|d| d == &node.data);
-            if unchanged {
+        let mut removed: Vec<String> =
+            change.removed.iter().filter(|id| self.components.contains_key(id.as_str())).cloned().collect();
+        let mut to_add: Vec<String> = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+        let mut reconfigured: Vec<String> = Vec::new();
+        for id in &change.upserted {
+            let Some(node) = self.flow.node(id) else { continue };
+            if self.node_data.get(id).is_some_and(|d| d == &node.data) {
                 continue;
             }
-            changed.push(node);
-            if let Some(component) = self.components.get_mut(&node.id) {
+            changed.push(id.clone());
+            if let Some(component) = self.components.get_mut(id) {
                 // Only the same kind of node can take the change: a node whose
                 // type changed under its id is another component.
                 if component.component_type() == node_instance(node) && component.reconfigure(&node.data) {
-                    self.node_data.insert(node.id.clone(), node.data.clone());
+                    self.node_data.insert(id.clone(), node.data.clone());
+                    reconfigured.push(id.clone());
                     continue;
                 }
-                removed.push(node.id.clone());
+                removed.push(id.clone());
             }
-            to_add.push(node);
+            to_add.push(id.clone());
         }
 
-        // 2. Destroy removed / replaced. A paused loop is released first when
+        // 2. Route the edges that changed: the ones the update named, and the
+        //    ones a node arriving or leaving brought to life or left dangling.
+        //    Every node whose own node or incoming edges changed is judged again.
+        let mut rejudge: BTreeSet<String> = change.upserted.iter().cloned().collect();
+        let edges_changed = self.route_changed_edges(change, &mut rejudge);
+
+        // 3. Destroy removed / replaced. A paused loop is released first when
         //    this update reshapes it; a fan-out warning is re-judged by the
-        //    next turn that runs long, so every update clears it.
-        self.release_paused(&new_ids, &changed, &edges);
+        //    next turn that runs long, so every update clears it. Nodes that
+        //    left the flow lose any badge the runtime put on them — including
+        //    ones that never built.
+        self.release_paused(change, &changed);
         self.health.clear_overloads();
         self.end_reset_storm();
         for id in &removed {
             self.remove_component(id);
             self.node_data.remove(id);
         }
-        // Nodes that left the flow lose any badge the runtime put on them —
-        // including ones that never built, which `removed` cannot see.
-        self.health.retain(|id| new_ids.contains(id));
+        for id in &change.removed {
+            self.health.removed(id);
+        }
 
-        // 3. Build added / replaced. A node that fails to build is not running,
+        // 4. Build added / replaced. A node that fails to build is not running,
         //    so the failure goes on its badge, not only into the log. It never
-        //    enters `node_data`, so every later update retries the build.
-        for node in &to_add {
-            let instance = node_instance(node);
-            self.health.rebuilt(&node.id);
-            match self.registry.create(&node.id, instance, &node.data) {
+        //    enters `node_data`, so the next update that names it tries again.
+        for id in &to_add {
+            let Some(node) = self.flow.node(id) else { continue };
+            let instance = node_instance(node).to_string();
+            let data = node.data.clone();
+            self.health.rebuilt(id);
+            match self.registry.create(id, &instance, &data) {
                 Ok(mut component) => {
                     if let Some(hw) = component.as_hardware_mut() {
                         hw.bind_pins(&self.client.profile);
                     }
-                    self.add_component(&node.id, component);
-                    self.node_data.insert(node.id.clone(), node.data.clone());
+                    self.add_component(id, component);
+                    self.node_data.insert(id.clone(), data);
                 }
                 Err(e) => {
-                    tracing::warn!(node = %node.id, instance, error = %e, "failed to build component");
-                    self.health.build_failed(&node.id, build_failure_message(instance, &e));
+                    tracing::warn!(node = %id, instance, error = %e, "failed to build component");
+                    self.health.build_failed(id, build_failure_message(&instance, &e));
                 }
             }
         }
 
-        // 3b. Judge every running node's pins against the board — every node,
-        //     not just the rebuilt ones, since a newly wired edge can change
-        //     what a pin must do (a Led's `value` port drives PWM).
-        for node in nodes.iter().filter(|n| self.components.contains_key(&n.id)) {
-            let fault = pin_check::problem(node, &edges, &self.client.profile);
-            self.health.pin_fault(&node.id, fault);
+        // 4b. Judge running nodes' pins against the board: the nodes whose node
+        //     or incoming edges changed (a newly wired edge can change what a
+        //     pin must do — a Led's `value` port drives PWM), or every node
+        //     when the edges were replaced whole or the board's pins changed.
+        let judge_all = change.edges_reset || std::mem::take(&mut self.pins_changed);
+        let judged: Vec<String> =
+            if judge_all { self.flow.nodes().map(|n| n.id.clone()).collect() } else { rejudge.into_iter().collect() };
+        for id in judged {
+            if !self.components.contains_key(&id) {
+                continue;
+            }
+            let Some(node) = self.flow.node(&id) else { continue };
+            let fault = pin_check::problem(node, &self.flow.live_edges_at(&id), &self.client.profile);
+            self.health.pin_fault(&id, fault);
         }
 
-        // 4. Recompute the wiring tables + the desired board config from every
-        //    active component, in one walk. The listener tables are runtime
-        //    routing state; the board-wide votes (I2C read-delay) and the reads
-        //    each node polls become the `DesiredBoard` the central reconcile
-        //    planner reconciles.
-        let (tables, desired) = reconcile::gather_wiring(
-            self.components
-                .iter()
-                .map(|(id, c)| (id.as_str(), c.listener_wiring(), c.board_wiring())),
-        );
-        // A throttled read stays throttled for as long as the flow polls it.
-        self.no_ack.settle(desired.i2c_polls.values().map(|p| &p.read));
-
-        // 5. Plan the board reconcile as a pure value — the reporting diff (analog
-        //    per channel, digital per 8-pin PORT) and, against what the board
-        //    already holds (`self.bus`), the bus config and the polls. Every
-        //    protocol quirk lives in `reconcile::plan_board`, not here. An
-        //    update that changes nothing about the board plans nothing and
-        //    writes nothing.
-        let plan = reconcile::plan_board(&self.report_set, &self.bus, &desired);
-        self.bus = self.bus.after(&desired);
-
-        // 5a. Setup phase — emit BEFORE per-node initialize so reporting is off,
-        //     and the bus config is live, before any device's power-on writes. Reporting is switched on in the arm
-        //     phase. (The runtime is rebuilt fresh on each board (re)connect and
-        //     forgets the bus on a board reset, so both write everything again.)
-        plan.encode_setup(&mut BufferBoardWriter::new(&mut self.client, &mut out));
-
-        // Commit the new routing state (the plan already captured what it needs
-        // from the previous `report_set` / `i2c_listeners` above).
-        self.active_pins = desired.report.keys().copied().collect();
-        self.pin_values.retain(|pin, _| desired.report.contains_key(pin));
-        self.pin_listeners = tables.pin_listeners;
-        self.i2c_listeners = tables.i2c_listeners;
-        self.key_listeners = tables.key_listeners;
-        self.midi_listeners = tables.midi_listeners;
-        self.report_set = desired.report;
+        // 5. Reconcile the board — only when a component's wiring changed (a
+        //    node with a pin or a bus address arrived, left, or was set to
+        //    another): the listener tables and the desired board are then
+        //    gathered from every component, and the plan is diffed against
+        //    what the board holds. An unchanged wiring plans nothing.
+        let rewire = removed.iter().chain(&to_add).chain(&reconfigured).any(|id| self.wiring_changed(id));
+        let plan = if rewire {
+            let (tables, desired) = self.gather_wiring();
+            // A throttled read stays throttled for as long as the flow polls it.
+            self.no_ack.settle(desired.i2c_polls.values().map(|p| &p.read));
+            let plan = reconcile::plan_board(&self.report_set, &self.bus, &desired);
+            self.bus = self.bus.after(&desired);
+            // 5a. Setup phase — BEFORE per-node initialize, so reporting is off
+            //     and the bus config is live before any device's power-on
+            //     writes. Reporting is switched on in the arm phase.
+            plan.encode_setup(&mut BufferBoardWriter::new(&mut self.client, &mut out));
+            self.active_pins = desired.report.keys().copied().collect();
+            self.pin_values.retain(|pin, _| desired.report.contains_key(pin));
+            self.pin_listeners = tables.pin_listeners;
+            self.i2c_listeners = tables.i2c_listeners;
+            self.key_listeners = tables.key_listeners;
+            self.midi_listeners = tables.midi_listeners;
+            self.report_set = desired.report;
+            Some(plan)
+        } else {
+            None
+        };
 
         // 6. Initialize newly-built hardware (pin modes + initial output state).
-        let added_ids: Vec<String> = to_add.iter().map(|n| n.id.clone()).collect();
-        for id in &added_ids {
+        for id in &to_add {
             self.start_node(id, &mut out, &mut reqs);
         }
 
-        // 6b. Arm phase — emit AFTER per-node initialize so each input pin is
-        //     in its mode before it reports. Then the polls that started get
-        //     their timers (the first read one interval away, after each
-        //     device's `device_init_writes`) and the ones that ended lose them.
-        plan.encode_arm(&mut BufferBoardWriter::new(&mut self.client, &mut out));
-        self.start_and_stop_polls(&plan, &mut reqs);
+        // 6b. Arm phase — AFTER per-node initialize so each input pin is in its
+        //     mode before it reports. Then the polls that started get their
+        //     timers (the first read one interval away, after each device's
+        //     `device_init_writes`) and the ones that ended lose them.
+        if let Some(plan) = plan {
+            plan.encode_arm(&mut BufferBoardWriter::new(&mut self.client, &mut out));
+            self.start_and_stop_polls(&plan, &mut out, &mut reqs);
+        }
 
-        // 7. Rebuild edges, then drain any init-time emissions. A rejected input
-        //    that no edge feeds any more stops being reported — removing the
-        //    bad edge is how the user fixes it.
-        self.health.retain_inputs(|node, method| {
-            method.starts_with(reserved_handles::INTERNAL_PREFIX)
-                || edges.iter().any(|e| e.target == node && e.target_handle == method)
-        });
-        // The router's indexes are a function of the edge list: most updates
-        // (a node moved, a setting edited) leave it as it was.
-        if !self.router.has_edges(&edges) {
-            self.router.set_edges(edges);
+        // 7. A rejected input that no edge feeds any more stops being reported
+        //    — removing the bad edge is how the user fixes it.
+        if edges_changed {
+            let router = &self.router;
+            self.health.retain_inputs(|node, method| {
+                method.starts_with(reserved_handles::INTERNAL_PREFIX) || router.feeds(node, method)
+            });
         }
         self.finish("update_flow", out, reqs)
     }
 
+    /// Bring the router in line with the flow's live edges after `change`;
+    /// whether any routed edge changed. The targets of the edges that changed
+    /// go into `rejudge`.
+    fn route_changed_edges(&mut self, change: &FlowChange, rejudge: &mut BTreeSet<String>) -> bool {
+        if change.edges_reset {
+            self.router.clear();
+            for (key, order, edge) in self.flow.live_edges() {
+                self.router.insert(key.to_string(), order, edge.clone());
+            }
+            let dangling = self.flow.edge_count() - self.router.edge_count();
+            if dangling > 0 {
+                // A shared document can hold them (a node deleted while a
+                // collaborator wired it, or a flow persisted by an older
+                // client). They are inert — they never fire and an aggregating
+                // input skips them — so they stay out of the router and out of
+                // loop detection, and get no badge.
+                tracing::warn!(dropped = dangling, "dropped edges to nodes not in the flow");
+            }
+            return true;
+        }
+        let mut changed = false;
+        for (key, old) in &change.edges_out {
+            if self.router.remove(key).is_some() {
+                rejudge.insert(old.target.clone());
+                changed = true;
+            }
+        }
+        let mut keys: BTreeSet<&str> = change.edges_in.iter().map(String::as_str).collect();
+        for id in change.upserted.iter().chain(&change.removed) {
+            keys.extend(self.flow.incident(id));
+        }
+        for key in keys {
+            match (self.router.contains(key), self.flow.live_edge(key)) {
+                (true, None) => {
+                    if let Some(edge) = self.router.remove(key) {
+                        rejudge.insert(edge.target);
+                        changed = true;
+                    }
+                }
+                (false, Some((order, edge))) => {
+                    rejudge.insert(edge.target.clone());
+                    self.router.insert(key.to_string(), order, edge.clone());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// Whether `id`'s component (or its absence) wires differently from what
+    /// the last board reconcile gathered for it.
+    fn wiring_changed(&self, id: &str) -> bool {
+        let now = self.components.get(id).map(|c| (c.listener_wiring(), c.board_wiring())).filter(wires);
+        now.as_ref() != self.wiring.get(id)
+    }
+
+    /// Gather every component's wiring into the inbound routing tables and the
+    /// [`DesiredBoard`], and remember each component's share of it.
+    fn gather_wiring(&mut self) -> (reconcile::ListenerTables, DesiredBoard) {
+        // In node-id order: where two nodes want one pin differently, the
+        // outcome must not follow the component map's iteration order.
+        let mut wirings: Vec<(&str, Vec<ListenerWiring>, BoardWiring)> = self
+            .components
+            .iter()
+            .map(|(id, c)| (id.as_str(), c.listener_wiring(), c.board_wiring()))
+            .collect();
+        wirings.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        self.wiring = wirings
+            .iter()
+            .map(|(id, listeners, board)| ((*id).to_string(), (listeners.clone(), *board)))
+            .filter(|(_, w)| wires(w))
+            .collect();
+        let (tables, mut desired) = reconcile::gather_wiring(wirings);
+        // Only Microflow's firmware takes a bus clock; on it the bus runs fast
+        // when every device on it does.
+        if self.client.has_i2c_streams() && desired.has_i2c_listeners {
+            desired.i2c_clock_khz =
+                Some(if desired.i2c_fast_ok { reconcile::I2C_FAST_KHZ } else { reconcile::I2C_STANDARD_KHZ });
+        }
+        (tables, desired)
+    }
     /// `initialize` (hardware) then `on_start` one freshly built node, putting a
     /// failure on its badge.
     fn start_node(&mut self, id: &str, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
@@ -475,7 +634,7 @@ impl FlowRuntime {
             self.resume_after_reset_storm(&mut out, &mut reqs);
         }
         self.detect_pin_changes();
-        self.drain_i2c_replies(&mut reqs);
+        self.drain_i2c_replies(&mut out, &mut reqs);
         self.drain_firmata_strings();
         self.finish("feed_bytes", out, reqs)
     }
@@ -693,7 +852,7 @@ impl FlowRuntime {
 
     /// Drain decoded I2C replies into seq-stamped `_i2c_reply` events, and
     /// judge each against the polled read it answers (see `i2c_throttle`).
-    fn drain_i2c_replies(&mut self, reqs: &mut ScheduleRequests) {
+    fn drain_i2c_replies(&mut self, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
         if self.client.i2c_data.is_empty() {
             return;
         }
@@ -712,11 +871,11 @@ impl FlowRuntime {
                         i2c_throttle::NO_ACK_LIMIT,
                         i2c_throttle::PROBE_INTERVAL_MS,
                     );
-                    self.reschedule_polls_of(read, reqs);
+                    self.reschedule_polls_of(read, out, reqs);
                 }
                 i2c_throttle::Verdict::Resume(read) => {
                     log::info!("I2C 0x{:02X} register 0x{:02X} answers again; polling it at its interval", read.address, read.register);
-                    self.reschedule_polls_of(read, reqs);
+                    self.reschedule_polls_of(read, out, reqs);
                 }
             }
             let Some(listeners) = self.i2c_listeners.get(&address) else { continue };
@@ -750,17 +909,103 @@ impl FlowRuntime {
         }
     }
 
-    /// Start the timers of the polls the plan started, each on its own
-    /// cadence from now, and cancel the timers of the polls it stopped.
-    fn start_and_stop_polls(&mut self, plan: &reconcile::BoardPlan, reqs: &mut ScheduleRequests) {
+    /// Start the polls the plan started and stop the ones it stopped: as
+    /// streams on the board when its firmware has them and they fit
+    /// ([`I2C_STREAM_SLOTS`]), else on host timers, each on its own cadence
+    /// from now. A flow that crosses the slot count moves every poll across.
+    fn start_and_stop_polls(&mut self, plan: &reconcile::BoardPlan, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
         for id in &plan.i2c_polls_stopped {
-            self.poll_origin.remove(id);
-            reqs.timers.push(TimerRequest::Cancel { node_id: id.clone(), method: I2C_POLL_METHOD.to_string() });
+            self.cancel_poll_timer(id, reqs);
         }
+        let streaming = self.streams_fit();
         for (id, poll) in &plan.i2c_polls_started {
-            self.poll_origin.insert(id.clone(), self.now_ms);
-            self.schedule_poll(id, *poll, reqs);
+            if streaming {
+                self.cancel_poll_timer(id, reqs);
+            } else {
+                self.poll_origin.insert(id.clone(), self.now_ms);
+                self.schedule_poll(id, *poll, reqs);
+            }
         }
+        if streaming {
+            let timed: Vec<String> = self.poll_origin.keys().cloned().collect();
+            for id in timed {
+                self.cancel_poll_timer(&id, reqs);
+            }
+        } else {
+            let untimed: Vec<(String, I2cPoll)> = self
+                .bus
+                .i2c_polls
+                .iter()
+                .filter(|(id, _)| !self.poll_origin.contains_key(*id))
+                .map(|(id, p)| (id.clone(), *p))
+                .collect();
+            for (id, poll) in untimed {
+                self.poll_origin.insert(id.clone(), self.now_ms);
+                self.schedule_poll(&id, poll, reqs);
+            }
+        }
+        self.sync_streams(out);
+    }
+
+    fn cancel_poll_timer(&mut self, node_id: &str, reqs: &mut ScheduleRequests) {
+        if self.poll_origin.remove(node_id).is_some() {
+            reqs.timers.push(TimerRequest::Cancel { node_id: node_id.to_string(), method: I2C_POLL_METHOD.to_string() });
+        }
+    }
+
+    /// Whether the polled reads run as streams on the board: its firmware has
+    /// them, and the distinct registers read fit its slots.
+    fn streams_fit(&self) -> bool {
+        if !self.client.has_i2c_streams() {
+            return false;
+        }
+        let registers: BTreeSet<(u8, u8)> =
+            self.bus.i2c_polls.values().map(|p| (p.read.address, p.read.register)).collect();
+        registers.len() <= I2C_STREAM_SLOTS
+    }
+
+    /// The streams the board should run: one per register read, at the
+    /// fastest interval any node polls it at, its longest length, and the
+    /// probe interval while nothing answers it (`i2c_throttle`).
+    fn wanted_streams(&self) -> std::collections::BTreeMap<(u8, u8), (u8, u32)> {
+        let mut wanted = std::collections::BTreeMap::new();
+        if !self.streams_fit() {
+            return wanted;
+        }
+        for poll in self.bus.i2c_polls.values() {
+            let interval = if self.no_ack.is_throttled(poll.read) {
+                u32::try_from(i2c_throttle::PROBE_INTERVAL_MS).unwrap_or(u32::MAX)
+            } else {
+                poll.interval_ms
+            };
+            let entry = wanted.entry((poll.read.address, poll.read.register)).or_insert((poll.read.length, interval));
+            entry.0 = entry.0.max(poll.read.length);
+            entry.1 = entry.1.min(interval);
+        }
+        wanted
+    }
+
+    /// Bring the board's streams in line with [`wanted_streams`](Self::wanted_streams):
+    /// stop the ones no node reads, arm (or re-arm in place) the new and the
+    /// changed ones. A stream that did not change keeps its cadence.
+    fn sync_streams(&mut self, out: &mut Vec<u8>) {
+        let wanted = self.wanted_streams();
+        for &(address, register) in self.streams.keys() {
+            if !wanted.contains_key(&(address, register)) {
+                out.extend(self.client.encode_i2c_stop_stream(i32::from(address), i32::from(register)));
+            }
+        }
+        for (&(address, register), &(length, interval)) in &wanted {
+            if self.streams.get(&(address, register)) != Some(&(length, interval)) {
+                out.extend(self.client.encode_i2c_stream(
+                    i32::from(address),
+                    i32::from(register),
+                    i32::from(length),
+                    interval,
+                ));
+            }
+        }
+        self.streams = wanted;
     }
 
     /// Ask for `node_id`'s next poll: on its own cadence (engine clock, no
@@ -783,6 +1028,10 @@ impl FlowRuntime {
     /// next one. A timer that outlived its poll asks nothing.
     fn poll_i2c(&mut self, node_id: &str, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
         let Some(&poll) = self.bus.i2c_polls.get(node_id) else { return };
+        if !self.poll_origin.contains_key(node_id) {
+            // Streamed by the board since this timer was armed.
+            return;
+        }
         out.extend_from_slice(&self.client.encode_i2c_read_register(
             i32::from(poll.read.address),
             i32::from(poll.read.register),
@@ -793,7 +1042,15 @@ impl FlowRuntime {
 
     /// `read` was throttled or answered again: every node polling it is put on
     /// its new pace now. A resumed read starts its cadence over.
-    fn reschedule_polls_of(&mut self, read: I2cRead, reqs: &mut ScheduleRequests) {
+    fn reschedule_polls_of(&mut self, read: I2cRead, out: &mut Vec<u8>, reqs: &mut ScheduleRequests) {
+        if !self.streams.is_empty() {
+            // The board re-arms the stream at its new pace; a resumed one
+            // starts its cadence over.
+            let key = (read.address, read.register);
+            self.streams.remove(&key);
+            self.sync_streams(out);
+            return;
+        }
         let resumed = !self.no_ack.is_throttled(read);
         let polls: Vec<(String, I2cPoll)> =
             self.bus.i2c_polls.iter().filter(|(_, p)| p.read == read).map(|(id, p)| (id.clone(), *p)).collect();
@@ -1006,13 +1263,13 @@ impl FlowRuntime {
     /// loop is exactly as runaway as it was, and releasing it would only spend
     /// another full budget on the next stimulus. A released loop that still
     /// runs away is caught and paused again by the next turn.
-    fn release_paused(&mut self, new_ids: &HashSet<&str>, changed: &[&FlowNode], edges: &[FlowEdge]) {
+    fn release_paused(&mut self, change: &FlowChange, changed: &[String]) {
         if self.paused.is_empty() {
             return;
         }
-        let reshaped = self.paused.iter().any(|id| !new_ids.contains(id.as_ref()))
-            || changed.iter().any(|n| self.paused.contains(n.id.as_str()))
-            || turn_budget::edges_touching(&self.paused, edges) != self.paused_edges;
+        let reshaped = change.removed.iter().any(|id| self.paused.contains(id.as_str()))
+            || changed.iter().any(|id| self.paused.contains(id.as_str()))
+            || turn_budget::edges_touching(&self.paused, self.router.edges()) != self.paused_edges;
         if !reshaped {
             return;
         }
@@ -1251,24 +1508,9 @@ fn node_instance(node: &FlowNode) -> &str {
         .unwrap_or("")
 }
 
-/// Drop edges whose source or target is not a node of this update. A shared
-/// document can hold them (a node deleted while a collaborator wired it, or a
-/// flow persisted by an older client); the editor cannot draw or delete them,
-/// so they are not the user's to fix and get no badge. At runtime they are inert
-/// — they never fire and an aggregating input skips them — so dropping them here
-/// only keeps them out of the router and out of loop detection. Handles are not
-/// checked: a node may take open ports its `ports()` does not list (Function's
-/// template variables).
-fn drop_dangling_edges(edges: Vec<FlowEdge>, nodes: &HashSet<&str>) -> Vec<FlowEdge> {
-    let before = edges.len();
-    let kept: Vec<FlowEdge> = edges
-        .into_iter()
-        .filter(|e| nodes.contains(e.source.as_str()) && nodes.contains(e.target.as_str()))
-        .collect();
-    if kept.len() != before {
-        tracing::warn!(dropped = before - kept.len(), "dropped edges to nodes not in the flow");
-    }
-    kept
+/// Whether a component's wiring asks anything of the board or the host.
+fn wires(wiring: &(Vec<ListenerWiring>, BoardWiring)) -> bool {
+    !wiring.0.is_empty() || wiring.1 != BoardWiring::default()
 }
 
 /// The badge text for a node the registry could not build. The node is not
@@ -2366,7 +2608,7 @@ mod tests {
             nodes: vec![node("a", "Gate", json!({ "gate": "or" }))],
             edges: vec![edge("a", "true", "ghost", "value"), edge("ghost", "true", "a", "value")],
         });
-        assert!(rt.router.edges().is_empty(), "dangling edges must not reach the router");
+        assert!(rt.router.edges().next().is_none(), "dangling edges must not reach the router");
         assert!(effects.node_diagnostics.is_empty(), "the user cannot see or delete them, so no badge");
     }
 

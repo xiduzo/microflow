@@ -2,5 +2,5 @@
 
 pub(crate) mod codegen;
 pub(crate) mod config;
-#[cfg(feature = "js")]
+#[cfg(feature = "runtime")]
 pub(crate) mod runtime;

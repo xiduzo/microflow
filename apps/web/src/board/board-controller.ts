@@ -9,7 +9,7 @@
 
 import { toast } from "sonner";
 import { track as trackEvent } from "@/lib/analytics";
-import type { FlowUpdate as CoreFlowUpdate } from "@/lib/bindings/FlowUpdate";
+import type { FlowSync } from "@/runtime/flow-sync";
 import { useBoardStore } from "@/board/board-store";
 import { useDesignBridgeStore } from "@/cloud/design-bridge";
 import { resolveStoredLlmProvider } from "@/ai/llm-performer";
@@ -117,8 +117,7 @@ export const browserBoardDeps: BoardControllerDeps = {
 // no call site needs to know an instance exists.
 const controller = new BoardController(browserBoardDeps);
 
-export const pushFlowUpdate = (flow: CoreFlowUpdate): FlowApplyResult =>
-  controller.pushFlowUpdate(flow);
+export const pushFlowSync = (sync: FlowSync): FlowApplyResult => controller.pushFlowSync(sync);
 export const dispatchToNode = (nodeId: string, port: string, value: unknown): void =>
   controller.dispatchToNode(nodeId, port, value);
 export const keyEvent = (accelerator: string, pressed: boolean): void =>

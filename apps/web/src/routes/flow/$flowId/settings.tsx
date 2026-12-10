@@ -2,7 +2,12 @@ import { useEffect, useState } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { queryClient, trpc } from "@/lib/trpc";
-import { flowChangeEdits, flowDetailOptions, invalidateFlowLists } from "@/lib/flow-cache";
+import {
+    flowChangeEdits,
+    flowMetaOptions,
+    invalidateFlowLists,
+    invalidateFlowMeta,
+} from "@/lib/flow-cache";
 import { applyOptimistic, rollback } from "@/lib/optimistic";
 import { LoadingState } from "@/ui/states/loading-state";
 import { ErrorState } from "@/ui/states/error-state";
@@ -59,11 +64,10 @@ export const Route = createFileRoute("/flow/$flowId/settings")({
 function RouteComponent() {
     const { flowId } = Route.useParams();
 
-    // The layout above reads the same query to build the Flow Session. Read
-    // with the same options, opening this page or focusing the window does not
-    // download the flow's document again.
+    // The flow's metadata only: this page never downloads its document. The
+    // layout's cached `flow.get` stands in until it answers.
     const { data, isLoading, error } = useQuery({
-        ...flowDetailOptions(flowId),
+        ...flowMetaOptions(queryClient, flowId),
         enabled: flowId !== "local",
     });
 
@@ -90,9 +94,7 @@ function RouteComponent() {
                 // refetches, so an earlier answer cannot overwrite a later edit.
                 if (queryClient.isMutating({ mutationKey: trpc.flow.update.mutationKey() }) > 1) return;
                 void invalidateFlowLists(queryClient);
-                void queryClient.invalidateQueries({
-                    queryKey: trpc.flow.get.queryKey({ id: flowId }),
-                });
+                void invalidateFlowMeta(queryClient, flowId);
             },
         })
     );
@@ -234,18 +236,14 @@ function FlowCollaborators(props: {
 
     const removeCollaboratorMutation = useMutation(trpc.flow.removeCollaborator.mutationOptions({
         onSuccess: () => {
-            queryClient.invalidateQueries({
-                queryKey: trpc.flow.get.queryKey({ id: props.flowId }),
-            });
+            void invalidateFlowMeta(queryClient, props.flowId);
             toast.success("Collaborator removed");
         },
     }))
 
     const updateCollaboratorRoleMutation = useMutation(trpc.flow.updateCollaboratorRole.mutationOptions({
         onSuccess: () => {
-            queryClient.invalidateQueries({
-                queryKey: trpc.flow.get.queryKey({ id: props.flowId }),
-            });
+            void invalidateFlowMeta(queryClient, props.flowId);
             toast.success("Collaborator role updated");
         },
     }))

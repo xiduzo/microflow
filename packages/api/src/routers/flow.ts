@@ -12,6 +12,7 @@ import {
   listFlowSummaries,
   listFlows,
   openFlow,
+  openFlowMeta,
   publishFlow,
   unpublishFlow,
   updateFlow,
@@ -58,6 +59,28 @@ export const flowRouter = router({
 
       return {
         ...(await openFlow(flowRecord)),
+        isOwner: role === "owner",
+        role,
+      };
+    }),
+
+  /**
+   * A flow's metadata without its document: name, colour, published state,
+   * owner and collaborators, and the caller's role. What the settings page
+   * reads, and how an opened flow checks its access again. Same access rule
+   * as `get`.
+   */
+  getMeta: protectedProcedure
+    .input(z.object({ id: z.string() }))
+    .query(async ({ ctx, input }) => {
+      const { flow: flowRecord, role } = await requireFlowAccess(
+        input.id,
+        ctx.session.user.id,
+        "viewer"
+      );
+
+      return {
+        ...(await openFlowMeta(flowRecord)),
         isOwner: role === "owner",
         role,
       };

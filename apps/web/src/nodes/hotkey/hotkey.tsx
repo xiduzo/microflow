@@ -1,4 +1,4 @@
-import { button } from "leva";
+import { button } from "../_base/controls";
 import { NodeContainer, useNodeControls, useNodeData, type BaseNode } from "../_base/_base";
 import { NodeHandles } from "../_base/node-handles";
 import { useState } from "react";

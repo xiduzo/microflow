@@ -49,6 +49,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use tauri::Manager;
 
 /// Central orchestrator for all hardware operations.
 ///
@@ -100,6 +101,10 @@ impl HardwareService {
 
         self.app_handle = Some(app_handle.clone());
         self.monitoring.store(true, Ordering::Relaxed);
+        match app_handle.path().app_data_dir() {
+            Ok(dir) => Flasher::remember_bauds_in(&dir),
+            Err(e) => log::warn!("No app data dir; bootloader bauds are kept for this run only: {e}"),
+        }
 
         let monitoring = Arc::clone(&self.monitoring);
         let (answers_tx, flash_answers) = mpsc::channel();
@@ -235,7 +240,11 @@ impl LinkIo for DesktopLinkIo {
     fn flash(&mut self, port: &str, board: BoardType) -> Result<(), String> {
         // The failed probe closed its port on its way out, and the flasher's
         // open retries a port that is still busy: nothing to wait for here.
-        let result = Flasher::flash_standard_firmata(port, board).map_err(|e| e.to_string())?;
+        let events = &self.events;
+        let result = Flasher::flash_standard_firmata_reporting(port, board, &mut |progress| {
+            events.board_flashing(port, board.as_str(), progress);
+        })
+        .map_err(|e| e.to_string())?;
         log::info!("Flash successful: {}", result.message);
         self.flashed = Some(board);
         Ok(())

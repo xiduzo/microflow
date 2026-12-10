@@ -78,7 +78,12 @@ export const VERTICALS: Record<string, VerticalSpec> = {
       "dispatch-port.ts",
       "effects-sink.ts",
       "flow-reactor.ts",
+      // The flow-sync wire shapes and FlowMirror: the board keeps the flow a
+      // later runtime starts on (ADR-0005).
+      "flow-sync.ts",
       "flow-update-dispatcher.ts",
+      // The Function node's code check, for its editor.
+      "function-code.ts",
       "use-desktop-runtime-host.ts",
       "use-flow-update-dispatcher.ts",
       "use-hotkey-events.ts",

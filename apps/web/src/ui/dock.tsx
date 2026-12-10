@@ -1,15 +1,24 @@
 import React, { type PropsWithChildren, useRef } from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 import {
-  motion,
+  LazyMotion,
   MotionValue,
   useMotionValue,
   useSpring,
   useTransform,
 } from "motion/react"
 import type { MotionProps } from "motion/react"
+// `m` components with the animation features handed in by `LazyMotion`, rather
+// than `motion` components that carry every feature (drag, layout) with them.
+import * as m from "motion/react-m"
 
 import { cn } from "@/ui/utils"
+
+// The DOM renderer and animation features (`domAnimation`) arrive in their own
+// chunk, right after the dock first renders. Until then the icons draw at their
+// resting size from the same motion values, so the first paint is unchanged.
+const loadMotionFeatures = () =>
+  import("./dock-motion-features").then((module) => module.default)
 
 export interface DockProps extends VariantProps<typeof dockVariants> {
   className?: string
@@ -66,19 +75,21 @@ const Dock = React.forwardRef<HTMLDivElement, DockProps>(
     }
 
     return (
-      <motion.div
-        ref={ref}
-        onMouseMove={(e) => mouseX.set(e.pageX)}
-        onMouseLeave={() => mouseX.set(Infinity)}
-        {...props}
-        className={cn(dockVariants({ className }), {
-          "items-start": direction === "top",
-          "items-center": direction === "middle",
-          "items-end": direction === "bottom",
-        })}
-      >
-        {renderChildren()}
-      </motion.div>
+      <LazyMotion features={loadMotionFeatures}>
+        <m.div
+          ref={ref}
+          onMouseMove={(e) => mouseX.set(e.pageX)}
+          onMouseLeave={() => mouseX.set(Infinity)}
+          {...props}
+          className={cn(dockVariants({ className }), {
+            "items-start": direction === "top",
+            "items-center": direction === "middle",
+            "items-end": direction === "bottom",
+          })}
+        >
+          {renderChildren()}
+        </m.div>
+      </LazyMotion>
     )
   }
 )
@@ -133,7 +144,7 @@ const DockIcon = ({
   })
 
   return (
-    <motion.div
+    <m.div
       ref={ref}
       style={{ width: scaleSize, height: scaleSize, padding }}
       className={cn(
@@ -144,7 +155,7 @@ const DockIcon = ({
       {...props}
     >
       <div>{children}</div>
-    </motion.div>
+    </m.div>
   )
 }
 

@@ -156,7 +156,11 @@ export class FakeSession {
     this.pins = 0;
   }
   firmwareVersion(): string {
-    return "2.5";
+    return "2.6";
+  }
+  /** The fake board runs the bundled firmware's current build. */
+  outdatedFirmware(): string | undefined {
+    return undefined;
   }
   pinsJson(): string {
     return JSON.stringify(Array.from({ length: this.pins }, (_, pin) => ({ pin })));

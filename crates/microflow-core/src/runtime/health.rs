@@ -48,6 +48,11 @@ struct NodeFaults {
 
 impl NodeFaults {
     fn project(&self) -> Option<(DiagnosticLevel, String)> {
+        self.project_with(true)
+    }
+
+    /// The badge, counting rejected inputs or not.
+    fn project_with(&self, inputs: bool) -> Option<(DiagnosticLevel, String)> {
         if let Some(m) = self.build.as_ref().or(self.start.as_ref()).or(self.runaway.as_ref()) {
             return Some((DiagnosticLevel::Error, m.clone()));
         }
@@ -57,7 +62,7 @@ impl NodeFaults {
         self.resetting
             .as_ref()
             .or(self.overload.as_ref())
-            .or(self.rejected.last().map(|(_, m)| m))
+            .or(self.rejected.last().filter(|_| inputs).map(|(_, m)| m))
             .map(|m| (DiagnosticLevel::Warning, m.clone()))
             .or_else(|| self.pins.clone())
     }
@@ -135,13 +140,18 @@ impl NodeHealth {
         self.rebuilt(id);
     }
 
-    /// Forget (and clear the badge of) every faulted node `keep` rejects — the
-    /// nodes that left the flow, including ones that never built.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        let gone: Vec<String> = self.nodes.keys().filter(|id| !keep(id)).cloned().collect();
-        for id in gone {
-            self.removed(&id);
-        }
+    /// Every node's badge as it would be shown, sorted by node, counting
+    /// rejected inputs or not — for tests that compare two runtimes.
+    #[cfg(test)]
+    pub(crate) fn badges(&self, inputs: bool) -> Vec<(String, Option<(DiagnosticLevel, String)>)> {
+        let mut badges: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|(id, f)| (id.clone(), f.project_with(inputs)))
+            .filter(|(_, badge)| badge.is_some())
+            .collect();
+        badges.sort_by(|a, b| a.0.cmp(&b.0));
+        badges
     }
 
     pub(crate) fn build_failed(&mut self, id: &str, message: String) {

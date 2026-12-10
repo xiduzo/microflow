@@ -420,24 +420,23 @@ export async function listFlowSummaries(userId: string) {
   return { owned, collaborated };
 }
 
+/** The row `openFlow` and `openFlowMeta` start from: what the Flow Access check returned. */
+type OpenedRecord = Pick<
+  typeof flow.$inferSelect,
+  "id" | "name" | "color" | "ownerId" | "createdAt" | "updatedAt" | "publishedAt" | "description"
+>;
+
 /**
- * One flow for the editor: its current document, encoded for the client to
- * initialise from, and everyone on it with their Collab identity.
- * `flowRecord` is the row the Flow Access check returned; the stored document
- * is read here, since that check does not carry it.
+ * The flow's metadata and everyone on it with their Collab identity, and its
+ * stored document when `withDocument`. One round trip's wait: the flow's
+ * people (and document) and the Collab identities are read side by side.
  */
-export async function openFlow(
-  flowRecord: Pick<
-    typeof flow.$inferSelect,
-    "id" | "name" | "color" | "ownerId" | "createdAt" | "updatedAt"
-  >,
-) {
-  // Two independent reads, one round trip's wait: the flow's document and
-  // people, and the Collab identity of everyone on it.
+async function readOpenedFlow(flowRecord: OpenedRecord, withDocument: boolean) {
   const [stored, settings] = await Promise.all([
     db.query.flow.findFirst({
       where: eq(flow.id, flowRecord.id),
-      columns: { ydoc: true },
+      // Never the document unless asked: it is the whole encoded flow.
+      columns: withDocument ? { ydoc: true } : { id: true },
       with: {
         owner: { columns: PERSON_WITH_CONTACT },
         collaborators: {
@@ -468,24 +467,47 @@ export async function openFlow(
   ]);
   if (!stored) throw new FlowLibraryNotFound("flow");
 
-  const { ydoc: storedYdoc, ...people } = stored;
   const settingsOf = new Map(settings.map((row) => [row.userId, row]));
   const identityOf = (userId: string) => collabIdentity(settingsOf.get(userId));
-  const ydoc = currentYdoc(flowRecord.id, storedYdoc);
 
-  return {
+  const meta = {
     id: flowRecord.id,
     name: flowRecord.name,
     color: flowRecord.color,
+    description: flowRecord.description,
+    publishedAt: flowRecord.publishedAt,
     createdAt: flowRecord.createdAt,
     updatedAt: flowRecord.updatedAt,
-    owner: { ...people.owner, ...identityOf(people.owner.id) },
-    collaborators: people.collaborators.map((c) => ({
+    owner: { ...stored.owner, ...identityOf(stored.owner.id) },
+    collaborators: stored.collaborators.map((c) => ({
       ...c,
       user: { ...c.user, ...identityOf(c.user.id) },
     })),
-    ydocBase64: ydoc ? ydoc.toString("base64") : null,
   };
+  const storedYdoc = "ydoc" in stored ? (stored.ydoc as Buffer | null) : null;
+  return { meta, storedYdoc };
+}
+
+/**
+ * One flow as its settings and its share dialog show it: name, colour,
+ * published state, and everyone on it with their Collab identity. Reads no
+ * document, so its cost does not grow with what the flow contains.
+ * `flowRecord` is the row the Flow Access check returned.
+ */
+export async function openFlowMeta(flowRecord: OpenedRecord) {
+  return (await readOpenedFlow(flowRecord, false)).meta;
+}
+
+/**
+ * One flow for the editor: its metadata (as `openFlowMeta`) and its current
+ * document, encoded for the client to initialise from. `flowRecord` is the
+ * row the Flow Access check returned; the stored document is read here, since
+ * that check does not carry it.
+ */
+export async function openFlow(flowRecord: OpenedRecord) {
+  const { meta, storedYdoc } = await readOpenedFlow(flowRecord, true);
+  const ydoc = currentYdoc(flowRecord.id, storedYdoc);
+  return { ...meta, ydocBase64: ydoc ? ydoc.toString("base64") : null };
 }
 
 /**

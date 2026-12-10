@@ -8,8 +8,8 @@ contributors is in one room at once?
 Findings are ordered by expected impact at scale. Each names the file, the
 mechanism, and the smallest fix that addresses it.
 
-> **Status: 12 of 13 items landed.** See [Results](#results) for measurements
-> and [What is not done](#what-is-not-done) for the two that are not. Sections
+> **Status: 13 of 13 items landed.** See [Results](#results) for measurements
+> and [What is not done](#what-is-not-done) for what remains. Sections
 > below describe the problem as found; the fix is in the linked commits.
 > Benchmarks sit beside the code they measure as `*.bench.ts`; `bun run bench`
 > from the repo root runs them all.
@@ -298,6 +298,12 @@ everyone.
 - Tauri v2 supports raw/binary IPC responses; if payload size stays a problem,
   the flow can go over as a length-prefixed binary blob rather than JSON.
 
+**Fix:** the dispatcher sends a `FlowSync` — the whole flow once, then deltas of
+the nodes and edges an edit changed, each on a version — and core applies a
+delta in O(changed) in both hosts. See
+[ADR-0005](../adr/0005-flow-update-dispatcher.md#flow-sync-snapshot-then-deltas)
+and [Flow sync](#flow-sync-one-nodes-settings-changed) below.
+
 Note also `commands.rs:73` logs an `info!` line per flow update, and
 `ipc.ts:172` `console.log`s the entire command payload — including broker
 usernames/passwords and LLM API keys (`gatherBrokers`/`gatherProviders` pass
@@ -454,7 +460,7 @@ Ordered by (impact at scale ÷ effort), not by section number.
 | 10 | Bridge: flush on destroy, dirty-id tracking, edge updates | §10 | ✅ done |
 | 11 | Drag positions over awareness | §10 | ✅ done |
 | 12 | Nested `Y.Map` for `data` | §7 | ✅ done — [ADR-0019](../adr/0019-nested-node-fields-for-concurrent-edits.md) |
-| 13 | Delta `flow_update` IPC command | §6 | ⛔ not done |
+| 13 | Delta `flow_update` IPC command | §6 | ✅ done — [ADR-0005](../adr/0005-flow-update-dispatcher.md#flow-sync-snapshot-then-deltas) |
 
 Item 4b (`useFlowNodes` rebuilding per subscriber) landed alongside item 4.
 
@@ -533,24 +539,30 @@ contributors.
 A real saving, but a modest one in absolute terms — at 300 nodes and 10
 dispatches/second this is ~4.7ms/s of main thread, down from ~7.6ms/s. Worth
 having, not worth celebrating. The IPC payload column is the more interesting
-number, and it is the argument for item 13 below.
+number; item 13 removes it (next table).
+
+### Flow sync: one node's settings changed
+
+The dispatcher sends a delta instead of the whole flow (item 13). Bytes are
+what crosses Tauri IPC or into wasm per dispatch (`bun run bench`); core time
+is parsing and applying what arrives (`cargo bench -p microflow-core --bench
+flow_sync --features runtime`).
+
+| flow size | bytes, whole flow | bytes, delta | core, whole flow | core, delta |
+|---|---|---|---|---|
+| 50 nodes | 10.3 KB | 232 B | 42 µs | 1.8 µs |
+| 200 nodes | 42.3 KB | 232 B | 170 µs | 1.8 µs |
+| 500 nodes | 107.1 KB | 232 B | 486 µs | 2 µs |
+| 1000 nodes | 215.1 KB | 232 B | 904 µs | 2 µs |
+
+The editor's own cost per dispatch at 1000 nodes is 0.18 ms (whole flow:
+0.60 ms). It is still O(flow) in one place: the dispatcher walks the node and
+edge list to find what changed, comparing by object identity, which is cheap.
+A move or a selection sends nothing.
 
 ---
 
 ## What is not done
-
-**Item 13 — delta `flow_update` IPC command.** Not attempted: the Tauri crate
-does not compile in the environment this work was done in (`gdk-3.0` and the
-rest of the GTK stack are absent), so the Rust half could not be built, run, or
-tested. Writing it blind into the desktop runtime would be worse than not
-writing it. `microflow-core` itself compiles and its 484 tests pass, so the
-blocker is specifically the `apps/web/src-tauri` crate.
-
-The measurements above size the prize: 64 KB per dispatch at 300 nodes
-(0.62 MB/s at 10 dispatches/second), 215 KB at 1000 nodes (2.10 MB/s). Core's
-`FlowRuntime::update_flow` already diffs per node on the far side, so this is
-purely the cost of getting there. Worth doing on a machine with the Tauri
-toolchain; not urgent at typical flow sizes.
 
 **Item 12 — nested `Y.Map` for node `data`.** Deliberately not landed in this
 batch, and written up instead as

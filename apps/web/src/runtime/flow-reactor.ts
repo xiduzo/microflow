@@ -17,6 +17,7 @@
 
 import type { FlowEdge } from "@/lib/bindings/FlowEdge";
 import type { FlowUpdate as FlowUpdateShape } from "@/lib/bindings/FlowUpdate";
+import type { FlowSync } from "@/runtime/flow-sync";
 import { applyComponentEvent } from "@/runtime/event-ingest";
 import { createFlowRuntime, figmaAnnounceActions, type Effects } from "@/runtime/wasm";
 import {
@@ -44,7 +45,7 @@ export type { CloudDeps };
 
 /** Whether {@link FlowReactor.applyFlow} reached a live runtime. The same shape
  *  as the dispatcher's `SendResult`. */
-export type FlowApplyResult = { ok: true } | { ok: false; error: string };
+export type FlowApplyResult = { ok: true } | { ok: false; error: string; resync?: boolean };
 
 /** Optional wiring for {@link FlowReactor.attach}. */
 export type AttachOptions = {
@@ -190,28 +191,45 @@ export class FlowReactor implements EffectsSink {
     return reactor;
   }
 
-  /** Apply a flow graph (the core `FlowUpdate` shape; the bridge owns its
-   *  serialisation across the wasm crossing). Reports whether the runtime took
-   *  it, so the dispatcher's retry policy sees a rejected or dead runtime
-   *  instead of a blanket success. */
+  /** The version of the last sync applied, so `applyFlow` can go one past it. */
+  private syncedVersion = 0;
+
+  /** Apply a whole flow (the core `FlowUpdate` shape) as a snapshot one
+   *  version past the last sync. */
   applyFlow(flow: FlowUpdateShape): FlowApplyResult {
+    return this.applySync({ kind: "snapshot", version: this.syncedVersion + 1, flow }, flow);
+  }
+
+  /** Apply one flow sync (ADR-0005; the bridge owns its serialisation across
+   *  the wasm crossing). `flow` is the whole flow the sync leaves — its edges
+   *  animate the wires an event leaves by. Reports whether the runtime took
+   *  it, so the dispatcher's retry policy sees a rejected or dead runtime
+   *  instead of a blanket success, and a delta on another version as a
+   *  `resync`. */
+  applySync(sync: FlowSync, flow: { getEdges(): FlowEdge[] } | FlowUpdateShape): FlowApplyResult {
     if (this.disposed) return { ok: false, error: "the flow runtime was shut down" };
-    this.edges = flow.edges;
-    this.audioSources.clear();
-    for (const node of flow.nodes) {
-      const sources = audioSourcesOf(node.data);
-      if (sources.length > 0) this.audioSources.set(node.id, sources);
-    }
-    // A deleted (or re-pointed) Music node must not keep playing.
-    this.audioPerformer.retain(this.audioSources);
     this.lastFault = null;
-    const effects = this.bridge?.updateFlow(flow, now());
+    const reply = this.bridge?.syncFlow(sync, now());
     // Taken before `reconcile`, whose own faults are not this update's verdict.
     // (Set by `handleFault` from inside the bridge call, hence the widening.)
     const fault = this.lastFault as RuntimeFault | null;
-    this.applyTurn(effects);
+    if (reply?.kind === "resync") return { ok: false, error: reply.message, resync: true };
+
+    this.edges = "getEdges" in flow ? flow.getEdges() : flow.edges;
+    this.syncedVersion = sync.version;
+    if (sync.kind === "snapshot") this.audioSources.clear();
+    const removed = sync.kind === "snapshot" ? [] : sync.removedNodes;
+    for (const id of removed) this.audioSources.delete(id);
+    for (const node of sync.kind === "snapshot" ? sync.flow.nodes : sync.nodes) {
+      const sources = audioSourcesOf(node.data);
+      if (sources.length > 0) this.audioSources.set(node.id, sources);
+      else this.audioSources.delete(node.id);
+    }
+    // A deleted (or re-pointed) Music node must not keep playing.
+    this.audioPerformer.retain(this.audioSources);
+    this.applyTurn(reply?.effects);
     this.reconcile();
-    if (effects !== undefined) return { ok: true };
+    if (reply !== undefined) return { ok: true };
     // The bridge already classified and surfaced the fault (ADR-0017); this
     // only carries its message back to the caller.
     return { ok: false, error: fault?.message ?? "the flow runtime is not running" };

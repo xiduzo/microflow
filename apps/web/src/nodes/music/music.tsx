@@ -1,4 +1,4 @@
-import { button, folder } from "leva";
+import { button, folder } from "../_base/controls";
 import { Disc3Icon, Music4Icon } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { toast } from "sonner";

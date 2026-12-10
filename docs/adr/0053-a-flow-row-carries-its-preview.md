@@ -45,7 +45,12 @@ preview and a preview of another version the same way: as no preview.
 `preview` from the same document:
 
 - `drizzleRoomStore.save` (every room save, and a rename with no room open):
-  the preview of the merged state, in the statement that stores it.
+  the preview of the state it stores, in the same statement. When the room
+  is the only writer the state is stored as the room encoded it, and the
+  preview is the one the room read from its live document in the same step;
+  when something else wrote the row since, the state is a merge and the
+  preview is read from the merge ([ADR-0015](0015-room-connection-owns-access.md),
+  "A save merges only when something else wrote").
 - `insertFlow` in the Flow library (create, import, fork): the preview of the
   document it built.
 

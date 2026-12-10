@@ -510,3 +510,67 @@ fn an_announcement_after_a_frame_cut_by_a_reset_still_decodes() {
         assert!(c.i2c_data.is_empty() && c.strings.is_empty(), "the cut frame is dropped, not parsed");
     }
 }
+
+#[test]
+fn i2c_stream_frames_carry_register_length_and_interval() {
+    let c = FirmataClient::new();
+    // argc 8: address, mode 0b10, register, length, interval — each 7-bit pairs.
+    assert_eq!(
+        c.encode_i2c_stream(0x68, 0x3B, 14, 200),
+        vec![START_SYSEX, I2C_REQUEST, 0x68, 0x10, 0x3B, 0x00, 14, 0x00, 0xC8 & 0x7F, 0xC8 >> 7, END_SYSEX]
+    );
+    // The interval clamps to what two 7-bit bytes hold, and never 0.
+    let frame = c.encode_i2c_stream(0x68, 0x3B, 6, 100_000);
+    assert_eq!(&frame[8..10], &[0x7F, 0x7F]);
+    assert_eq!(&c.encode_i2c_stream(0x68, 0x3B, 6, 0)[8..10], &[1, 0]);
+    // A register past 127 still splits into 7-bit halves.
+    assert_eq!(&c.encode_i2c_stream(0x29, 0xB4, 8, 50)[4..6], &[0x34, 0x01]);
+}
+
+#[test]
+fn an_i2c_stream_stops_by_address_and_register() {
+    let c = FirmataClient::new();
+    assert_eq!(
+        c.encode_i2c_stop_stream(0x68, 0x43),
+        vec![START_SYSEX, I2C_REQUEST, 0x68, 0x18, 0x43, 0x00, END_SYSEX]
+    );
+}
+
+#[test]
+fn i2c_config_with_a_clock_appends_it_to_the_delay() {
+    let c = FirmataClient::new();
+    assert_eq!(
+        c.encode_i2c_config_clock(16_000, 400),
+        vec![START_SYSEX, I2C_CONFIG, 0x00, 0x7D, 0x10, 0x03, END_SYSEX], "16000 µs, 400 kHz"
+    );
+    // The stock frame is its prefix: stock firmware reads the delay and stops.
+    assert_eq!(c.encode_i2c_config_clock(0, 100)[..4], c.encode_i2c_config(0)[..4]);
+}
+
+#[test]
+fn a_baud_request_round_trips_through_the_board_answer() {
+    let mut c = FirmataClient::new();
+    let request = c.encode_baud_request(250_000);
+    assert_eq!(request, vec![START_SYSEX, MICROFLOW_BAUD, 0x10, 0x21, 0x0F, END_SYSEX]);
+    // The board answers with the same frame.
+    assert_eq!(c.feed(&request), vec![Message::BaudAck]);
+    assert_eq!(c.baud_ack, Some(250_000));
+    c.feed(&c.encode_baud_request(0));
+    assert_eq!(c.baud_ack, Some(0), "native USB: nothing to switch");
+    // A cut answer is not an answer.
+    let mut c = FirmataClient::new();
+    assert_eq!(c.feed(&[START_SYSEX, MICROFLOW_BAUD, 0x10, END_SYSEX]), Vec::<Message>::new());
+    assert_eq!(c.baud_ack, None);
+}
+
+#[test]
+fn discarding_pending_bytes_keeps_what_was_decoded() {
+    let mut c = FirmataClient::new();
+    c.feed(&c.encode_baud_request(250_000));
+    c.feed(&[START_SYSEX, 0x12, 0x34]);
+    assert_eq!(c.pending_bytes(), 3);
+    c.discard_pending();
+    assert_eq!(c.pending_bytes(), 0);
+    assert_eq!(c.baud_ack, Some(250_000));
+    assert_eq!(c.feed(&[0xE0, 0x01, 0x00]), vec![Message::Analog], "decoding goes on");
+}

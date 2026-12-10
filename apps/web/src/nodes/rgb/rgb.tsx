@@ -5,7 +5,7 @@ import { RgbaColorPicker } from "react-colorful";
 import { MODES, usePins } from "@/board/board-store";
 import { pinsToOptions } from "@/board/pin-label";
 import { dataSchema, defaults, type Data, type Value } from "./rgb.schema";
-import { folder } from "leva";
+import { folder } from "../_base/controls";
 
 export function Rgb(props: Props) {
   return (

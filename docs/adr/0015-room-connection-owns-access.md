@@ -111,6 +111,21 @@ the new instance accepted edits; a replace would erase them, a merge cannot.
 Rooms on different instances therefore converge in the store, though they still
 do not see each other live.
 
+**A save merges only when something else wrote.** Merging decodes the stored
+and the incoming state into a scratch document and encodes the union, which
+for a large flow is tens of milliseconds on the event loop every socket on the
+instance shares. A room's save passes a `SaveHint`: `basis`, the bytes the room
+last read from or wrote to the store, and the preview of the state it saves,
+read from the live document in the same synchronous step as the encode. When
+the row still holds exactly `basis`, nothing else wrote the document, the
+room's state already contains what is stored, and it is written as it is with
+that preview (`unionOfStates`). Any other writer (another instance's room, a
+rename with no room loaded, which saves without a hint) changes the bytes, and
+the save merges and reads the preview from the merge. Measured on one machine,
+a save of a 200-node flow (112 kB) costs about 2–3 ms of CPU this way against
+30–38 ms merging, and of a 1000-node flow (399 kB) about 5–6 ms against
+52–56 ms.
+
 **Readers take the live room first.** `flow.get`, `flow.list` and
 `flow.publish` read `YjsServer.currentState(flowId)` ahead of `flow.ydoc`, which
 lags a live room by up to the save ceiling. A room awaiting a successful save is
@@ -153,6 +168,17 @@ from a **failure to decide**: a denial is terminal, but a database timeout while
 checking is 1011 and retried, so a deploy hiccup does not lock every client
 out. Every 4400–4499 code is terminal, so a new terminal reason needs no client
 change.
+
+**The room loads alongside the gate.** Opening a socket takes three database
+round trips: the session, the access check and the room load. The two checks
+depend on each other, the load does not, so `openRoomSocket` (`room-gate.ts`)
+starts the load with `YjsServer.prefetch` while the gate decides, and joins
+only once it admits the socket. Loading sends nothing: a room's bytes reach a
+socket only through `join`. The prefetch is a hold on the room, released
+whether the socket was admitted or refused; a held room with no connections is
+kept for the pending join, and on the last release it is torn down like any
+idle room, so a refused socket leaves nothing in memory. Only a request that
+carries a credential (a cookie or a bearer token) prefetches.
 
 **The server owns `meta.name` in the document.** The flow row owns the name;
 `flow.update` mirrors a rename into the document through

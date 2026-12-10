@@ -2,8 +2,8 @@
 //! Hosts (browser `apps/web/src/board/board-controller-core.ts`, desktop
 //! `apps/web/src-tauri/src/hardware/board_link.rs`).
 //!
-//! The policy — probe for Firmata → flash `StandardFirmata` if missing →
-//! re-probe → connected, plus auto-reconnect on reset/unplug and the
+//! The policy — probe for Firmata → flash `StandardFirmata` if missing (or
+//! offer to update an older build of it) → re-probe → connected, plus auto-reconnect on reset/unplug and the
 //! disconnected→connecting→flashing→connected→error transitions — lives here
 //! once, as a value. Mirrors the runtime's `Effects`/`EffectsSink` discipline
 //! (ADR-0006/0008): the machine takes [`Event`]s and returns [`Action`]s; the
@@ -13,6 +13,7 @@
 //! flow engine and ungated, so the lean `microflow-firmata-wasm` crate can ship
 //! it to the browser.
 
+use crate::flasher::FlashProgress;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -38,10 +39,17 @@ pub enum Event {
     },
     /// The Firmata probe/handshake succeeded (the host holds the connection).
     ProbeOk,
+    /// The probe succeeded, but the board runs an older build of the bundled
+    /// firmware (`flasher::firmware::is_outdated_bundled_firmware`); `firmware`
+    /// is what it reported, e.g. `StandardFirmata.ino 2.5`. A watched attempt
+    /// at a known board offers the update (`ConfirmFlash` with `outdated`);
+    /// anything else connects as on `ProbeOk`.
+    ProbeOutdated { firmware: String },
     /// The probe found no Firmata (the host tore its probe I/O down itself).
     ProbeFailed,
-    /// Flash progress, in flash-driver units.
-    FlashProgress { done: u32, total: u32 },
+    /// Where the running flash is (the host's `ProgressReporter`, already
+    /// throttled).
+    FlashProgress { progress: FlashProgress },
     /// Flashing finished successfully.
     FlashOk,
     /// Flashing failed; `detail` is the driver's error text.
@@ -73,7 +81,17 @@ pub enum Phase {
     /// generic USB-serial bridge chip, which other devices use too). Nothing is
     /// flashed until the user confirms: the host asks "flash as `board`?" and
     /// feeds `FlashConfirmed` on yes, `FlashDeclined` on no.
-    ConfirmFlash { board: String },
+    ///
+    /// With `outdated`, Firmata did answer: the board runs that older build of
+    /// the bundled firmware, and the offer is an update. The connection was
+    /// closed for the offer; a no probes again and connects with the old
+    /// firmware.
+    ConfirmFlash {
+        board: String,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        outdated: Option<String>,
+    },
     Connected,
     /// `detail` must reach the user verbatim (commit `7c8f7e2` — board error
     /// details surfaced in the UI); hosts must not collapse it to a bare label.
@@ -99,7 +117,7 @@ pub enum Action {
     /// Publish the new phase to the UI.
     Notify { phase: Phase },
     /// Update flash-progress UI (single toast / progress line).
-    NotifyFlashProgress { percent: u8 },
+    NotifyFlashProgress { progress: FlashProgress },
 }
 
 /// One bring-up attempt's facts, captured at `PortReady`.
@@ -108,15 +126,27 @@ struct Attempt {
     board: Option<String>,
     auto_flash: bool,
     explicit: bool,
+    /// The user declined updating outdated firmware in this attempt: connect
+    /// with it.
+    keep_firmware: bool,
+}
+
+/// What an open offer would flash over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Offer {
+    /// No Firmata answered.
+    Install,
+    /// An older build of the bundled firmware answered (and was disconnected).
+    Update,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Idle,
     Probing(Attempt),
-    /// No Firmata on a guessed board: waiting for the user to confirm a flash.
-    /// The probe has already closed the port.
-    AwaitingConfirm(Attempt),
+    /// Waiting for the user to confirm a flash: no Firmata on a guessed board,
+    /// or outdated bundled firmware. The port is closed either way.
+    AwaitingConfirm(Attempt, Offer),
     Flashing(Attempt),
     /// Post-flash probe: the board was just flashed and is rebooting.
     Reprobing(Attempt),
@@ -152,7 +182,7 @@ impl BringUp {
     /// host must not start another attempt meanwhile (it would be ignored).
     #[must_use]
     pub fn is_offering(&self) -> bool {
-        matches!(self.state, State::AwaitingConfirm(_))
+        matches!(self.state, State::AwaitingConfirm(..))
     }
 
     /// Advance the machine. Returns the actions the host must perform, in
@@ -166,7 +196,7 @@ impl BringUp {
                 // An open offer holds no port (the probe closed it): declining
                 // it has nothing to close.
                 let holds_no_port =
-                    matches!(self.state, State::Idle | State::AwaitingConfirm(_));
+                    matches!(self.state, State::Idle | State::AwaitingConfirm(..));
                 self.state = State::Idle;
                 return if holds_no_port {
                     vec![notify(Phase::Disconnected)]
@@ -206,7 +236,7 @@ impl BringUp {
         match core::mem::replace(&mut self.state, State::Idle) {
             State::Idle => match event {
                 Event::PortReady { board, auto_flash, explicit } => {
-                    self.start(Attempt { board, auto_flash, explicit })
+                    self.start(Attempt { board, auto_flash, explicit, keep_firmware: false })
                 }
                 _ => vec![],
             },
@@ -215,13 +245,30 @@ impl BringUp {
                     self.state = State::Connected;
                     vec![notify(Phase::Connected)]
                 }
+                Event::ProbeOutdated { firmware } => match attempt.board.clone() {
+                    // Someone is watching and the board is known: offer the
+                    // update — never flash a working board unasked, even a
+                    // positively identified one.
+                    Some(board) if attempt.explicit && !attempt.keep_firmware => {
+                        self.state = State::AwaitingConfirm(attempt, Offer::Update);
+                        vec![
+                            Action::ClosePort,
+                            notify(Phase::ConfirmFlash { board, outdated: Some(firmware) }),
+                        ]
+                    }
+                    // A reconnect, an unknown device, or the user said no.
+                    _ => {
+                        self.state = State::Connected;
+                        vec![notify(Phase::Connected)]
+                    }
+                },
                 Event::ProbeFailed => match attempt.board.clone() {
                     // Positively identified: flash without asking.
                     Some(board) if attempt.auto_flash => self.flash(attempt, board),
                     // Only a guess (bridge chip): never flash unasked.
                     Some(board) if attempt.explicit => {
-                        self.state = State::AwaitingConfirm(attempt);
-                        vec![notify(Phase::ConfirmFlash { board })]
+                        self.state = State::AwaitingConfirm(attempt, Offer::Install);
+                        vec![notify(Phase::ConfirmFlash { board, outdated: None })]
                     }
                     None if attempt.explicit => vec![notify(Phase::Error {
                         detail: NO_FIRMATA_UNIDENTIFIED.to_string(),
@@ -232,21 +279,25 @@ impl BringUp {
                 },
                 other => stay(&mut self.state, State::Probing(attempt), &other),
             },
-            State::AwaitingConfirm(attempt) => match (event, attempt.board.clone()) {
+            State::AwaitingConfirm(attempt, offer) => match (event, attempt.board.clone()) {
                 // Only an attempt with a board is ever awaiting confirmation.
                 (Event::FlashConfirmed, Some(board)) => self.flash(attempt, board),
-                // The probe already closed the port: nothing to close.
-                (Event::FlashDeclined, _) => vec![notify(Phase::Disconnected)],
+                // The port is closed already: nothing to close. Firmata that
+                // works, if old, still connects.
+                (Event::FlashDeclined, _) => match offer {
+                    Offer::Install => vec![notify(Phase::Disconnected)],
+                    Offer::Update => self.start(Attempt { keep_firmware: true, ..attempt }),
+                },
                 // An open offer is stable: another port must wait until it is
                 // answered or withdrawn, or "yes" could flash a different
                 // device than the one the user was asked about. Hosts hold new
                 // candidates back while `is_offering()`.
-                (other, _) => stay(&mut self.state, State::AwaitingConfirm(attempt), &other),
+                (other, _) => stay(&mut self.state, State::AwaitingConfirm(attempt, offer), &other),
             },
             State::Flashing(attempt) => match event {
-                Event::FlashProgress { done, total } => {
+                Event::FlashProgress { progress } => {
                     self.state = State::Flashing(attempt);
-                    vec![Action::NotifyFlashProgress { percent: percent(done, total) }]
+                    vec![Action::NotifyFlashProgress { progress }]
                 }
                 Event::FlashOk => {
                     self.state = State::Reprobing(attempt);
@@ -258,7 +309,9 @@ impl BringUp {
                 other => stay(&mut self.state, State::Flashing(attempt), &other),
             },
             State::Reprobing(attempt) => match event {
-                Event::ProbeOk => {
+                // Still the old build after a flash: connect rather than offer
+                // the same flash again.
+                Event::ProbeOk | Event::ProbeOutdated { .. } => {
                     self.state = State::Connected;
                     vec![notify(Phase::Connected)]
                 }
@@ -303,13 +356,6 @@ fn stay(slot: &mut State, state: State, _event: &Event) -> Vec<Action> {
 
 fn notify(phase: Phase) -> Action {
     Action::Notify { phase }
-}
-
-fn percent(done: u32, total: u32) -> u8 {
-    if total == 0 {
-        return 0;
-    }
-    ((u64::from(done) * 100 + u64::from(total) / 2) / u64::from(total)).min(100) as u8
 }
 
 const NO_FIRMATA_UNIDENTIFIED: &str =
@@ -446,7 +492,7 @@ mod tests {
         let _ = m.handle(port_ready(Some("nano"), false, true));
         assert_eq!(
             m.handle(Event::ProbeFailed),
-            vec![notify(Phase::ConfirmFlash { board: "nano".into() })]
+            vec![notify(Phase::ConfirmFlash { board: "nano".into(), outdated: None })]
         );
         // Stale or unrelated events never start a flash on their own.
         assert_eq!(m.handle(Event::FlashOk), vec![]);
@@ -480,6 +526,63 @@ mod tests {
         let _ = m.handle(port_ready(Some("uno"), false, true));
         let _ = m.handle(Event::ProbeFailed);
         assert_eq!(m.handle(Event::DisconnectRequested), vec![notify(Phase::Disconnected)]);
+    }
+
+    fn outdated() -> Event {
+        Event::ProbeOutdated { firmware: "StandardFirmata.ino 2.5".into() }
+    }
+
+    fn update_offer(board: &str) -> Action {
+        notify(Phase::ConfirmFlash { board: board.into(), outdated: Some("StandardFirmata.ino 2.5".into()) })
+    }
+
+    #[test]
+    fn outdated_firmware_is_offered_an_update_never_flashed_unasked() {
+        // Even a positively identified board (auto_flash) is only offered it:
+        // its firmware works.
+        for auto_flash in [false, true] {
+            let mut m = BringUp::new();
+            let _ = m.handle(port_ready(Some("nano"), auto_flash, true));
+            assert_eq!(m.handle(outdated()), vec![Action::ClosePort, update_offer("nano")]);
+            assert!(m.is_offering());
+            assert!(!m.is_connected());
+            assert_eq!(
+                m.handle(Event::FlashConfirmed),
+                vec![notify(Phase::Flashing { board: "nano".into() }), Action::Flash { board: "nano".into() }]
+            );
+            let _ = m.handle(Event::FlashOk);
+            assert_eq!(m.handle(Event::ProbeOk), vec![notify(Phase::Connected)]);
+        }
+    }
+
+    #[test]
+    fn declining_the_update_connects_with_the_old_firmware() {
+        let mut m = BringUp::new();
+        let _ = m.handle(port_ready(Some("nano"), false, true));
+        let _ = m.handle(outdated());
+        assert_eq!(
+            m.handle(Event::FlashDeclined),
+            vec![notify(Phase::Connecting), Action::Probe { after_flash: false }]
+        );
+        // The same firmware answers again: no second offer.
+        assert_eq!(m.handle(outdated()), vec![notify(Phase::Connected)]);
+        assert!(m.is_connected());
+    }
+
+    #[test]
+    fn outdated_firmware_connects_when_nobody_is_asked() {
+        // A reconnect / background attempt, or an unknown device.
+        for (board, explicit) in [(Some("nano"), false), (None, true)] {
+            let mut m = BringUp::new();
+            let _ = m.handle(port_ready(board, false, explicit));
+            assert_eq!(m.handle(outdated()), vec![notify(Phase::Connected)]);
+        }
+        // After a flash the old build answering again is not offered again.
+        let mut m = BringUp::new();
+        let _ = m.handle(port_ready(Some("uno"), true, true));
+        let _ = m.handle(Event::ProbeFailed);
+        let _ = m.handle(Event::FlashOk);
+        assert_eq!(m.handle(outdated()), vec![notify(Phase::Connected)]);
     }
 
     #[test]
@@ -550,19 +653,17 @@ mod tests {
     }
 
     #[test]
-    fn flash_progress_maps_to_rounded_percent() {
+    fn flash_progress_is_passed_to_the_ui_while_flashing() {
+        use crate::flasher::FlashPhase;
         let mut m = BringUp::new();
+        let progress = FlashProgress { phase: FlashPhase::Writing, percent: 33 };
+        assert_eq!(m.handle(Event::FlashProgress { progress }), vec![], "not flashing yet");
         let _ = m.handle(port_ready(Some("uno"), true, true));
         let _ = m.handle(Event::ProbeFailed);
         assert_eq!(
-            m.handle(Event::FlashProgress { done: 1, total: 3 }),
-            vec![Action::NotifyFlashProgress { percent: 33 }]
+            m.handle(Event::FlashProgress { progress }),
+            vec![Action::NotifyFlashProgress { progress }]
         );
-        assert_eq!(
-            m.handle(Event::FlashProgress { done: 3, total: 3 }),
-            vec![Action::NotifyFlashProgress { percent: 100 }]
-        );
-        assert_eq!(percent(0, 0), 0);
     }
 
     #[test]
@@ -590,8 +691,8 @@ mod tests {
         assert_eq!(json, r#"{"type":"notify","phase":{"kind":"flashing","board":"nano"}}"#);
         let event: Event = serde_json::from_str(r#"{"type":"flashConfirmed"}"#).expect("confirm json");
         assert_eq!(event, Event::FlashConfirmed);
-        let json = serde_json::to_string(&Phase::ConfirmFlash { board: "nano".into() })
+        let json = serde_json::to_string(&Phase::ConfirmFlash { board: "nano".into(), outdated: None })
             .expect("phase json");
-        assert_eq!(json, r#"{"kind":"confirmFlash","board":"nano"}"#);
+        assert_eq!(json, r#"{"kind":"confirmFlash","board":"nano","outdated":null}"#);
     }
 }

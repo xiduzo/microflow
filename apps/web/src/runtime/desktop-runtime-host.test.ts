@@ -15,26 +15,30 @@ import {
   type HostAudio,
   type HostDocument,
   type HostScope,
+  type RuntimeEventChannel,
+  type RuntimeEventMessage,
+  type SubscribeRuntimeEvents,
+  subscribeOverChannel,
 } from "./desktop-runtime-host";
 
-/** A Tauri event bus: `emit` reaches whoever is listening right now. */
+/** The runtime event channel: `emit` reaches whoever is subscribed right now. */
 class FakeBus {
-  private readonly handlers = new Map<string, Set<(payload: unknown) => void>>();
+  private readonly handlers = new Set<(message: RuntimeEventMessage) => void>();
 
-  listen = <T>(event: string, handler: (payload: T) => void): Promise<() => void> => {
-    const set = this.handlers.get(event) ?? new Set();
-    this.handlers.set(event, set);
-    const h = handler as (payload: unknown) => void;
-    set.add(h);
-    return Promise.resolve(() => set.delete(h));
+  subscribe: SubscribeRuntimeEvents = (onMessage) => {
+    this.handlers.add(onMessage);
+    return Promise.resolve(() => this.handlers.delete(onMessage));
   };
 
-  emit(event: string, payload: unknown): void {
-    for (const handler of this.handlers.get(event) ?? []) handler(payload);
+  emit<E extends RuntimeEventMessage["event"]>(
+    event: E,
+    payload: Extract<RuntimeEventMessage, { event: E }>["payload"],
+  ): void {
+    for (const handler of this.handlers) handler({ event, payload } as RuntimeEventMessage);
   }
 
-  listeners(event: string): number {
-    return this.handlers.get(event)?.size ?? 0;
+  subscribers(): number {
+    return this.handlers.size;
   }
 }
 
@@ -77,7 +81,7 @@ function rig(status: RuntimeStatus = { halted: false, crash: null }) {
     dispose: () => {},
   };
   const deps: DesktopRuntimeHostDeps = {
-    listen: bus.listen,
+    subscribe: bus.subscribe,
     invoke: async (command, args) => {
       if (command === "runtime_status") return status;
       invoked.push({ command, args });
@@ -125,7 +129,7 @@ describe("DesktopRuntimeHost", () => {
     bus.emit("component-events", [event("a")]);
     expect(ingested).toHaveLength(2);
     expect(ingested.at(-1)?.edges).toEqual([]);
-    expect(bus.listeners("component-events")).toBe(1);
+    expect(bus.subscribers()).toBe(1);
   });
 
   test("a message holding several turns is applied event by event, in order", () => {
@@ -138,6 +142,30 @@ describe("DesktopRuntimeHost", () => {
     bus.emit("component-events", [event("a"), event("b"), event("a"), event("c")]);
 
     expect(ingested.map(({ event }) => event.source)).toEqual(["a", "b", "a", "c"]);
+  });
+
+  test("every event kind is handled in the order the channel delivers it", () => {
+    const diagnostics: string[] = [];
+    const order: string[] = [];
+    const r = rig();
+    const host = new DesktopRuntimeHost({
+      ...r.deps,
+      ingest: (e) => order.push(`event:${e.source}`),
+      applyDiagnostic: (d) => {
+        diagnostics.push(d.nodeId);
+        order.push(`diagnostic:${d.nodeId}`);
+      },
+      clearDiagnostics: () => order.push("clear"),
+      onCrash: () => order.push("crash"),
+    });
+    host.start();
+
+    r.bus.emit("component-events", [event("a"), event("b")]);
+    r.bus.emit("node-diagnostic", { nodeId: "b", severity: "warning", message: "m" } as never);
+    r.bus.emit("component-events", [event("c")]);
+    r.bus.emit("runtime-crashed", { fingerprint: "f", op: "dispatch", location: "l", recovered: true, crashes: 1 });
+
+    expect(order).toEqual(["event:a", "event:b", "diagnostic:b", "event:c", "clear", "crash"]);
   });
 
   test("an LLM reply that arrives after navigation is still delivered", async () => {
@@ -182,20 +210,20 @@ describe("DesktopRuntimeHost", () => {
     host.attach(doc(secondEdges, ["c"]));
     detachFirst(); // the old route unmounts after the new one mounted
 
-    bus.emit("component-event", event("c"));
+    bus.emit("component-events", [event("c")]);
     expect(ingested.at(-1)?.edges).toBe(secondEdges);
     // Music nodes not in the open flow stop.
     expect(retained.at(-1)).toEqual(["c"]);
   });
 
-  test("start is idempotent: one listener per event however often it mounts", async () => {
+  test("start is idempotent: one subscription however often it mounts", async () => {
     const { bus, host } = rig();
     host.start();
     host.start();
-    expect(bus.listeners("llm-request")).toBe(1);
+    expect(bus.subscribers()).toBe(1);
     host.stop();
-    await tick(); // Tauri's unlisten resolves asynchronously
-    expect(bus.listeners("llm-request")).toBe(0);
+    await tick(); // the unsubscribe resolves asynchronously
+    expect(bus.subscribers()).toBe(0);
   });
 
   test("a runtime crash clears stale badges, surfaces, and can restart the runtime", async () => {
@@ -255,9 +283,9 @@ describe("DesktopRuntimeHost", () => {
 
     const second = new DesktopRuntimeHost({ ...first.deps });
     const two = claimHost(scope, () => second);
-    await tick(); // the retired host's unlisten resolves
+    await tick(); // the retired host's unsubscribe resolves
     expect(two).toBe(second);
-    expect(first.bus.listeners("llm-request")).toBe(1);
+    expect(first.bus.subscribers()).toBe(1);
 
     first.bus.emit("llm-request", llmRequest);
     await tick();
@@ -267,7 +295,60 @@ describe("DesktopRuntimeHost", () => {
     expect(done).toHaveLength(1);
 
     // The running state carried over: started, and the open flow's edges.
-    first.bus.emit("component-event", event("a"));
+    first.bus.emit("component-events", [event("a")]);
     expect(first.ingested.at(-1)?.edges).toBe(edges);
+  });
+});
+
+/** A stand-in for `@tauri-apps/api/core`'s `Channel`: the test plays Rust. */
+function fakeChannel(id: number): RuntimeEventChannel & { send(message: RuntimeEventMessage): void } {
+  const channel = {
+    id,
+    onmessage: (_message: RuntimeEventMessage) => {},
+    send: (message: RuntimeEventMessage) => channel.onmessage(message),
+  };
+  return channel;
+}
+
+describe("subscribeOverChannel", () => {
+  test("attaches a channel and delivers its messages in order", async () => {
+    const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const channel = fakeChannel(7);
+    const subscribe = subscribeOverChannel(async (command, args) => {
+      calls.push({ command, args });
+    }, () => channel);
+    const got: string[] = [];
+
+    await subscribe((message) => got.push(message.event));
+    channel.send({ event: "component-events", payload: [] });
+    channel.send({ event: "llm-request", payload: llmRequest as never });
+
+    expect(calls).toEqual([{ command: "runtime_events_attach", args: { channel } }]);
+    expect(got).toEqual(["component-events", "llm-request"]);
+  });
+
+  test("the unsubscribe silences the channel at once and detaches it by id", async () => {
+    const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const channel = fakeChannel(42);
+    const subscribe = subscribeOverChannel(async (command, args) => {
+      calls.push({ command, args });
+    }, () => channel);
+    const got: string[] = [];
+
+    const unsubscribe = await subscribe((message) => got.push(message.event));
+    unsubscribe();
+    // Rust may still send before the detach lands: nothing reaches the host.
+    channel.send({ event: "component-events", payload: [] });
+
+    expect(got).toEqual([]);
+    expect(calls.at(-1)).toEqual({ command: "runtime_events_detach", args: { id: 42 } });
+  });
+
+  test("a failed attach rejects the subscription", async () => {
+    const subscribe = subscribeOverChannel(
+      () => Promise.reject(new Error("no actor")),
+      () => fakeChannel(1),
+    );
+    await expect(subscribe(() => {})).rejects.toThrow("no actor");
   });
 });

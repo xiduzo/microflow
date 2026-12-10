@@ -40,6 +40,7 @@ pub(crate) mod design_bridge;
 pub mod firmata;
 pub mod flasher;
 pub mod flow;
+pub mod flow_sync;
 /// One directory per Node — its config, runtime and codegen layers side by
 /// side, each behind its own feature gate (ADR-0026). Crate-private: consumers
 /// reach Nodes through `runtime` and `codegen`, never directly.
@@ -50,3 +51,9 @@ pub(crate) mod nodes;
 /// the browser `microflow-runtime-wasm` crate enable it.
 #[cfg(feature = "runtime")]
 pub mod runtime;
+
+/// The Function node's code and the JS engine that runs it (ADR-0059). The
+/// node lives in `nodes/function/`; its engine is shared with the browser's
+/// separate JS engine module (`microflow-js-wasm`), so it lives here.
+#[cfg(feature = "runtime")]
+pub mod function_code;

@@ -108,6 +108,10 @@ export const useFlashOfferTarget = () =>
     board.state === "confirmFlash" ? `${board.board} on ${board.port}` : null,
   );
 
+/** Where the running flash is, or null when none is running. */
+export const useFlashProgress = () =>
+  useBoardStore(useShallow(({ board }) => (board.state === "flashing" ? board.progress : null)));
+
 export const useBoardError = () =>
   useBoardStore(useShallow(({ board }) => (board.state === "error" ? board.error : null)));
 

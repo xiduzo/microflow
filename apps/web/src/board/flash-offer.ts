@@ -1,7 +1,8 @@
 // The "flash as <board>?" offer, one prompt for both hosts.
 //
 // When no Firmata answers and the board is only guessed from a generic
-// USB-serial chip (CH340, CP210x, FTDI), the shared bring-up machine does not
+// USB-serial chip (CH340, CP210x, FTDI), or when a board runs an older build of
+// the bundled firmware (`outdated`), the shared bring-up machine does not
 // flash: both hosts put the board store in `confirmFlash`, and this module shows
 // the prompt for as long as the store stays there. Only the answer differs per
 // host: the browser feeds its own controller, the desktop invokes a Tauri
@@ -51,6 +52,13 @@ export function flashOfferToastId(offer: FlashOffer): string {
 }
 
 export function flashOfferMessage(offer: FlashOffer): string {
+  if (offer.outdated) {
+    return (
+      `The ${offer.board} on ${offer.port} runs an older build of Microflow's firmware ` +
+      `(${offer.outdated}), which takes about 2 seconds longer to start after every reset. ` +
+      `Updating replaces its firmware.`
+    );
+  }
   return (
     `No Firmata answered on ${offer.port}. This device uses a generic USB-serial chip, so ` +
     `it may be an Arduino ${offer.board}, or something else entirely. Flashing replaces ` +
@@ -60,6 +68,7 @@ export function flashOfferMessage(offer: FlashOffer): string {
 
 /** "Flash as nano on /dev/cu.wchusbserial2420" — names the device it will rewrite. */
 export function flashOfferLabel(offer: FlashOffer): string {
+  if (offer.outdated) return `Update ${offer.board} on ${offer.port}`;
   return `Flash as ${offer.board} on ${offer.port}`;
 }
 

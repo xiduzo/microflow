@@ -12,8 +12,10 @@
 //! `CONTEXT.md` § `FlowRouter` and `docs/adr/0002-flow-router-seam.md`.
 
 use crate::flow::FlowEdge;
+use crate::flow_sync::edge_key;
 use crate::runtime::value::{ComponentEvent, ComponentValue};
 use rustc_hash::{FxHashMap, FxHasher};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -25,6 +27,8 @@ pub struct EdgeTarget {
     /// Edge identifier for tracking (reserved for future use)
     #[allow(dead_code)]
     pub edge_id: Option<Arc<str>>,
+    /// The edge's place in the flow's edge order: fan-out runs in this order.
+    pub order: u64,
 }
 
 /// A planned call to one target component's `dispatch`.
@@ -58,15 +62,15 @@ pub trait ComponentLookup {
     fn value_of(&self, id: &str) -> Option<ComponentValue>;
 }
 
-/// One `(a, b)` pair and the items filed under it. Kept per bucket so a hash
-/// hit is confirmed against the real key.
+/// One `(a, b)` pair and the items filed under it, in edge order. Kept per
+/// bucket so a hash hit is confirmed against the real key.
 struct Entry<T> {
     a: Box<str>,
     b: Box<str>,
-    items: Vec<T>,
+    items: Vec<(u64, T)>,
 }
 
-/// Pre-hashed `(a, b)` → `Vec<T>` lookup.
+/// Pre-hashed `(a, b)` → items lookup, each list kept in edge order.
 ///
 /// Private to this module — `FxHasher` of the two strings (with a 0-byte
 /// separator to avoid `("ab","c")` vs `("a","bc")` collisions) gives an
@@ -92,17 +96,34 @@ impl<T> EdgeMap<T> {
         hasher.finish()
     }
 
-    fn insert(&mut self, a: &str, b: &str, item: T) {
+    /// File `item` under `(a, b)` at its place in edge order.
+    fn insert(&mut self, a: &str, b: &str, order: u64, item: T) {
         let bucket = self.map.entry(Self::key(a, b)).or_default();
         if let Some(entry) = bucket.iter_mut().find(|e| &*e.a == a && &*e.b == b) {
-            entry.items.push(item);
+            let at = entry.items.partition_point(|(o, _)| *o < order);
+            entry.items.insert(at, (order, item));
         } else {
-            bucket.push(Entry { a: a.into(), b: b.into(), items: vec![item] });
+            bucket.push(Entry { a: a.into(), b: b.into(), items: vec![(order, item)] });
+        }
+    }
+
+    /// Take the item of the edge at `order` out from under `(a, b)`.
+    fn remove(&mut self, a: &str, b: &str, order: u64) {
+        let hash = Self::key(a, b);
+        let Some(bucket) = self.map.get_mut(&hash) else { return };
+        if let Some(at) = bucket.iter().position(|e| &*e.a == a && &*e.b == b) {
+            bucket[at].items.retain(|(o, _)| *o != order);
+            if bucket[at].items.is_empty() {
+                bucket.swap_remove(at);
+            }
+        }
+        if bucket.is_empty() {
+            self.map.remove(&hash);
         }
     }
 
     #[inline]
-    fn get(&self, a: &str, b: &str) -> Option<&[T]> {
+    fn get(&self, a: &str, b: &str) -> Option<&[(u64, T)]> {
         self.map
             .get(&Self::key(a, b))?
             .iter()
@@ -122,9 +143,12 @@ pub struct FlowRouter {
     /// `(target, target_handle)` → the source ids feeding that input, in edge
     /// order. Snapshot delivery reads this instead of scanning the edge list.
     input_map: EdgeMap<Arc<str>>,
-    /// The edge list as set, kept for graph questions the hot-path indexes
+    /// The routed edges by key (see [`edge_key`]), with their order — kept for
+    /// taking one out again and for graph questions the hot-path indexes
     /// cannot answer (which emitters sit on a cycle — the turn budget).
-    edges: Vec<FlowEdge>,
+    edges: FxHashMap<String, (u64, FlowEdge)>,
+    /// Edge order → key.
+    order: BTreeMap<u64, String>,
 }
 
 impl FlowRouter {
@@ -133,51 +157,72 @@ impl FlowRouter {
         Self {
             edge_map: EdgeMap::new(),
             input_map: EdgeMap::new(),
-            edges: Vec::new(),
+            edges: FxHashMap::default(),
+            order: BTreeMap::new(),
         }
     }
 
-    /// Replace the edge set and rebuild the lookup indexes. Cheap — one
-    /// hashmap rebuild over the edge list.
+    /// Replace the edge set, in the order given.
     pub fn set_edges(&mut self, edges: Vec<FlowEdge>) {
-        log::info!("Setting {} edges", edges.len());
+        log::debug!("Setting {} edges", edges.len());
         self.clear();
-        for edge in &edges {
-            log::debug!(
-                "  Edge: {} ({}) -> {} ({})",
-                edge.source, edge.source_handle, edge.target, edge.target_handle
-            );
-            let target = EdgeTarget {
-                target_id: Arc::from(edge.target.as_str()),
-                target_handle: Arc::from(edge.target_handle.as_str()),
-                edge_id: edge.id.as_ref().map(|s| Arc::from(s.as_str())),
-            };
-            self.input_map
-                .insert(&edge.target, &edge.target_handle, Arc::from(edge.source.as_str()));
-            self.edge_map.insert(&edge.source, &edge.source_handle, target);
+        for (order, edge) in (0u64..).zip(edges) {
+            let mut key = edge_key(&edge);
+            if self.edges.contains_key(&key) {
+                // The same edge twice: both route, as they always did.
+                key = format!("{key}\u{1e}{order}");
+            }
+            self.insert(key, order, edge);
         }
-        self.edges = edges;
     }
 
-    /// Whether `edges` is the edge list as last set: the same edges in the
-    /// same order, so the indexes built from it are the ones `edges` would
-    /// build.
-    #[must_use]
-    pub fn has_edges(&self, edges: &[FlowEdge]) -> bool {
-        self.edges.len() == edges.len()
-            && self.edges.iter().zip(edges).all(|(held, new)| {
-                held.id == new.id
-                    && held.source == new.source
-                    && held.source_handle == new.source_handle
-                    && held.target == new.target
-                    && held.target_handle == new.target_handle
-            })
+    /// Route `edge`, known as `key`, at `order` in the flow's edge order. An
+    /// edge already routed under `key` is replaced.
+    pub fn insert(&mut self, key: String, order: u64, edge: FlowEdge) {
+        self.remove(&key);
+        let target = EdgeTarget {
+            target_id: Arc::from(edge.target.as_str()),
+            target_handle: Arc::from(edge.target_handle.as_str()),
+            edge_id: edge.id.as_ref().map(|s| Arc::from(s.as_str())),
+            order,
+        };
+        self.input_map
+            .insert(&edge.target, &edge.target_handle, order, Arc::from(edge.source.as_str()));
+        self.edge_map.insert(&edge.source, &edge.source_handle, order, target);
+        self.order.insert(order, key.clone());
+        self.edges.insert(key, (order, edge));
     }
 
-    /// The edge list as last set.
+    /// Stop routing the edge known as `key`; the edge, if it was routed.
+    pub fn remove(&mut self, key: &str) -> Option<FlowEdge> {
+        let (order, edge) = self.edges.remove(key)?;
+        self.order.remove(&order);
+        self.input_map.remove(&edge.target, &edge.target_handle, order);
+        self.edge_map.remove(&edge.source, &edge.source_handle, order);
+        Some(edge)
+    }
+
+    /// Whether the edge known as `key` is routed.
     #[must_use]
-    pub fn edges(&self) -> &[FlowEdge] {
-        &self.edges
+    pub fn contains(&self, key: &str) -> bool {
+        self.edges.contains_key(key)
+    }
+
+    /// Whether any edge feeds `target`'s `handle`.
+    #[must_use]
+    pub fn feeds(&self, target: &str, handle: &str) -> bool {
+        self.input_map.get(target, handle).is_some()
+    }
+
+    /// The routed edges, in edge order.
+    pub fn edges(&self) -> impl Iterator<Item = &FlowEdge> + Clone {
+        self.order.values().filter_map(|key| self.edges.get(key)).map(|(_, e)| e)
+    }
+
+    /// How many edges are routed.
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
     }
 
     /// Drop all edges and clear the lookup indexes.
@@ -185,6 +230,7 @@ impl FlowRouter {
         self.edge_map.clear();
         self.input_map.clear();
         self.edges.clear();
+        self.order.clear();
     }
 
     /// Plan the dispatch calls produced by one outgoing event.
@@ -231,7 +277,7 @@ impl FlowRouter {
             targets.len(), event.source, event.source_handle
         );
 
-        plan.extend(targets.iter().map(|target| {
+        plan.extend(targets.iter().map(|(_, target)| {
             let args = if lookup.aggregates(target.target_id.as_ref()) {
                 self.deliver_snapshot(target, lookup)
             } else {
@@ -258,7 +304,7 @@ impl FlowRouter {
             .get(target.target_id.as_ref(), target.target_handle.as_ref())
             .unwrap_or_default();
         let inputs: Vec<ComponentValue> =
-            sources.iter().filter_map(|s| lookup.value_of(s)).collect();
+            sources.iter().filter_map(|(_, s)| lookup.value_of(s)).collect();
         ComponentValue::Array(inputs)
     }
 
@@ -442,20 +488,21 @@ mod tests {
             target_id: Arc::from(id),
             target_handle: Arc::from("value"),
             edge_id: None,
+            order: 0,
         };
-        map.insert("a", "value", target("mine"));
+        map.insert("a", "value", 0, target("mine"));
         map.map
             .get_mut(&EdgeMap::<EdgeTarget>::key("a", "value"))
             .expect("bucket")
             .push(Entry {
                 a: "collides".into(),
                 b: "value".into(),
-                items: vec![target("theirs")],
+                items: vec![(0, target("theirs"))],
             });
 
         let hit = map.get("a", "value").expect("own entry");
         assert_eq!(hit.len(), 1, "the colliding entry must not be returned");
-        assert_eq!(hit[0].target_id.as_ref(), "mine");
+        assert_eq!(hit[0].1.target_id.as_ref(), "mine");
         assert!(map.get("a", "other").is_none());
     }
 
@@ -487,16 +534,34 @@ mod tests {
     }
 
     #[test]
-    fn has_edges_is_the_same_edges_in_the_same_order() {
+    fn an_edge_inserted_later_fans_out_at_its_place_in_edge_order() {
         let mut router = FlowRouter::new();
-        let edges = vec![edge("a", "out", "b", "in"), edge("a", "out", "c", "in")];
-        router.set_edges(edges.clone());
+        let keyed = |router: &mut FlowRouter, id: &str, order: u64, target: &str| {
+            let mut e = edge("a", "out", target, "in");
+            e.id = Some(id.to_string());
+            router.insert(id.to_string(), order, e);
+        };
+        keyed(&mut router, "e0", 0, "b");
+        keyed(&mut router, "e2", 2, "d");
+        keyed(&mut router, "e1", 1, "c");
+        let lookup = MockLookup::new();
+        let order = |router: &FlowRouter| -> Vec<String> {
+            router
+                .route(&event("a", "out", ComponentValue::Number(1.0)), &lookup)
+                .iter()
+                .map(|c| c.target_id.to_string())
+                .collect()
+        };
+        assert_eq!(order(&router), ["b", "c", "d"]);
 
-        assert!(router.has_edges(&edges));
-        assert!(!router.has_edges(&edges[..1]), "an edge fewer");
-        assert!(!router.has_edges(&[edges[1].clone(), edges[0].clone()]), "another fan-out order");
-        assert!(!router.has_edges(&[edges[0].clone(), edge("a", "out", "c", "other")]), "another port");
-        assert!(FlowRouter::new().has_edges(&[]));
+        // Re-pointing an edge keeps its place; removing one leaves the rest.
+        keyed(&mut router, "e0", 0, "z");
+        assert_eq!(order(&router), ["z", "c", "d"]);
+        assert!(router.remove("e1").is_some());
+        assert_eq!(order(&router), ["z", "d"]);
+        assert!(router.feeds("d", "in"));
+        assert!(!router.feeds("c", "in"));
+        assert_eq!(router.edges().count(), 2);
     }
 
     #[test]

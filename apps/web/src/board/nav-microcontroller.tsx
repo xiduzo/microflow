@@ -24,7 +24,9 @@ import {
   useBoardPort,
   useBoardState,
   useFlashOfferTarget,
+  useFlashProgress,
 } from "@/board/board-store";
+import { flashProgressLabel } from "@/board/flash-progress";
 import { useWebSerialBoard } from "@/board/use-web-serial-board";
 import { useMemo } from "react";
 import { openDocs } from "@/lib/docs";
@@ -54,6 +56,7 @@ export function NavMicrocontroller() {
   const boardError = useBoardError();
   const port = useBoardPort();
   const flashTarget = useFlashOfferTarget();
+  const flashProgress = useFlashProgress();
   const webSerial = useWebSerialBoard();
   const desktop = isDesktop();
 
@@ -64,7 +67,10 @@ export function NavMicrocontroller() {
       case "connecting":
         return { message: "Connecting", Icon: LoaderPinwheelIcon };
       case "flashing":
-        return { message: "Flashing firmware", Icon: FileCodeIcon };
+        return {
+          message: flashProgress ? `Flashing: ${flashProgressLabel(flashProgress)}` : "Flashing firmware",
+          Icon: FileCodeIcon,
+        };
       case "confirmFlash":
         // The shared "Flash as <board>?" prompt (flash-offer.ts) holds the answer.
         return { message: `Flash ${flashTarget ?? "Firmata"}?`, Icon: FileCodeIcon };
@@ -77,7 +83,7 @@ export function NavMicrocontroller() {
       default:
         return { message: "Unknown state", Icon: OctagonXIcon };
     }
-  }, [boardState, port, flashTarget, desktop]);
+  }, [boardState, port, flashTarget, flashProgress, desktop]);
 
   // Web browser without Web Serial (Firefox/Safari): nudge to a Chromium
   // browser or the desktop app — there is no way to reach a serial port here.

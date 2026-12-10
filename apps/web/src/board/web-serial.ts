@@ -22,14 +22,18 @@ import {
   detectBoardFromUsb,
   flashAdvance,
   flashBaud,
+  flashBaudIsAGuess,
+  flashProgress,
   flashStart,
   guessBoardFromUsb,
   parseHex,
   sessionPins,
   standardFirmataHex,
   type FirmataSession,
+  type FlashProgress,
   type FlashSession,
 } from "./wasm";
+import { rememberBaud, rememberedBaud } from "./bootloader-bauds";
 import { realClock, type Clock } from "./clock";
 import {
   browserSerial,
@@ -151,7 +155,9 @@ export async function guessBoard(port: WebSerialPort): Promise<string | undefine
 
 // --- Flashing ---------------------------------------------------------------
 
-export type FlashProgress = (done: number, total: number) => void;
+/** Told where a running flash is: a phase and a percentage, throttled by core
+ *  to ten reports a second (a new phase, the end and a failure at once). */
+export type OnFlashProgress = (progress: FlashProgress) => void;
 
 /** Concatenate two byte arrays. */
 function concat(
@@ -173,7 +179,7 @@ function concat(
  */
 export async function flashPort(
   port: WebSerialPort,
-  opts: { board?: string; onProgress?: FlashProgress } = {},
+  opts: { board?: string; onProgress?: OnFlashProgress } = {},
 ): Promise<string> {
   const serial = browserSerial();
   if (!serial) {
@@ -190,9 +196,15 @@ export async function flashPort(
     throw new Error(`No StandardFirmata image is bundled for '${board}'.`);
   }
   const flash = await parseHex(hex);
-  const session = await createFlashSession(board, flash);
-  const baud = (await flashBaud(board)) ?? 57600;
-  await runFlash({ serial, clock: realClock }, port, baud, session, opts.onProgress);
+  // Where the bootloader's baud is a guess, start at the one this device last
+  // answered at, and remember the one this flash ends at.
+  const guessed = await flashBaudIsAGuess(board);
+  const info = port.getInfo();
+  const known = guessed ? rememberedBaud(info) : undefined;
+  const session = await createFlashSession(board, flash, known);
+  const baud = known ?? (await flashBaud(board)) ?? 57600;
+  const answeredAt = await runFlash({ serial, clock: realClock }, port, baud, session, opts.onProgress);
+  if (guessed) rememberBaud(info, answeredAt);
   return board;
 }
 
@@ -206,16 +218,18 @@ export interface FlashEnv {
 /**
  * The browser's executor of the core flash drivers: carry out a `FlashSession`'s
  * steps on a Web Serial port, opened at `baud`, and feed back what the board
- * answered (the contract is in `microflow_core::flasher::driver`). Rejects with
- * the driver's error; the port is closed either way.
+ * answered (the contract is in `microflow_core::flasher::driver`). Resolves
+ * with the baud the port was at when the driver finished — the one the
+ * bootloader answered at; rejects with the driver's error. The port is closed
+ * either way.
  */
 export async function runFlash(
   env: FlashEnv,
   initialPort: WebSerialPort,
   baud: number,
   session: FlashSession,
-  onProgress?: FlashProgress,
-): Promise<void> {
+  onProgress?: OnFlashProgress,
+): Promise<number> {
   const { serial, clock } = env;
   const sleep = (ms: number) => clock.sleep(ms);
   let port = initialPort;
@@ -305,6 +319,7 @@ export async function runFlash(
     return out;
   };
 
+  let currentBaud = baud;
   await port.open({ baudRate: baud, bufferSize: 1024 });
   await startIo();
   console.debug(`[flash] opened @ ${baud} baud — driving bootloader`);
@@ -313,7 +328,9 @@ export async function runFlash(
     let guard = 0;
     for (;;) {
       if (++guard > 1_000_000) throw new Error("Flash driver did not terminate");
-      if (step.kind === "done") break;
+      const progress = flashProgress(session, clock.now());
+      if (progress) onProgress?.(progress);
+      if (step.kind === "done") return currentBaud;
       if (step.kind === "error") {
         console.warn(`[flash] aborting: ${step.message} — board sent ${totalRx} bytes total`);
         throw new Error(step.message);
@@ -323,6 +340,7 @@ export async function runFlash(
       switch (step.kind) {
         case "setBaud":
           console.debug(`[flash] switch baud → ${step.baud}`);
+          currentBaud = step.baud;
           await reopen(step.baud);
           break;
         case "reset":
@@ -343,7 +361,7 @@ export async function runFlash(
           await sleep(step.ms);
           break;
         case "progress":
-          onProgress?.(step.done, step.total);
+          // Reported through `flashProgress` above, throttled.
           break;
         case "transact": {
           // Bootloaders are strict request→response: discard any stale input
@@ -376,6 +394,7 @@ export async function runFlash(
           }
           await sleep(step.waitMs);
           port = await reacquirePort(serial);
+          currentBaud = step.baud;
           await port.open({ baudRate: step.baud, bufferSize: 1024 });
           buffer = new Uint8Array(0);
           await startIo();

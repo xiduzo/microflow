@@ -1,16 +1,26 @@
-import type { FlowDocument, FlowNode } from "@microflow/collab";
-import { projectFlowStructure } from "@microflow/collab/schema";
+import type { FlowDocument, FlowEdge as DocEdge, FlowNode } from "@microflow/collab";
+import type { FlowUpdate as CoreFlowUpdate } from "@/lib/bindings/FlowUpdate";
 import type { HostState, NodeHostAdapter } from "@/nodes/_base/host-adapter";
 import type { LlmProviderConfig } from "@/ai/llm-provider";
 import type { MqttBrokerConfig } from "@/cloud/mqtt-broker";
 import type { FlowSession } from "@/session";
+import { edgeKey, type FlowSync } from "./flow-sync";
 import type {
   DispatchedBroker,
   DispatchedProvider,
-  FlowUpdate,
+  FlowDispatch,
   FlowUpdateSender,
   SendResult,
 } from "./flow-update-sender";
+
+type CoreNode = CoreFlowUpdate["nodes"][number];
+type CoreEdge = CoreFlowUpdate["edges"][number];
+
+/** A whole flow in the core shape, with the infra config the desktop needs. */
+export type FlowUpdate = CoreFlowUpdate & {
+  brokers: DispatchedBroker[];
+  providers: DispatchedProvider[];
+};
 
 /** Minimal shape the dispatcher needs from the (codegen'd) NODE_CATALOG:
  * lookup by instance name → optional host adapter. Injecting it instead of
@@ -196,23 +206,34 @@ export function applyHostAdapterPatches(
 ): { nodes: FlowNode[]; brokerIds: Set<string> } {
   const brokerIds = new Set<string>();
   const nodes = rawNodes.map((node) => {
-    const instance = node.data?.instance;
-    if (typeof instance !== "string") return node;
-    const adapter = registry[instance]?.adapter;
-    if (!adapter) return node;
-
-    let patched = node;
-    const patch = adapter.prepareData?.(node, hostState);
-    if (patch) {
-      patched = { ...node, data: { ...node.data, ...patch } };
-    }
-    for (const id of adapter.brokerIds?.(patched) ?? []) {
-      brokerIds.add(id);
-    }
-    return patched;
+    const patched = patchNode(node, hostState, registry);
+    for (const id of patched.brokerIds) brokerIds.add(id);
+    return patched.node;
   });
   return { nodes, brokerIds };
 }
+
+/** One node through its `NodeHostAdapter`: the `prepareData` patch applied,
+ *  and the brokers it needs. */
+function patchNode(
+  node: FlowNode,
+  hostState: HostState,
+  registry: NodeAdapterRegistry,
+): { node: FlowNode; brokerIds: readonly string[] } {
+  const instance = node.data?.instance;
+  if (typeof instance !== "string") return { node, brokerIds: NO_BROKERS };
+  const adapter = registry[instance]?.adapter;
+  if (!adapter) return { node, brokerIds: NO_BROKERS };
+
+  let patched = node;
+  const patch = adapter.prepareData?.(node, hostState);
+  if (patch) {
+    patched = { ...node, data: { ...node.data, ...patch } };
+  }
+  return { node: patched, brokerIds: adapter.brokerIds?.(patched) ?? NO_BROKERS };
+}
+
+const NO_BROKERS: readonly string[] = [];
 
 /** Filter brokers by the set of IDs referenced by adapters; project to the
  * wire shape. */
@@ -267,12 +288,11 @@ export function toCoreEdge(edge: {
 }
 
 /**
- * Compose the helpers. Pure: same `(doc, snapshot, registry)` → same `FlowUpdate`.
- *
- * This is the single place the editor's collab shapes are projected into the
- * core `FlowUpdate` wire shape (visual-only fields dropped, optional handles
- * defaulted to `""` as core's `FlowEdge` requires) — both senders forward the
- * result untouched.
+ * The whole flow in the core `FlowUpdate` wire shape (visual-only fields
+ * dropped, optional handles defaulted to `""` as core's `FlowEdge` requires),
+ * with its brokers and providers. Pure: same `(doc, snapshot, registry)` →
+ * same `FlowUpdate`. `FlowSyncBuilder` projects nodes and edges the same way,
+ * one changed node at a time.
  */
 export function buildFlowUpdate(
   doc: FlowDocument,
@@ -285,33 +305,195 @@ export function buildFlowUpdate(
     registry,
   );
   return {
-    nodes: nodes.map((node) => ({
-      id: node.id,
-      type: node.type ?? null,
-      data: node.data,
-      position: node.position,
-    })),
+    nodes: nodes.map(toCoreNode),
     edges: doc.getEdges().map(toCoreEdge),
     brokers: gatherBrokers(brokerIds, snapshot.brokers),
     providers: gatherProviders(snapshot.providers),
   };
 }
 
+function toCoreNode(node: FlowNode): CoreNode {
+  return { id: node.id, type: node.type ?? null, data: node.data, position: node.position };
+}
+
+/** One node as last projected: the document's node it came from (by
+ *  identity) and the host state it was patched with, so an untouched node is
+ *  not projected or serialised again. */
+type NodeProjection = {
+  raw: FlowNode;
+  hostKey: string;
+  core: CoreNode;
+  /** What the runtime runs on — `type` and `data` — serialised; position is
+   *  the editor's. */
+  key: string;
+  brokerIds: readonly string[];
+};
+
+type EdgeProjection = { core: CoreEdge; key: string; content: string };
+
 /**
- * A stable key over only the fields the runtime consumes: the Flow's
- * structural projection (see `projectFlowStructure` — node position,
- * selection and dimensions are stripped, nodes and edges sorted) plus the
- * brokers and providers the runtime needs credentials for. The dispatcher
- * uses this to skip scheduled dispatches that carry no runtime-relevant
- * change, which is what stops a node move from tearing down and rebuilding
- * every downstream MQTT/Figma subscription.
+ * Turns the document into `FlowSync`s (ADR-0005): the whole flow when the
+ * runtime's version is unknown, otherwise a delta of the nodes and edges whose
+ * runtime-relevant content changed since the last sync built.
+ *
+ * Cost follows the change: a node the document did not touch keeps its object
+ * identity (`FlowDocument`'s materialisation cache), so it is recognised by
+ * identity and never projected or serialised again. A node only moved has a
+ * new identity but the same `type` and `data`, so it is serialised once and
+ * found unchanged: moves and selection send nothing. Host state that feeds
+ * the adapters' `prepareData` (the Bridge ID) re-projects every node once
+ * when it changes.
+ *
+ * Built syncs are assumed to land (`version` advances as they are built):
+ * the dispatcher calls `resync()` whenever one may not have, and the next
+ * build is a snapshot.
  */
-export function runtimeRelevantKey(update: FlowUpdate): string {
-  return JSON.stringify({
-    structure: projectFlowStructure(update.nodes, update.edges),
-    brokers: update.brokers,
-    providers: update.providers,
-  });
+export class FlowSyncBuilder {
+  private readonly nodes = new Map<string, NodeProjection>();
+  private readonly edges = new WeakMap<DocEdge, EdgeProjection>();
+  /** What the runtime was last sent: node id → key, edge key → content. */
+  private readonly sentNodes = new Map<string, string>();
+  private readonly sentEdges = new Map<string, string>();
+  private version = 0;
+  private snapshotNext = true;
+
+  /** The next build sends the whole flow. */
+  resync(): void {
+    this.snapshotNext = true;
+  }
+
+  /**
+   * The sync that brings the runtime onto `doc` (`null` when nothing the
+   * runtime runs on changed), with the brokers the flow's nodes need. `force`
+   * builds a snapshot.
+   */
+  build(
+    doc: FlowDocument,
+    snapshot: HostSnapshot,
+    registry: NodeAdapterRegistry,
+    force = false,
+  ): { sync: FlowSync | null; brokers: DispatchedBroker[] } {
+    const hostState: HostState = { figma: snapshot.figma };
+    const hostKey = JSON.stringify(hostState);
+    const brokerIds = new Set<string>();
+    const coreNodes: CoreNode[] = [];
+    const changedNodes: CoreNode[] = [];
+    const present = new Set<string>();
+    const full = force || this.snapshotNext;
+
+    for (const raw of doc.getNodes()) {
+      let projection = this.nodes.get(raw.id);
+      if (projection === undefined || projection.raw !== raw || projection.hostKey !== hostKey) {
+        const patched = patchNode(raw, hostState, registry);
+        const core = toCoreNode(patched.node);
+        projection = {
+          raw,
+          hostKey,
+          core,
+          key: JSON.stringify([core.type, core.data]),
+          brokerIds: patched.brokerIds,
+        };
+        this.nodes.set(raw.id, projection);
+      }
+      present.add(raw.id);
+      for (const id of projection.brokerIds) brokerIds.add(id);
+      if (full) coreNodes.push(projection.core);
+      else if (this.sentNodes.get(raw.id) !== projection.key) changedNodes.push(projection.core);
+    }
+
+    const coreEdges: CoreEdge[] = [];
+    const changedEdges: CoreEdge[] = [];
+    const presentEdges = new Set<string>();
+    for (const raw of doc.getEdges()) {
+      let projection = this.edges.get(raw);
+      if (projection === undefined) {
+        const core = toCoreEdge(raw);
+        projection = {
+          core,
+          key: edgeKey(core),
+          content: `${core.source}\u0000${core.sourceHandle}\u0000${core.target}\u0000${core.targetHandle}`,
+        };
+        this.edges.set(raw, projection);
+      }
+      presentEdges.add(projection.key);
+      if (full) coreEdges.push(projection.core);
+      else if (this.sentEdges.get(projection.key) !== projection.content) {
+        changedEdges.push(projection.core);
+      }
+    }
+
+    // Nodes and edges that left the document.
+    const removedNodes: string[] = [];
+    for (const id of this.nodes.keys()) {
+      if (!present.has(id)) this.nodes.delete(id);
+    }
+    const removedEdges: string[] = [];
+    if (!full) {
+      for (const id of this.sentNodes.keys()) if (!present.has(id)) removedNodes.push(id);
+      for (const key of this.sentEdges.keys()) if (!presentEdges.has(key)) removedEdges.push(key);
+    }
+
+    const brokers = gatherBrokers(brokerIds, snapshot.brokers);
+    if (full) {
+      this.sentNodes.clear();
+      this.sentEdges.clear();
+      for (const id of present) this.sentNodes.set(id, this.nodes.get(id)!.key);
+      for (const raw of doc.getEdges()) {
+        const projection = this.edges.get(raw)!;
+        this.sentEdges.set(projection.key, projection.content);
+      }
+      this.snapshotNext = false;
+      this.version += 1;
+      return {
+        sync: {
+          kind: "snapshot",
+          version: this.version,
+          flow: { nodes: coreNodes, edges: coreEdges },
+        },
+        brokers,
+      };
+    }
+
+    const empty =
+      changedNodes.length === 0 &&
+      removedNodes.length === 0 &&
+      changedEdges.length === 0 &&
+      removedEdges.length === 0;
+    if (empty) return { sync: null, brokers };
+
+    for (const node of changedNodes) this.sentNodes.set(node.id, this.nodes.get(node.id)!.key);
+    for (const id of removedNodes) this.sentNodes.delete(id);
+    for (const edge of changedEdges) {
+      const key = edgeKey(edge);
+      this.sentEdges.set(
+        key,
+        `${edge.source}\u0000${edge.sourceHandle}\u0000${edge.target}\u0000${edge.targetHandle}`,
+      );
+    }
+    for (const key of removedEdges) this.sentEdges.delete(key);
+    const base = this.version;
+    this.version += 1;
+    return {
+      sync: {
+        kind: "delta",
+        base,
+        version: this.version,
+        nodes: changedNodes,
+        removedNodes,
+        edges: changedEdges,
+        removedEdges,
+      },
+      brokers,
+    };
+  }
+
+  /** An empty delta: the flow as it is, for when only the infra config the
+   *  sync travels with changed (a rotated broker password). */
+  touch(): FlowSync {
+    const base = this.version;
+    this.version += 1;
+    return { kind: "delta", base, version: this.version, nodes: [], removedNodes: [], edges: [], removedEdges: [] };
+  }
 }
 
 // =========================================================================
@@ -340,11 +522,21 @@ const NO_RETRY: DispatchRetryPolicy = {
 /**
  * Observes the `FlowSession`'s doc for any Y-update (local edits AND
  * remote sync arrivals), schedules a dispatch via the injected
- * `DispatchScheduler` (production: `LeadingEdgeScheduler`), then builds and sends a
- * `FlowUpdate` payload through the injected `FlowUpdateSender`.
+ * `DispatchScheduler` (production: `LeadingEdgeScheduler`), then builds a
+ * `FlowSync` (`FlowSyncBuilder`) and sends it through the injected
+ * `FlowUpdateSender`.
  *
- * Construction fires an immediate dispatch request so the runtime gets
- * the current flow on mount, matching the legacy `setupDocSync` behaviour.
+ * **Snapshot or delta (ADR-0005).** The first dispatch sends the whole flow;
+ * after that each dispatch sends what changed since the last one, on the
+ * version that one brought the runtime to. The whole flow goes again after
+ * any failed send (the runtime may have missed a delta), when the runtime
+ * refuses a delta built on another version (`resync` — it was rebuilt, or a
+ * delta before it was dropped), and on `dispatchNow`. A dispatch with nothing
+ * the runtime runs on changed — a node moved or selected — sends nothing,
+ * unless the brokers or providers the flow travels with changed.
+ *
+ * Construction fires an immediate dispatch request so the runtime gets the
+ * current flow on mount.
  *
  * Lifecycle: `destroy()` unobserves the doc and cancels any pending
  * scheduled dispatch. Idempotent.
@@ -352,9 +544,10 @@ const NO_RETRY: DispatchRetryPolicy = {
 export class FlowUpdateDispatcher {
   private unobserve: () => void;
   private destroyed = false;
-  /** Key of the last successfully-sent update; lets the scheduled path skip
-   *  dispatches with no runtime-relevant delta (e.g. a node was only moved). */
-  private lastDispatchKey: string | null = null;
+  private readonly builder = new FlowSyncBuilder();
+  /** The brokers and providers last sent, serialised: a change to them alone
+   *  (a rotated password) is sent on an empty delta. */
+  private lastInfraKey: string | null = null;
 
   constructor(
     private readonly session: FlowSession,
@@ -369,10 +562,8 @@ export class FlowUpdateDispatcher {
     this.requestDispatch();
   }
 
-  /** Incremented per send, so a response that lands out of order can be
-   *  recognised as stale rather than overwriting a newer key. */
+  /** Incremented per send, so only the newest send's failure is retried. */
   private dispatchSequence = 0;
-  private latestDispatchSequence = 0;
   /** Consecutive failed sends, whatever triggered them; reset only by a
    *  success. A doc change does not reset it: in a busy room every remote edit
    *  would, and a runtime that never accepts an update would never be reported. */
@@ -387,71 +578,68 @@ export class FlowUpdateDispatcher {
     this.scheduler.schedule(() => this.dispatchCurrent());
   }
 
-  private dispatchCurrent(): void {
-    if (this.destroyed) return;
-    const update = buildFlowUpdate(this.session.doc, this.snapshotProvider(), this.registry);
-    // Skip when nothing the runtime cares about changed — a pure node
-    // move/selection must not churn downstream MQTT/Figma subscriptions.
-    // Forced dispatches (`dispatchNow`) deliberately bypass this.
-    // The key is computed once and handed to `send`: it is a full
-    // JSON serialisation of the flow, and computing it again on the way out
-    // doubled that cost on every accepted change from anyone in the room.
-    // A failed send never records its key, so a retry is never skipped here.
-    const key = runtimeRelevantKey(update);
-    if (key === this.lastDispatchKey) return;
-    void this.send(update, key);
+  private dispatchCurrent(force = false): Promise<SendResult> | null {
+    if (this.destroyed) return null;
+    const snapshot = this.snapshotProvider();
+    const built = this.builder.build(this.session.doc, snapshot, this.registry, force);
+    const providers = gatherProviders(snapshot.providers);
+    const infraKey = JSON.stringify([built.brokers, providers]);
+    if (built.sync === null && infraKey === this.lastInfraKey) return null;
+    const sync = built.sync ?? this.builder.touch();
+    this.lastInfraKey = infraKey;
+    return this.send({ sync, brokers: built.brokers, providers });
   }
 
   /** Schedule a dispatch although the document did not change — for host
-   *  state that feeds `buildFlowUpdate`, such as a new Bridge ID. */
+   *  state that feeds the sync, such as a new Bridge ID. */
   refresh(): void {
     this.requestDispatch();
   }
 
-  /** Build and send a `FlowUpdate` immediately, bypassing the scheduler and the
-   *  no-delta skip. */
+  /** Send the whole flow immediately, bypassing the scheduler and the
+   *  no-change skip. */
   async dispatchNow(): Promise<SendResult> {
     if (this.destroyed) return { ok: false, error: "dispatcher destroyed" };
-    return this.send(buildFlowUpdate(this.session.doc, this.snapshotProvider(), this.registry));
+    return this.dispatchCurrent(true) ?? { ok: false, error: "dispatcher destroyed" };
   }
 
   /**
-   * Send one update; remember its key on success so the next scheduled
-   * dispatch can detect a no-op.
-   *
-   * Sends are not serialised — `dispatchNow` can overlap the scheduled path —
-   * so an older send completing last must not install its key as the latest.
-   * That would make the *next* genuinely-different update look like a repeat
-   * and skip it.
+   * Send one sync. Sends are not serialised — `dispatchNow` can overlap the
+   * scheduled path — so a delta can be in flight while the next is built on
+   * it. Any failure means the runtime may have missed a delta: the next sync
+   * is the whole flow.
    */
-  private async send(update: FlowUpdate, precomputedKey?: string): Promise<SendResult> {
+  private async send(dispatch: FlowDispatch): Promise<SendResult> {
     const sequence = ++this.dispatchSequence;
-    const result = await this.sender.send(update);
+    const result = await this.sender.send(dispatch);
 
     if (result.ok) {
-      if (sequence > this.latestDispatchSequence) {
-        this.latestDispatchSequence = sequence;
-        this.lastDispatchKey = precomputedKey ?? runtimeRelevantKey(update);
-        this.failedAttempts = 0;
-        this.gaveUp = false;
-      }
-    } else {
-      console.error("[FLOW-DISPATCH] failed:", result.error);
-      // Only the newest send decides: an older one failing after a newer one
-      // was issued has nothing left to retry.
-      if (sequence === this.dispatchSequence) this.onSendFailed(result.error);
+      this.failedAttempts = 0;
+      this.gaveUp = false;
+      return result;
     }
+    this.builder.resync();
+    this.lastInfraKey = null;
+    if (this.destroyed) return result;
+    if (result.resync) {
+      // Not a failure: the runtime holds another version. Send it the flow.
+      if (sequence === this.dispatchSequence) this.requestDispatch();
+      return result;
+    }
+    console.error("[FLOW-DISPATCH] failed:", result.error);
+    // Only the newest send decides: an older one failing after a newer one
+    // was issued has nothing left to retry.
+    if (sequence === this.dispatchSequence) this.onSendFailed(result.error);
     return result;
   }
 
   /**
-   * A failed send used to leave the runtime on a stale flow until the next
-   * edit, with only a console line to show for it. Retry the current doc until
-   * `maxAttempts` consecutive sends have failed, then report once; after that
-   * only doc changes try again, until one succeeds.
+   * A failed send would leave the runtime on a stale flow until the next
+   * edit. Retry the current doc until `maxAttempts` consecutive sends have
+   * failed, then report once; after that only doc changes try again, until
+   * one succeeds.
    */
   private onSendFailed(error: string): void {
-    if (this.destroyed) return;
     this.failedAttempts += 1;
     if (this.failedAttempts < this.retry.maxAttempts) {
       this.retry.scheduler.schedule(() => this.dispatchCurrent());

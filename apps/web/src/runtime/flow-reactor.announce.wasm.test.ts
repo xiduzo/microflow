@@ -58,21 +58,24 @@ class StubClient {
 }
 
 /** A flow runtime whose flow subscribes one design variable on `b1`, and whose
- *  next `updateFlow` traps once `trap()` was called. */
+ *  next `syncFlow` traps once `trap()` was called. */
 function trappableRuntime() {
   let trapped = false;
   const desired: DesiredSub[] = [{ brokerId: "b1", topic: VARIABLE, nodeId: "fig", kind: "topicAware" }];
   const runtime = {
     setPins: () => undefined,
-    updateFlow: () => {
+    syncFlow: () => {
       if (trapped) throw new WebAssembly.RuntimeError(TRAP);
       return JSON.stringify({
-        outboundBytes: [],
-        componentEvents: [],
-        wakeups: [],
-        cancellations: [],
-        cloudRequests: [],
-        nodeDiagnostics: [],
+        kind: "applied",
+        effects: {
+          outboundBytes: [],
+          componentEvents: [],
+          wakeups: [],
+          cancellations: [],
+          cloudRequests: [],
+          nodeDiagnostics: [],
+        },
       });
     },
     reconcileSubscriptions: () => JSON.stringify(desired),

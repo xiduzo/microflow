@@ -21,7 +21,7 @@ import {
   I2C_DEVICE_OPTIONS,
   I2C_OUTPUT_OPTIONS,
 } from "./i2c-device.constants";
-import { folder } from "leva";
+import { folder } from "../_base/controls";
 
 /**
  * Warn when another I2C node shares this node's address. It's a bus of shared

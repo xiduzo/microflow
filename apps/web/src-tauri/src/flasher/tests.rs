@@ -6,14 +6,26 @@
 //! order and timing of port calls is the behaviour (reset, re-enumeration),
 //! the transcript of those calls.
 
-use super::BootloaderBauds;
+use super::baud_memory::BootloaderBauds;
+use super::serial::SerialHost;
 use super::sim_serial::SimSerial;
-use super::{flash_image, BoardType};
+use super::{BoardType, FlashError, FlashProgress};
 use microflow_core::flasher::sim::{Exit, SimBootloader};
 use microflow_core::flasher::{firmware, hex};
 
 const BRIDGE_PORT: &str = "/dev/cu.usbserial-110";
 const LEONARDO_PORT: &str = "/dev/cu.usbmodem1101";
+
+/// [`super::flash_image`], reporting its progress nowhere.
+fn flash_image(
+    host: &dyn SerialHost,
+    remembered: &BootloaderBauds,
+    port_name: &str,
+    board_type: BoardType,
+    image: &[u8],
+) -> Result<(), FlashError> {
+    super::flash_image(host, remembered, port_name, board_type, image, &mut |_| {})
+}
 
 /// A flash image of `len` bytes in which every page is different.
 fn image(len: usize) -> Vec<u8> {
@@ -177,6 +189,12 @@ fn the_baud_a_flash_ended_at_is_where_the_next_flash_of_that_device_starts() {
     assert!(!transcript.contains("@57600"), "{transcript}");
     assert!(second.transcript().len() < first.transcript().len(), "and is the shorter for it");
 
+    // What the memory saves, on the modelled clock: the first flash's round
+    // of sync attempts at the wrong baud and the reopen (3.85 s: 5.48 s
+    // becomes 1.63 s), whatever the image's size.
+    let saved = first.elapsed_ms() - second.elapsed_ms();
+    assert_eq!(saved, 3_850, "first {} ms, second {} ms", first.elapsed_ms(), second.elapsed_ms());
+
     // Another device is still a guess.
     let other = bridged(SimBootloader::optiboot(115_200), &image, 128);
     flash_image(&other, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
@@ -189,11 +207,11 @@ fn the_baud_a_flash_ended_at_is_where_the_next_flash_of_that_device_starts() {
 fn a_remembered_baud_that_no_longer_fits_falls_back() {
     let image = image(300);
     let remembered = BootloaderBauds::default();
-    remembered.lock().unwrap().insert(BRIDGE_PORT.to_string(), 115_200);
+    remembered.set(BRIDGE_PORT, 115_200);
     let sim = bridged(SimBootloader::atmegaboot(), &image, 128);
     flash_image(&sim, &remembered, BRIDGE_PORT, BoardType::Nano, &image).expect("flash");
     assert_flashed_and(&sim, &image, Exit::TimedOut);
-    assert_eq!(remembered.lock().unwrap()[BRIDGE_PORT], 57_600, "and the memory is put right");
+    assert_eq!(remembered.get(BRIDGE_PORT), Some(57_600), "and the memory is put right");
 }
 
 /// The `nano` guess on the bootloader it is named for, `ATmegaBOOT` at 57600:
@@ -596,4 +614,22 @@ fn standard_firmata_lands_whole_on_every_board() {
         let left = if board == BoardType::Nano { Exit::TimedOut } else { Exit::Left };
         assert_flashed_and(&sim, &image, left);
     }
+}
+
+/// The desktop executor hands the host core's throttled progress: syncing
+/// first, the pages as they are written, then done.
+#[test]
+fn a_flash_tells_the_host_where_it_is() {
+    use microflow_core::flasher::FlashPhase;
+    let image = image(128 * 40);
+    let sim = bridged(SimBootloader::optiboot(115_200), &image, 128);
+    let mut reports: Vec<FlashProgress> = Vec::new();
+    super::flash_image(&sim, &BootloaderBauds::default(), BRIDGE_PORT, BoardType::Uno, &image, &mut |p| {
+        reports.push(p);
+    })
+    .expect("flash");
+    assert_flashed(&sim, &image);
+    assert_eq!(reports.first().map(|p| p.phase), Some(FlashPhase::Syncing));
+    assert!(reports.iter().any(|p| p.phase == FlashPhase::Writing), "{reports:?}");
+    assert_eq!(reports.last().map(|p| (p.phase, p.percent)), Some((FlashPhase::Done, 100)));
 }

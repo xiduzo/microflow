@@ -1,3 +1,4 @@
+import type * as Y from "yjs";
 import { FlowDocument, type FlowData } from "./schema";
 
 /**
@@ -51,6 +52,23 @@ export function flowPreviewOfData({ nodes, edges }: FlowData): FlowPreview {
 /** The preview of an open document. */
 export function flowPreviewOf(document: FlowDocument): FlowPreview {
   return flowPreviewOfData(document.getFlowData());
+}
+
+/**
+ * The preview of a doc held elsewhere (a live room's), read in place: no
+ * encode, no decode, and the doc is left as it was. A doc that cannot be read
+ * as a flow has none (`null`).
+ */
+export function flowPreviewOfDoc(doc: Y.Doc): FlowPreview | null {
+  let document: FlowDocument | undefined;
+  try {
+    document = new FlowDocument(doc);
+    return flowPreviewOf(document);
+  } catch {
+    return null;
+  } finally {
+    document?.detach();
+  }
 }
 
 /**

@@ -32,7 +32,7 @@ export function shouldWarmRuntime(
 }
 
 /** Run `task` when the page is idle; the returned function cancels it. */
-function whenIdle(task: () => void): () => void {
+export function whenIdle(task: () => void): () => void {
   if (typeof requestIdleCallback === "function") {
     const handle = requestIdleCallback(task, { timeout: IDLE_TIMEOUT_MS });
     return () => cancelIdleCallback(handle);

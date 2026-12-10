@@ -222,6 +222,10 @@ The browser's one crossing into the wasm flow runtime, and the only holder of a 
 
 A trap does not destroy the wasm instance — the module stays mechanically callable — but it destroys the runtime's *invariants*, since the panic aborted mid-mutation and no destructor ran. So the bridge latches closed **by policy** on `engineBroken`, before the fault is routed, and a deterministic fault faults once rather than per chunk. This is what keeps an engine fault out of the transport layer: the Web Serial read loop cannot mistake a decode defect for an unplugged board (`onClosed` means the reader ended, and nothing else), and a timer callback — which has no caller to catch it — cannot become an uncaught exception. The runtime surface is declared *structurally* (`FlowRuntimeCalls`), so the bridge needs no value import of the wasm glue and its tests drive a double with no wasm, no port, and no React.
 
+## Function Engine
+
+The JS engine a Function node's code runs in, behind the `FunctionScript` seam (`crates/microflow-core/src/function_code/`, [ADR-0059](docs/adr/0059-the-function-nodes-js-engine-is-its-own-wasm-module.md)). The desktop runs boa in process (core's `js` feature). The browser runtime wasm has none: `microflow-js-wasm` is loaded for a flow with a Function node and installed with `installFunctionEngine` before the runtime builds the node; values cross as core's `function_code::wire` bytes.
+
 ## CloudPerformer
 
 The cloud half of the desktop [Runtime Host](#runtime-host), and the one owner of the flow's MQTT subscriptions there: `CloudPerformer` in `apps/web/src-tauri/src/runtime/cloud_performer.rs` ([ADR-0035](docs/adr/0035-desktop-cloud-performer-owns-subscriptions.md)). Two entry points. `perform(request)` publishes the `MqttPublish` [`CloudRequest`](#cloudrequest)s a turn recorded. `reconcile(wirings)` makes the brokers' subscriptions match the runtime's subscriber [Wiring](#wiring) and runs the [Figma Announce Policy](#figma-announce-policy); it returns a `Reconciled` to wait on, which is how `flow_update` resolves with the flow's topics subscribed.
@@ -723,11 +727,11 @@ For non-editable surfaces that still render real node components (thumbnails, te
 
 ## FlowUpdateDispatcher
 
-Class that observes a `FlowSession`'s `FlowDocument` for any Y-update (local edits AND remote sync arrivals), schedules a dispatch via an injected `DispatchScheduler`, then builds a `FlowUpdate` payload and ships it through an injected `FlowUpdateSender`. Lives in `apps/web/src/runtime/flow-update-dispatcher.ts`. Five injected dependencies, each with a production and test impl:
+Class that observes a `FlowSession`'s `FlowDocument` for any Y-update (local edits AND remote sync arrivals), schedules a dispatch via an injected `DispatchScheduler`, then builds a `FlowSync` — the whole flow first, then deltas of the nodes and edges an edit changed, each on a version ([ADR-0005 D7](docs/adr/0005-flow-update-dispatcher.md#flow-sync-snapshot-then-deltas)) — and ships it through an injected `FlowUpdateSender`. Lives in `apps/web/src/runtime/flow-update-dispatcher.ts`. Five injected dependencies, each with a production and test impl:
 
 - **`FlowSession`** — the doc to observe.
 - **`HostSnapshotProvider: () => HostSnapshot`** — re-read on every dispatch so credential rotation (MQTT password, LLM API key) takes effect on the next call without rebuilding the dispatcher.
-- **`FlowUpdateSender`** — transport. Production: `TauriFlowUpdateSender` (wraps `invokeCommand("flow_update", ...)`). Tests: `RecordingFlowUpdateSender` (captures every dispatched payload, supports scripted errors via `scriptError(msg)`).
+- **`FlowUpdateSender`** — transport. Production: `TauriFlowUpdateSender` (wraps `invokeCommand("flow_update", ...)`). Tests: `RecordingFlowUpdateSender` (captures every dispatch, applies it to a `FlowMirror` so tests read the flow the runtime holds, supports scripted errors via `scriptError(msg)`).
 - **`DispatchScheduler`** — dispatch timing. Production: `LeadingEdgeScheduler` — an edit is sent at once (next microtask), and further edits within a 100 ms window coalesce into one trailing dispatch of the latest state, so the final value always lands. Tests: `ManualDispatchScheduler` with `.flush()` for deterministic assertions.
 - **`NodeAdapterRegistry`** — minimal `Record<instance, { adapter? }>` shape the dispatcher needs from the codegen'd `NODE_CATALOG`. Injected (not imported) so tests hand the dispatcher a stub with exactly the adapters they exercise.
 
@@ -737,8 +741,9 @@ The pure compositional helpers, each independently testable:
 - **`gatherBrokers(brokerIds, allBrokers)`** — filter + project to the wire shape the runtime expects.
 - **`gatherProviders(allProviders)`** — project LLM provider configs to the snake-case wire shape.
 - **`buildFlowUpdate(doc, snapshot, registry)`** — composes the three helpers into a complete `FlowUpdate`. Pure: same inputs → same payload.
+- **`FlowSyncBuilder`** — the one stateful helper: remembers what was last sent and builds the next `FlowSync` from the nodes the edit touched (by object identity), or `null` when nothing the runtime reads changed (a move, a selection). `resync()` makes the next build a snapshot; the dispatcher calls it after a failed send and after a runtime answers that a delta was on another version (`RESYNC_PREFIX`).
 
-Mounted for both hosts by `useFlowUpdateDispatcher(session)`, which picks the sender — `TauriFlowUpdateSender` on desktop, `WasmFlowUpdateSender` (the browser's `FlowReactor.applyFlow`, which reports whether it reached a live runtime) otherwise — so no platform branch lives inside the dispatcher. A failed send is retried on a `DispatchRetryPolicy` and, once the attempts are spent, reported once per run of failures as a toast. Construction fires an immediate dispatch so the runtime gets the current flow on mount. Because the observer fires on every Y.Doc mutation regardless of origin, remote collaborator edits arriving over the [RemoteSyncAdapter](#remotesyncadapter) also dispatch to the local runtime, keeping the native runtime in sync with whatever the user sees on screen.
+Mounted for both hosts by `useFlowUpdateDispatcher(session)`, which picks the sender — `TauriFlowUpdateSender` on desktop, `WasmFlowUpdateSender` (the browser's `BoardController.pushFlowSync`, which reports whether it reached a live runtime) otherwise — so no platform branch lives inside the dispatcher. A failed send is retried on a `DispatchRetryPolicy` and, once the attempts are spent, reported once per run of failures as a toast. Construction fires an immediate dispatch so the runtime gets the current flow on mount. Because the observer fires on every Y.Doc mutation regardless of origin, remote collaborator edits arriving over the [RemoteSyncAdapter](#remotesyncadapter) also dispatch to the local runtime, keeping the native runtime in sync with whatever the user sees on screen.
 
 ## Flow Structure
 
@@ -753,10 +758,8 @@ Inputs are structurally typed, so the collab `FlowNode`, a ReactFlow `Node` and
 the `FlowUpdate` wire shape all project without an adapter.
 
 It is the single answer to "did anything downstream-relevant change?", and has
-three consumers:
+two consumers:
 
-- **`FlowUpdateDispatcher`** — `runtimeRelevantKey` delegates to it, so a node
-  move does not re-dispatch the flow to the runtime.
 - **Sketch code view** — the codegen dedupe key, so moving a node does not
   re-run Arduino codegen.
 - **`useFlowStructuralNodes(doc)`** (`apps/web/src/session/use-flow-nodes.ts`) —
@@ -836,7 +839,7 @@ A USB device on a generic USB-serial chip (CH340, CP210x, FTDI) whose product id
 
 ## Flash driver
 
-A bootloader protocol with the transport removed: `FlashDriver` in `crates/microflow-core/src/flasher/driver.rs`, a state machine whose `start()` and `advance(input)` each return the next `FlashStep` (`reset`, `setBaud`, `flushInput`, `transact`, `delay`, `reacquirePort`, `progress`, `done`, `error`). Three exist, one per protocol: `Stk500v1Driver` (Uno, Nano), `Stk500v2Driver` (Mega), `Avr109Driver` (Leonardo, Micro); `new_driver(board, flash)` picks one from the board's `BoardConfig`. A driver owns the whole protocol: the bytes, the reset sequence, the sync retries and their timing, the baud fallback, the timeouts, when to give up. It does no I/O and never sleeps ([ADR-0038](docs/adr/0038-bootloader-protocols-once-in-core.md)). The StandardFirmata images it programs are core's too (`flasher/firmware/*.hex`).
+A bootloader protocol with the transport removed: `FlashDriver` in `crates/microflow-core/src/flasher/driver.rs`, a state machine whose `start()` and `advance(input)` each return the next `FlashStep` (`reset`, `setBaud`, `flushInput`, `transact`, `delay`, `reacquirePort`, `progress`, `done`, `error`). Three exist, one per protocol: `Stk500v1Driver` (Uno, Nano), `Stk500v2Driver` (Mega), `Avr109Driver` (Leonardo, Micro); `new_driver(board, flash)` picks one from the board's `BoardConfig`. A driver owns the whole protocol: the bytes, the reset sequence, the sync retries and their timing, the baud fallback, the timeouts, when to give up. It does no I/O and never sleeps ([ADR-0038](docs/adr/0038-bootloader-protocols-once-in-core.md)). The StandardFirmata images it programs are core's too (`flasher/firmware/*.hex`). What a host shows of a running flash — a `FlashPhase` and a percentage, throttled to ten reports a second — comes from core's `ProgressReporter` (`flasher/progress.rs`), fed every step the executor carries out.
 
 ## Flash executor
 
@@ -890,7 +893,7 @@ Presence is client-authored, so the room rewrites `user.id` on every inbound awa
 
 ## RoomStore
 
-The persistence seam under a Yjs room: `{ load(flowId), save(flowId, state) }` in `packages/collab/src/room-store.ts`. `YjsServer` owns rooms and awareness, and composes one `RoomPersistence` per room for the save policy; where the document lives sits behind this interface. `save` **merges** into the stored state and never replaces it (`mergeDocumentStates`), so saves from two server instances converge whatever order they land in. Two adapters: `drizzleRoomStore` (`flow.ydoc`, merged under a row lock; the only file in the package that imports the database) and `MemoryRoomStore` (records every `save`, so room lifecycle and durability are testable without one). `handler.ts` is the composition root that pairs the singleton server with the production adapter.
+The persistence seam under a Yjs room: `{ load(flowId), save(flowId, state, hint?) }` in `packages/collab/src/room-store.ts`. `YjsServer` owns rooms and awareness, and composes one `RoomPersistence` per room for the save policy; where the document lives sits behind this interface. `save` **merges** into the stored state and never replaces it (`mergeDocumentStates`), so saves from two server instances converge whatever order they land in. A room's save carries a `SaveHint` (the bytes it last read or wrote, and the preview of the state read from its live doc); when the stored bytes still equal that basis, nothing else wrote and the state is stored as it is, without decoding (`unionOfStates`). `YjsServer.prefetch` loads a room while the websocket gate decides, and `join` is what sends it to a socket. Two adapters: `drizzleRoomStore` (`flow.ydoc`, merged under a row lock; the only file in the package that imports the database) and `MemoryRoomStore` (records every `save`, so room lifecycle and durability are testable without one). `handler.ts` is the composition root that pairs the singleton server with the production adapter.
 
 ## Db handle
 

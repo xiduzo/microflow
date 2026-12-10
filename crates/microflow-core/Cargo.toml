@@ -68,3 +68,10 @@ tracing-test = "0.2"
 name = "runtime"
 harness = false
 required-features = ["runtime"]
+
+# Flow sync: a whole-flow snapshot against a delta for one edit (ADR-0005).
+#   cargo bench -p microflow-core --features runtime --bench flow_sync
+[[bench]]
+name = "flow_sync"
+harness = false
+required-features = ["runtime"]

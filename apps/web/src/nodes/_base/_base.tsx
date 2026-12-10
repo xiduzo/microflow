@@ -23,7 +23,7 @@ import { withoutVolatileNodeProps } from "./memo-node";
 
 // Re-exports so existing callers (`from "../_base/_base"`) keep working transparently.
 // Hook implementations live in their own modules to keep the layout file focused.
-export { useNodeControls, type Controls } from "./use-node-controls";
+export { useNodeControls, liveLevaStores, type Controls } from "./use-node-controls";
 export { MAX_SETTINGS_PANELS, selectedNodeCount } from "./settings-panels";
 // The container context now lives in the leaf `./node-context` module, so a
 // consumer that needs only `useNodeId` (the node-data store, on the hot event

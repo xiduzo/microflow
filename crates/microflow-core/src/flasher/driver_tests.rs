@@ -30,6 +30,18 @@ fn flash(board: BoardType, image: &[u8], sim: &mut SimBootloader) -> FlashStep {
 
 /// As [`flash`], with every write and when it went out, on the sim's clock.
 fn flash_logged(board: BoardType, image: &[u8], sim: &mut SimBootloader) -> (FlashStep, Vec<(u64, Vec<u8>)>) {
+    let (end, writes, _) = flash_traced(board, image, sim);
+    (end, writes)
+}
+
+/// As [`flash_logged`], with the progress reports a host would show and when,
+/// on the sim's clock.
+#[allow(clippy::type_complexity)]
+fn flash_traced(
+    board: BoardType,
+    image: &[u8],
+    sim: &mut SimBootloader,
+) -> (FlashStep, Vec<(u64, Vec<u8>)>, Vec<(u64, progress::FlashProgress)>) {
     let config = BoardConfig::find(board);
     let native_usb = config.protocol == Protocol::Avr109;
     let mut driver = new_driver(board, image.to_vec());
@@ -39,11 +51,17 @@ fn flash_logged(board: BoardType, image: &[u8], sim: &mut SimBootloader) -> (Fla
     }
     let mut dtr = true;
     let mut writes = Vec::new();
+    let mut reporter = progress::ProgressReporter::new();
+    let mut reports = Vec::new();
     let mut step = driver.start();
     for _ in 0..100_000 {
+        #[allow(clippy::cast_precision_loss)]
+        if let Some(report) = reporter.observe(&step, sim.now_ms() as f64) {
+            reports.push((sim.now_ms(), report));
+        }
         let mut input = Vec::new();
         match &step {
-            FlashStep::Done | FlashStep::Error { .. } => return (step, writes),
+            FlashStep::Done | FlashStep::Error { .. } => return (step, writes, reports),
             FlashStep::Reset { dtr: level, delay_ms, .. } => {
                 if !native_usb && *level && !dtr {
                     sim.reset();
@@ -993,4 +1011,24 @@ fn an_error_step_serializes_as_its_message() {
         serde_json::to_string(&step).unwrap(),
         r#"{"kind":"error","message":"Failed to sync with bootloader"}"#
     );
+}
+
+/// A whole `StandardFirmata` image onto a modelled Uno, at the bootloader's
+/// real pace: the host is told where the flash is in every phase, and never
+/// more than ten times a second.
+#[test]
+fn a_flash_reports_its_progress_at_most_ten_times_a_second() {
+    use progress::{FlashPhase, FlashProgress};
+    let image = hex::parse(firmware::standard_firmata_hex(BoardType::Uno)).expect("hex");
+    let mut sim = SimBootloader::optiboot(115_200);
+    let (end, _, reports) = flash_traced(BoardType::Uno, &image, &mut sim);
+    assert_eq!(end, FlashStep::Done);
+    assert_eq!(reports.first().map(|(_, r)| *r), Some(FlashProgress { phase: FlashPhase::Syncing, percent: 0 }));
+    assert_eq!(reports.last().map(|(_, r)| *r), Some(FlashProgress { phase: FlashPhase::Done, percent: 100 }));
+    let writing: Vec<_> = reports.iter().filter(|(_, r)| r.phase == FlashPhase::Writing).collect();
+    assert!(writing.len() > 5, "the writing is reported as it goes: {reports:?}");
+    assert!(writing.windows(2).all(|w| w[1].1.percent > w[0].1.percent), "{reports:?}");
+    for pair in writing.windows(2) {
+        assert!(pair[1].0 - pair[0].0 >= 100, "two reports within 100 ms: {reports:?}");
+    }
 }
