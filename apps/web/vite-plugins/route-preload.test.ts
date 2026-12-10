@@ -219,3 +219,12 @@ describe("insertBeforeEntry", () => {
     expect(out.indexOf("<script>x</script>")).toBeLessThan(out.indexOf("stylesheet"));
   });
 });
+
+describe("buildRouteTable on Windows", () => {
+  test("matches a backslashed routes dir against Vite's forward-slash module ids", () => {
+    const toWindows = (id: string) => `C:${id}`;
+    const chunks = CHUNKS.map((chunk) => ({ ...chunk, moduleIds: chunk.moduleIds.map(toWindows) }));
+    const windows = buildRouteTable(chunks, `C:${ROUTES}`.replaceAll("/", "\\"));
+    expect(windows).toEqual(table);
+  });
+});

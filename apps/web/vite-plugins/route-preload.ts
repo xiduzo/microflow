@@ -83,6 +83,10 @@ function compareSpecificity(a: string, b: string): number {
   return 0;
 }
 
+function toPosix(file: string): string {
+  return file.replaceAll("\\", "/");
+}
+
 /**
  * Every route pattern with the chunks a page on it renders with: its own route
  * file's chunks and those of every layout above it, each with the chunks it
@@ -107,13 +111,15 @@ export function buildRouteTable(
   const loadedByEntry = closure(chunks.filter((chunk) => chunk.isEntry).map((c) => c.fileName));
 
   // Route file → its chunks (a file can have several: split loader, component).
-  const prefix = routesDir.endsWith("/") ? routesDir : `${routesDir}/`;
+  // Vite's module ids use `/` on every OS; `path.resolve` gives `\` on Windows.
+  const dir = toPosix(routesDir);
+  const prefix = dir.endsWith("/") ? dir : `${dir}/`;
   const routeFiles = new Map<string, { pattern: string; index: boolean; chunks: string[] }>();
   for (const chunk of chunks) {
     // What the entry holds is loaded already.
     if (chunk.isEntry) continue;
     for (const moduleId of chunk.moduleIds) {
-      const id = moduleId.split("?")[0]!;
+      const id = toPosix(moduleId.split("?")[0]!);
       if (!id.startsWith(prefix)) continue;
       const file = id.slice(prefix.length);
       const route = routePatternOf(file);
