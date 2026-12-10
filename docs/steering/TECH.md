@@ -18,7 +18,7 @@ Last updated: 2026-11-19
 
 **Rust flow engine (`crates/microflow-core`):** Rust 1.77.2, edition 2021
 - The sans-IO flow runtime, the Firmata codec, board bring-up, the flasher protocols and Arduino sketch generation
-- `boa_engine` (in-flow JS, `js` feature), `thiserror`; dev: `criterion`
+- `boa_engine` (in-flow JS, `js` feature; its own wasm module in the browser, ADR-0059), `thiserror`; dev: `criterion`
 - Compiled to WebAssembly for the browser by thin shims: `crates/microflow-runtime-wasm`, `microflow-firmata-wasm`, `microflow-codegen-wasm`
 
 **Desktop host (`apps/web/src-tauri`):** Rust 1.77.2, edition 2021
