@@ -6,6 +6,8 @@
 //!   the protocol: the bytes, the reset sequence, the sync retries and baud
 //!   fallback, the timeouts, when to give up. [`new_driver`] picks the one for
 //!   a board.
+//! - What a running flash shows the user ([`progress`]): a phase and a
+//!   percentage, throttled, from the steps an executor carries out.
 //! - The Intel-HEX parser ([`hex`]), the embedded `StandardFirmata` images
 //!   ([`firmware`]), the board catalogue and USB identification
 //!   ([`BoardConfig`]), and the error type ([`FlashError`]).
@@ -23,12 +25,14 @@ pub mod avr109;
 pub mod driver;
 pub mod firmware;
 pub mod hex;
+pub mod progress;
 #[cfg(any(test, feature = "sim-board"))]
 pub mod sim;
 pub mod stk500v1;
 pub mod stk500v2;
 
 pub use driver::{FlashDriver, FlashStep};
+pub use progress::{FlashPhase, FlashProgress, ProgressReporter};
 
 use serde::{Deserialize, Serialize};
 

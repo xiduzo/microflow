@@ -91,6 +91,7 @@ function linked(usb: UsbIdentity = { identified: "uno", guessed: "uno" }) {
       flashPort: async (_port, opts) => {
         flashes += 1;
         flashedBoards.push(opts?.board);
+        opts?.onProgress?.({ phase: "writing", percent: 50 });
         return opts?.board ?? "uno";
       },
       onConnectivity: (handlers) => watchConnectivity(serial, handlers),
@@ -116,7 +117,7 @@ function linked(usb: UsbIdentity = { identified: "uno", guessed: "uno" }) {
         fed: [],
         disposed: false,
         fault: hooks.onEngineFault,
-        applyFlow: () => ({ ok: true }),
+        applySync: () => ({ ok: true }),
         feedBytes(bytes) {
           reactor.fed.push(...bytes);
         },
@@ -442,6 +443,12 @@ describe("auto-flash needs a positively identified board", () => {
 
     expect(h.flashedBoards).toEqual(["uno"]);
     expect(h.states.some((s) => s.state === "confirmFlash")).toBe(false);
+    // The badge shows where the flash is, from the start.
+    const flashing = h.states.flatMap((s) => (s.state === "flashing" ? [s.progress] : []));
+    expect(flashing).toEqual([
+      { phase: "syncing", percent: 0 },
+      { phase: "writing", percent: 50 },
+    ]);
   });
 
   /** The open offer as the store shows it (what the prompt answers with). */

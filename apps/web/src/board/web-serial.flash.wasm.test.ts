@@ -235,12 +235,12 @@ async function flashOn(
   board: string,
   baud: number,
   flash: Uint8Array,
-): Promise<Array<[number, number]>> {
-  const session = new FlashSession(board, flash);
-  const progress: Array<[number, number]> = [];
+): Promise<string[]> {
+  const session = new FlashSession(board, flash, undefined);
+  const progress: string[] = [];
   // Settled as a value: the clock is run until the flash ends either way.
   const failure = await clock.run(
-    runFlash({ serial, clock }, port, baud, session, (done, total) => progress.push([done, total])).then(
+    runFlash({ serial, clock }, port, baud, session, (p) => progress.push(`${p.phase} ${p.percent}`)).then(
       () => null,
       (error: unknown) => error,
     ),
@@ -275,6 +275,16 @@ function mega(link: Link = {}) {
 
 // --- A whole flash per protocol ---------------------------------------------
 
+test("runFlash resolves with the baud the bootloader answered at, for the next flash to start at", async () => {
+  const { clock, flash, port, boot } = uno();
+  const session = new FlashSession("uno", flash, undefined);
+  const baud = await clock.run(runFlash({ serial: new FakeSerial([port]), clock }, port, 115_200, session));
+  session.free();
+  expect(boot.unknown).toEqual([]);
+  expect(baud).toBe(115_200);
+});
+
+
 describe("runFlash carries a whole flash out as the desktop executor does", () => {
   test("an Uno (STK500v1) is reset, synced and programmed page by page", async () => {
     const { flash, boot, port, run } = uno();
@@ -289,11 +299,8 @@ describe("runFlash carries a whole flash out as the desktop executor does", () =
       "close",
     ]);
     expect(boot.unknown).toEqual([]);
-    expect(progress).toEqual([
-      [1, 3],
-      [2, 3],
-      [3, 3],
-    ]);
+    // Syncing, the first page at once (a new phase), the rest within 100 ms.
+    expect(progress).toEqual(["syncing 0", "writing 33", "done 100"]);
     expect(port.isOpen).toBe(false);
   });
 
@@ -310,7 +317,7 @@ describe("runFlash carries a whole flash out as the desktop executor does", () =
       "close",
     ]);
     expect(boot.unknown).toEqual([]);
-    expect(progress.at(-1)).toEqual([3, 3]);
+    expect(progress.at(-1)).toEqual("done 100");
   });
 
   test("a Leonardo (AVR109) is touched at 1200 baud, found again on its bootloader's port and programmed", async () => {
@@ -329,11 +336,8 @@ describe("runFlash carries a whole flash out as the desktop executor does", () =
     expect(sketchPort.log).toEqual(["open @57600", "close", "open @1200", "dtr 0 rts 0", "close"]);
     expect(bootloaderPort.log).toEqual(["open @57600", ...writes(LEONARDO, flash), "close"]);
     expect(boot.unknown).toEqual([]);
-    expect(progress).toEqual([
-      [1, 3],
-      [2, 3],
-      [3, 3],
-    ]);
+    // Syncing, the first page at once (a new phase), the rest within 100 ms.
+    expect(progress).toEqual(["syncing 0", "writing 33", "done 100"]);
     expect(sketchPort.isOpen).toBe(false);
     expect(bootloaderPort.isOpen).toBe(false);
   });
@@ -365,7 +369,7 @@ describe("runFlash discards the input before a command, unless the step keeps it
 
     const progress = await flashOn(clock, new FakeSerial([port]), port, "uno", 115_200, flash);
 
-    expect(progress.at(-1)).toEqual([3, 3]);
+    expect(progress.at(-1)).toEqual("done 100");
   });
 
   test("an answer that comes in after the command was repeated is kept, and the flash goes through", async () => {
@@ -378,7 +382,7 @@ describe("runFlash discards the input before a command, unless the step keeps it
 
     expect(port.commands.slice(0, 4)).toEqual(["1B 01 00 01", "1B 01 00 01", "1B 02 00 0C", "1B 03 00 06"]);
     expect(boot.unknown).toEqual([]);
-    expect(progress.at(-1)).toEqual([3, 3]);
+    expect(progress.at(-1)).toEqual("done 100");
     // 0.35 s of reset, then the first sign-on's answer and those of the
     // eleven commands after it, each 300 ms late (give or take the executor's
     // 10 ms poll). The repeated sign-on costs no time.
@@ -397,7 +401,7 @@ describe("runFlash discards the input before a command, unless the step keeps it
 
     expect(port.commands.slice(0, 4)).toEqual(["30 20", "30 20", "75 20", "50 20"]);
     expect(boot.unknown).toEqual([]);
-    expect(progress.at(-1)).toEqual([3, 3]);
+    expect(progress.at(-1)).toEqual("done 100");
   });
 });
 
@@ -413,7 +417,7 @@ describe("runFlash reads an answer however it arrives", () => {
 
     expect(boot.unknown).toEqual([]);
     expect(port.commands.filter((command) => command === "1B 01 00 01")).toHaveLength(1);
-    expect(progress.at(-1)).toEqual([3, 3]);
+    expect(progress.at(-1)).toEqual("done 100");
   });
 
   test("a board that never answers fails the flash when the driver's waits are over, and the port is closed", async () => {
@@ -475,6 +479,6 @@ describe("runFlash and an adapter that cannot set DTR/RTS", () => {
 
     const progress = await run();
 
-    expect(progress.at(-1)).toEqual([3, 3]);
+    expect(progress.at(-1)).toEqual("done 100");
   });
 });

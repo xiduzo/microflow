@@ -159,7 +159,7 @@ STK500v1 (5.3 s) and six periods on STK500v2.
   have.
 - `apps/web/src-tauri/src/flasher/hex/` is not what gets flashed. It holds the
   source of Microflow's StandardFirmata (`hex/StandardFirmata/`), which the
-  manual-flash guide links to, beside images that are not embedded.
+  manual-flash guide links to.
 
 ## What this does NOT decide
 

@@ -146,6 +146,7 @@ impl Component for I2cDevice {
                 },
                 interval_ms: self.config.sample_interval_ms.max(1),
             }),
+            i2c_clock_khz: Some(super::config::max_clock_khz(&self.config.device)),
         }
     }
 
@@ -422,6 +423,128 @@ mod sim_tests {
         rig.apply_flow(vec![device("b", 0x29, 0x14, true)], vec![]);
         rig.advance(100);
         assert_eq!((rig.board.i2c_reads(0x40), rig.board.i2c_reads(0x29)), (2, 4));
+    }
+
+    /// Microflow's firmware 2.6: the I2C streams and the bus clock.
+    fn microflow_board() -> SimBoard {
+        SimBoard::new(BoardLayout::uno())
+            .with_extension(crate::firmata::sim::Extension::MicroflowI2c)
+            .with_firmware("StandardFirmata.ino", 2, 6)
+    }
+
+    fn mpu(id: &str, register: u8, freq: u32) -> crate::flow::FlowNode {
+        node(
+            id,
+            "I2cDevice",
+            json!({
+                "device": "mpu6050_accel", "address": 0x68, "register": register, "readLength": 6,
+                "output": "raw", "freq": freq,
+            }),
+        )
+    }
+
+    /// On Microflow's firmware each device is read by the board on its own
+    /// interval: the host sends one arm frame, then nothing per read, and the
+    /// reads keep the board's cadence next to the analog reports.
+    #[test]
+    fn on_microflow_firmware_each_device_streams_from_the_board_at_its_own_rate() {
+        let mut rig = SimRig::connect(microflow_board());
+        rig.board.i2c_device(0x68).set_registers(0x3B, &[1, 2, 3, 4, 5, 6]);
+        rig.board.i2c_device(0x68).set_registers(0x43, &[7, 8, 9, 10, 11, 12]);
+        rig.apply_flow(
+            vec![node("pot", "Sensor", json!({ "pin": "A0" })), mpu("accel", 0x3B, 20), mpu("gyro", 0x43, 50)],
+            vec![],
+        );
+        let queries: Vec<_> = rig.board.i2c_queries().iter().map(|q| (q.register, q.interval_ms)).collect();
+        assert_eq!(queries, vec![(Some(0x3B), Some(20)), (Some(0x43), Some(50))]);
+        assert!(rig.pending_wakeups().iter().all(|(_, m, _)| *m != "_i2c_poll"), "no host timers");
+        let armed = rig.board.bytes_received();
+        rig.run(1000);
+        assert_eq!(rig.board.bytes_received(), armed, "the host sends nothing per read");
+        assert_eq!(rig.board.i2c_reads(0x68), 50 + 20, "accel every 20 ms, gyro every 50 ms");
+        assert_eq!(rig.board.analog_reports(0), 1000 / 19, "the analog rate is untouched");
+        assert_eq!(rig.last_value("accel"), Some(&bytes(&[1, 2, 3, 4, 5, 6])));
+        assert_eq!(rig.last_value("gyro"), Some(&bytes(&[7, 8, 9, 10, 11, 12])));
+        assert!(rig.board.violations().is_empty(), "{:?}", rig.board.violations());
+    }
+
+    #[test]
+    fn known_sensors_get_a_fast_bus_and_a_custom_device_keeps_it_standard() {
+        let mut rig = SimRig::connect(microflow_board());
+        rig.apply_flow(vec![mpu("accel", 0x3B, 20)], vec![]);
+        assert_eq!(rig.board.i2c_clock_khz(), 400);
+        rig.apply_flow(vec![mpu("accel", 0x3B, 20), device("mystery", 0x50, 0, true)], vec![]);
+        assert_eq!(rig.board.i2c_clock_khz(), 100, "one unknown device slows the bus");
+        // Stock firmware is never sent the clock.
+        let mut stock = SimRig::connect(SimBoard::new(BoardLayout::uno()));
+        stock.apply_flow(vec![mpu("accel", 0x3B, 20)], vec![]);
+        assert_eq!(stock.board.i2c_clock_khz(), 100);
+        assert!(stock.board.violations().is_empty(), "{:?}", stock.board.violations());
+    }
+
+    #[test]
+    fn a_stream_is_changed_in_place_and_stopped_by_its_register() {
+        let mut rig = SimRig::connect(microflow_board());
+        rig.apply_flow(vec![mpu("accel", 0x3B, 20), mpu("gyro", 0x43, 50)], vec![]);
+        rig.apply_flow(vec![mpu("accel", 0x3B, 10), mpu("gyro", 0x43, 50)], vec![]);
+        let queries: Vec<_> = rig.board.i2c_queries().iter().map(|q| (q.register, q.interval_ms)).collect();
+        assert_eq!(queries, vec![(Some(0x3B), Some(10)), (Some(0x43), Some(50))], "re-armed in place");
+        // Removing the accel stops exactly its stream, not the gyro's.
+        rig.apply_flow(vec![mpu("gyro", 0x43, 50)], vec![]);
+        let queries: Vec<_> = rig.board.i2c_queries().iter().map(|q| q.register).collect();
+        assert_eq!(queries, vec![Some(0x43)]);
+        rig.apply_flow(vec![], vec![]);
+        assert_eq!(rig.board.i2c_queries(), &[]);
+    }
+
+    #[test]
+    fn a_streamed_device_that_stays_away_is_probed_once_a_second_until_it_answers() {
+        use crate::runtime::i2c_throttle::NO_ACK_LIMIT;
+        let mut rig = SimRig::connect(microflow_board());
+        rig.board.i2c_device(0x40).set_nack(true);
+        rig.apply_flow(vec![device("sht", 0x40, 0, true)], vec![]);
+        rig.run(50 * u64::from(NO_ACK_LIMIT));
+        assert_eq!(rig.board.i2c_reads(0x40), usize::from(NO_ACK_LIMIT));
+        assert_eq!(rig.board.i2c_queries()[0].interval_ms, Some(1000), "the board probes it");
+        rig.run(3000);
+        assert_eq!(rig.board.i2c_reads(0x40), usize::from(NO_ACK_LIMIT) + 3);
+        assert_eq!(rig.diagnostics().len(), 1);
+        rig.board.i2c_device(0x40).set_nack(false).set_registers(0, &[3, 4]);
+        rig.run(1000);
+        assert_eq!(rig.board.i2c_queries()[0].interval_ms, Some(50), "back at its own interval");
+        assert_eq!(rig.last_value("sht"), Some(&bytes(&[3, 4])));
+    }
+
+    #[test]
+    fn more_registers_than_stream_slots_are_all_polled_by_the_host() {
+        use crate::runtime::I2C_STREAM_SLOTS;
+        let mut rig = SimRig::connect(microflow_board());
+        let many: Vec<_> =
+            (0..=I2C_STREAM_SLOTS as u8).map(|i| device(&format!("d{i}"), 0x50 + i, 0, true)).collect();
+        rig.apply_flow(many.clone(), vec![]);
+        assert!(rig.board.i2c_queries().is_empty(), "nothing streams");
+        rig.advance(50);
+        assert_eq!(rig.board.i2c_reads(0x50), 1, "polled by the host");
+        // Back under the limit: all streams, no timers.
+        rig.apply_flow(many[..2].to_vec(), vec![]);
+        assert_eq!(rig.board.i2c_queries().len(), 2);
+        assert!(rig.pending_wakeups().iter().all(|(_, m, _)| *m != "_i2c_poll"));
+    }
+
+    /// A board that resets mid-session forgets its streams; the re-applied
+    /// flow arms them again.
+    #[test]
+    fn a_reset_board_gets_its_streams_back() {
+        let mut rig = SimRig::connect(microflow_board());
+        rig.board.i2c_device(0x68).set_registers(0x3B, &[1, 2, 3, 4, 5, 6]);
+        rig.apply_flow(vec![mpu("accel", 0x3B, 20)], vec![]);
+        rig.board.reset();
+        assert_eq!(rig.board.i2c_queries(), &[]);
+        rig.deliver();
+        assert_eq!(rig.board.i2c_queries().len(), 1, "re-armed after the re-announcement");
+        let before = rig.board.i2c_reads(0x68);
+        rig.run(100);
+        assert_eq!(rig.board.i2c_reads(0x68) - before, 5);
     }
 
     #[test]

@@ -32,7 +32,8 @@
 use super::port_monitor::{PortMonitor, SerialPortInfo};
 use super::types::BoardState;
 use crate::flasher::{BoardConfig, BoardType};
-use microflow_core::flasher::UsbMatch;
+use microflow_core::flasher::firmware::outdated_bundled_firmware;
+use microflow_core::flasher::{FlashPhase, FlashProgress, UsbMatch};
 use microflow_core::bringup::{Action, BringUp, Event, Phase};
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
@@ -80,7 +81,8 @@ pub trait LinkIo {
     /// rebooting.
     fn probe(&mut self, port: &str, after_flash: bool, session: SessionId) -> Option<BoardState>;
     /// Flash `StandardFirmata` for `board` onto `port`; `Err` carries the
-    /// driver's error text verbatim.
+    /// driver's error text verbatim. Publishes `Flashing` with the flash's
+    /// progress itself as the flash runs: the link is blocked inside it.
     fn flash(&mut self, port: &str, board: BoardType) -> Result<(), String>;
     /// Tear down the live connection (the runtime drops its port).
     fn close(&mut self);
@@ -145,6 +147,8 @@ pub struct BoardLink<Io: LinkIo> {
     /// The open "flash as <board>?" offer, as published. While it is open no
     /// other attempt starts, and leaving it is always published.
     offer: Option<OfferId>,
+    /// The outdated firmware the open offer would update, if it is an update.
+    offer_outdated: Option<String>,
 }
 
 impl<Io: LinkIo> BoardLink<Io> {
@@ -161,6 +165,7 @@ impl<Io: LinkIo> BoardLink<Io> {
             retry: None,
             quiet: false,
             offer: None,
+            offer_outdated: None,
         }
     }
 
@@ -295,6 +300,7 @@ impl<Io: LinkIo> BoardLink<Io> {
                 board: board.as_str().to_string(),
                 vid: id.vid,
                 pid: id.pid,
+                outdated: self.offer_outdated.clone(),
             });
         }
     }
@@ -424,9 +430,10 @@ impl<Io: LinkIo> BoardLink<Io> {
                 self.next_session += 1;
                 let session = self.next_session;
                 if let Some(state) = self.io.probe(&port_name, after_flash, session) {
+                    let outdated = outdated_firmware(&state);
                     self.session = Some(session);
                     self.last_connected = Some(state);
-                    self.drive(Event::ProbeOk);
+                    self.drive(outdated.map_or(Event::ProbeOk, |firmware| Event::ProbeOutdated { firmware }));
                 } else {
                     self.drive(Event::ProbeFailed);
                 }
@@ -453,7 +460,7 @@ impl<Io: LinkIo> BoardLink<Io> {
                     self.retry = Some(Retry { port, attempt: 0, due: self.io.now() });
                 }
             }
-            // The desktop flasher reports no incremental progress today.
+            // `LinkIo::flash` publishes its progress itself, while it runs.
             Action::NotifyFlashProgress { .. } => {}
             Action::Notify { phase } => self.publish(&phase),
         }
@@ -477,6 +484,7 @@ impl<Io: LinkIo> BoardLink<Io> {
             self.offer.is_some() && !matches!(phase, Phase::ConfirmFlash { .. });
         if leaving_offer {
             self.offer = None;
+            self.offer_outdated = None;
         }
         if self.quiet && *phase != Phase::Connected && !leaving_offer {
             return;
@@ -484,13 +492,17 @@ impl<Io: LinkIo> BoardLink<Io> {
         let state = match phase {
             Phase::Connecting => BoardState::Connecting {},
             Phase::Flashing { board } => {
-                BoardState::Flashing { port: self.attempt_port_name(), board: board.clone() }
+                BoardState::Flashing {
+                    port: self.attempt_port_name(),
+                    board: board.clone(),
+                    progress: FlashProgress { phase: FlashPhase::Syncing, percent: 0 },
+                }
             }
             Phase::Connected => self.last_connected.clone().unwrap_or_else(|| BoardState::Error {
                 error: Some("probe succeeded but produced no board state".to_string()),
             }),
             Phase::Disconnected => BoardState::Disconnected {},
-            Phase::ConfirmFlash { board } => {
+            Phase::ConfirmFlash { board, outdated } => {
                 let port = self.attempt_port_name();
                 let (vid, pid) = self
                     .board
@@ -499,12 +511,20 @@ impl<Io: LinkIo> BoardLink<Io> {
                     .and_then(|known| known.info.usb_ids())
                     .unwrap_or_default();
                 self.offer = Some(OfferId { port: port.clone(), vid, pid });
-                BoardState::ConfirmFlash { port, board: board.clone(), vid, pid }
+                self.offer_outdated.clone_from(outdated);
+                BoardState::ConfirmFlash { port, board: board.clone(), vid, pid, outdated: outdated.clone() }
             }
             Phase::Error { detail } => BoardState::Error { error: Some(detail.clone()) },
         };
         self.io.board_state(&state);
     }
+}
+
+/// `name version` of a connected board that runs an older build of the bundled
+/// firmware: the update the bring-up offers.
+fn outdated_firmware(state: &BoardState) -> Option<String> {
+    let BoardState::Connected { firmware_name, firmware_version, .. } = state else { return None };
+    outdated_bundled_firmware(firmware_name, firmware_version)
 }
 
 /// Only USB ports that are not system ports (Bluetooth, debug consoles, …) are
@@ -539,6 +559,9 @@ mod tests {
         probe_cost: Duration,
         /// Ports whose probe finds Firmata.
         firmata: HashSet<String>,
+        /// Ports whose Firmata is an older build of the bundled firmware,
+        /// until a flash replaces it.
+        outdated: HashSet<String>,
         /// Remaining probe failures per port before it answers.
         fail_next: HashMap<String, u32>,
         /// Every probe (port, start time), in order — on real hardware each is
@@ -563,7 +586,8 @@ mod tests {
                 *n -= 1;
                 return None;
             }
-            self.firmata.contains(port).then(|| connected(port))
+            let version = if self.outdated.contains(port) { "2.5".to_string() } else { bundled_version() };
+            self.firmata.contains(port).then(|| connected_with(port, &version))
         }
         fn flash(&mut self, port: &str, _board: BoardType) -> Result<(), String> {
             self.flashes.push(port.to_string());
@@ -571,6 +595,7 @@ mod tests {
                 return Err("no bootloader".to_string());
             }
             self.firmata.insert(port.to_string());
+            self.outdated.remove(port);
             Ok(())
         }
         fn close(&mut self) {
@@ -598,11 +623,16 @@ mod tests {
     /// A Prolific PL2303 adapter (e.g. a GPS): USB, but no recognised board.
     const GPS: &str = "/dev/cu.usbserial-gps";
 
-    fn connected(port: &str) -> BoardState {
+    fn bundled_version() -> String {
+        let (major, minor) = microflow_core::flasher::firmware::BUNDLED_FIRMWARE_VERSION;
+        format!("{major}.{minor}")
+    }
+
+    fn connected_with(port: &str, version: &str) -> BoardState {
         BoardState::Connected {
             port: port.to_string(),
             firmware_name: "StandardFirmata.ino".to_string(),
-            firmware_version: "2.5".to_string(),
+            firmware_version: version.to_string(),
             pins: vec![],
         }
     }
@@ -631,6 +661,7 @@ mod tests {
             clock: Instant::now(),
             probe_cost: Duration::ZERO,
             firmata: ports.iter().map(|p| (*p).to_string()).collect(),
+            outdated: HashSet::new(),
             fail_next: HashMap::new(),
             probes: Vec::new(),
             flashes: Vec::new(),
@@ -1058,6 +1089,64 @@ mod tests {
         link.scan(vec![ch340(NANO)]);
         assert_eq!(link.board_port(), Some(NANO));
         assert!(!any_offer(&link));
+    }
+
+    /// `ports` answer Firmata, as an older build of the bundled firmware.
+    fn link_with_outdated_firmata(ports: &[&str]) -> BoardLink<FakeIo> {
+        let mut link = link_with_firmata(ports);
+        link.io_mut().outdated = ports.iter().map(|p| (*p).to_string()).collect();
+        link.io_mut().flash_ok = true;
+        link
+    }
+
+    #[test]
+    fn outdated_firmware_is_offered_an_update_then_flashed_once_confirmed() {
+        let mut link = link_with_outdated_firmata(&[NANO]);
+        present(&mut link, 0, vec![ch340(NANO)]);
+        assert!(matches!(
+            link.io().states.last(),
+            Some(BoardState::ConfirmFlash { port, board, outdated: Some(firmware), .. })
+                if port == NANO && board == "nano" && firmware == "StandardFirmata.ino 2.5"
+        ));
+        assert_eq!(link.io().closes, 1, "the connection is closed for the offer");
+        assert!(link.io().flashes.is_empty(), "never flashed unasked");
+        assert!(!link.is_connected());
+
+        link.answer_flash(FlashAnswer::Confirm(offer_id(NANO)));
+        assert_eq!(link.io().flashes, vec![NANO]);
+        assert_eq!(probes(&link), vec![NANO, NANO]);
+        assert_eq!(link.board_port(), Some(NANO));
+    }
+
+    #[test]
+    fn declining_the_update_connects_with_the_old_firmware() {
+        let mut link = link_with_outdated_firmata(&[NANO]);
+        present(&mut link, 0, vec![ch340(NANO)]);
+        link.answer_flash(FlashAnswer::Decline(offer_id(NANO)));
+        assert_eq!(link.board_port(), Some(NANO), "connected after one more probe");
+        assert_eq!(probes(&link), vec![NANO, NANO]);
+        assert!(link.io().flashes.is_empty(), "a no flashes nothing");
+        assert!(matches!(link.io().states.last(), Some(BoardState::Connected { .. })));
+    }
+
+    #[test]
+    fn an_official_board_with_outdated_firmware_is_asked_too() {
+        let mut link = link_with_outdated_firmata(&[UNO]);
+        link.scan(vec![uno(UNO)]);
+        assert!(link.io().flashes.is_empty(), "working firmware is never flashed unasked");
+        assert!(matches!(link.io().states.last(), Some(BoardState::ConfirmFlash { outdated: Some(_), .. })));
+    }
+
+    #[test]
+    fn a_reconnect_to_outdated_firmware_is_not_offered_again() {
+        let mut link = link_with_outdated_firmata(&[NANO]);
+        present(&mut link, 0, vec![ch340(NANO)]);
+        link.answer_flash(FlashAnswer::Decline(offer_id(NANO)));
+        let session = link.session.expect("connected");
+        link.session_ended(session);
+        present(&mut link, 0, vec![ch340(NANO)]);
+        assert_eq!(link.board_port(), Some(NANO));
+        assert_eq!(link.io().states.iter().filter(|s| offered_port(s).is_some()).count(), 1);
     }
 
     #[test]

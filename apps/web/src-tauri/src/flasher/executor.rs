@@ -20,7 +20,7 @@
 
 use super::serial::SerialHost;
 use super::FlashError;
-use microflow_core::flasher::{FlashDriver, FlashStep};
+use microflow_core::flasher::{FlashDriver, FlashProgress, FlashStep, ProgressReporter};
 use serialport::{ClearBuffer, SerialPort};
 use std::io::ErrorKind;
 use std::time::Duration;
@@ -49,16 +49,24 @@ const MAX_STEPS: u32 = 1_000_000;
 /// Run `driver` to its end against the board on `port_name`, opening the port
 /// at `baud` unless the driver's first step asks for another rate. The port is
 /// closed when this returns. Returns the baud the port was at when the driver
-/// finished: the one its bootloader answered at.
+/// finished: the one its bootloader answered at. `on_progress` is told where
+/// the flash is, throttled by core's `ProgressReporter`.
 pub(super) fn run(
     host: &dyn SerialHost,
     port_name: &str,
     baud: u32,
     driver: &mut dyn FlashDriver,
+    on_progress: &mut dyn FnMut(FlashProgress),
 ) -> Result<u32, FlashError> {
     let mut session = Session { host, port_name: port_name.to_string(), baud, port: None };
+    let mut reporter = ProgressReporter::new();
+    let started = host.now();
     let mut step = driver.start();
     for _ in 0..MAX_STEPS {
+        let now_ms = host.now().saturating_duration_since(started).as_secs_f64() * 1000.0;
+        if let Some(report) = reporter.observe(&step, now_ms) {
+            on_progress(report);
+        }
         let input = match step {
             FlashStep::Done => return Ok(session.baud),
             FlashStep::Error { error } => return Err(error),

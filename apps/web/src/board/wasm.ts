@@ -18,12 +18,14 @@ import init, {
   guessBoardFromUsb as wasmGuessBoardFromUsb,
   standardFirmataHex as wasmStandardFirmataHex,
   flashBaud as wasmFlashBaud,
+  flashBaudIsAGuess as wasmFlashBaudIsAGuess,
 } from "./generated/microflow_firmata_wasm.js";
 // `?url` asks Vite to emit the wasm as a hashed asset and hand us its URL, so it
 // loads correctly in dev and after a production build with no extra Vite plugin.
 import wasmUrl from "./generated/microflow_firmata_wasm_bg.wasm?url";
 import type { BringUpAction } from "@/lib/bindings/BringUpAction";
 import type { BringUpEvent } from "@/lib/bindings/BringUpEvent";
+import type { FlashProgress } from "@/lib/bindings/FlashProgress";
 import type { FlashStep } from "@/lib/bindings/FlashStep";
 import type { PinInfo } from "@/lib/bindings/PinInfo";
 import { coreHandshake, type Handshake } from "./probe-handshake";
@@ -54,13 +56,23 @@ export function handleBringUp(machine: BringUpMachine, event: BringUpEvent): Bri
   return JSON.parse(machine.handle(JSON.stringify(event))) as BringUpAction[];
 }
 
-/** Create a flashing session for a board id + raw flash image. */
+/** Create a flashing session for a board id + raw flash image. `firstBaud`:
+ *  the baud this device's bootloader last answered at, tried first where the
+ *  board's bootloader baud is a guess. */
 export async function createFlashSession(
   boardId: string,
   flash: Uint8Array,
+  firstBaud?: number,
 ): Promise<FlashSession> {
   await ensureFirmataReady();
-  return new FlashSession(boardId, flash);
+  return new FlashSession(boardId, flash, firstBaud);
+}
+
+/** Whether a board's bootloader baud is a guess, and so worth remembering per
+ *  device (a clone Nano: old 57600 or new 115200 bootloader). */
+export async function flashBaudIsAGuess(boardId: string): Promise<boolean> {
+  await ensureFirmataReady();
+  return wasmFlashBaudIsAGuess(boardId);
 }
 
 /** The embedded StandardFirmata hex for a board id, or undefined. */
@@ -87,6 +99,15 @@ export function flashStart(session: FlashSession): FlashStep {
 export function flashAdvance(session: FlashSession, input: Uint8Array): FlashStep {
   return JSON.parse(session.advance(input)) as FlashStep;
 }
+
+/** The progress to show for the step a session last returned, at `nowMs`; core
+ *  throttles it to ten reports a second. */
+export function flashProgress(session: FlashSession, nowMs: number): FlashProgress | undefined {
+  const json = session.progress(nowMs);
+  return json === undefined ? undefined : (JSON.parse(json) as FlashProgress);
+}
+
+export type { FlashProgress };
 
 /** Lazily instantiate the wasm module exactly once; concurrent callers share it. */
 export const ensureFirmataReady = lazyWasmInit(init, wasmUrl);

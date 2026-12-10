@@ -7,6 +7,9 @@ use ts_rs::TS;
 /// browser's `FirmataSession.pinsJson` and the runtime's seed.
 pub use microflow_core::firmata::PinInfo;
 
+/// Where a running flash is: re-sent with `Flashing` as the flash goes.
+pub use microflow_core::flasher::FlashProgress;
+
 /// Board state for frontend events
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -21,13 +24,23 @@ pub enum BoardState {
     },
     #[serde(rename = "connecting")]
     Connecting {},
+    /// A flash is running; published again as it goes (at most ten times a
+    /// second), with where it is.
     #[serde(rename = "flashing")]
-    Flashing { port: String, board: String },
+    Flashing { port: String, board: String, progress: FlashProgress },
     /// No Firmata answered, and `board` is only guessed from a generic
-    /// USB-serial chip: the UI asks before flashing (`confirm_board_flash` /
-    /// `decline_board_flash`).
+    /// USB-serial chip — or, with `outdated`, the board runs that older build
+    /// of the bundled firmware: the UI asks before flashing
+    /// (`confirm_board_flash` / `decline_board_flash`).
     #[serde(rename = "confirmFlash")]
-    ConfirmFlash { port: String, board: String, vid: u16, pid: u16 },
+    ConfirmFlash {
+        port: String,
+        board: String,
+        vid: u16,
+        pid: u16,
+        #[ts(optional = nullable)]
+        outdated: Option<String>,
+    },
     #[serde(rename = "disconnected")]
     Disconnected {},
     #[serde(rename = "error")]

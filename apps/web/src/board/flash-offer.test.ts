@@ -75,7 +75,18 @@ describe("flash offer", () => {
     ]);
   });
 
-  test("is shown once per offer, replaced by a different offer, withdrawn when the state moves on", () => {
+  test("an offer to update outdated firmware says so", () => {
+        const store = fakeStore({ state: "connecting" });
+        const { toaster, shown } = fakeToaster();
+        watchFlashOffer(store, toaster, { confirm: () => {}, decline: () => {} });
+        store.set({ ...offer, outdated: "StandardFirmata.ino 2.5" });
+        const [, message, actions] = shown[0];
+        expect(message).toContain("StandardFirmata.ino 2.5");
+        expect(message).not.toContain("No Firmata answered");
+        expect(actions.confirm.label).toBe("Update nano on /dev/cu.wchusbserial1410");
+      });
+    
+      test("is shown once per offer, replaced by a different offer, withdrawn when the state moves on", () => {
     const store = fakeStore(offer);
     const { toaster, shown, dismissed } = fakeToaster();
     const stop = watchFlashOffer(store, toaster, { confirm() {}, decline() {} });

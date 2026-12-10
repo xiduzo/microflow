@@ -36,6 +36,17 @@
 //!   the last thing the probe asks for; when it is in, the board has also
 //!   answered every query written before it, so nothing of the handshake is
 //!   still in flight when the port is handed to the runtime.
+//! - **Then the fast baud, where it is free.** A board on Microflow's firmware
+//!   that can switch its baud ([`MicroflowFeatures::BAUD`]) is asked to go to
+//!   [`FAST_BAUD`], on a host that switches in place. The board answers at the
+//!   old baud and switches; the host follows and confirms at the new baud. A
+//!   switch nobody confirms is undone by the board after
+//!   [`BOARD_BAUD_REVERT_MS`], and by the host after
+//!   [`BAUD_CONFIRM_TIMEOUT_MS`]: the board connects at the old baud. A host
+//!   that reopens to switch (Web Serial) would reset the board: it stays at
+//!   the first baud.
+//!
+//! [`MicroflowFeatures::BAUD`]: super::MicroflowFeatures::BAUD
 //!
 //! The numbers are sized from a Nano clone (CH340, `StandardFirmata` 2.5),
 //! measured by `apps/web/src-tauri/src/hardware/hardware_smoke.rs`; see
@@ -47,6 +58,27 @@ use ts_rs::TS;
 /// Baud rates to try, in order. `StandardFirmata`'s own default is 57600, so it
 /// comes first; 115200 is what most third-party sketches ship with.
 pub const BAUD_RATES: [u32; 2] = [57_600, 115_200];
+
+/// The baud a board on Microflow's firmware is switched to after the
+/// handshake, on a host that switches in place. Exact on a 16 MHz AVR (UBRR
+/// 7, U2X), where 57600 and 115200 are 2.1 % off, and spoken by the CH340,
+/// FTDI and 16U2 bridges (it is the baud Marlin printers run at). 4.3 times
+/// the bytes of 57600. See `docs/proposals/firmata-i2c-speed.md`.
+pub const FAST_BAUD: u32 = 250_000;
+
+/// How long the board is given to answer the baud request (at the old baud).
+pub const BAUD_ACK_TIMEOUT_MS: u32 = 300;
+
+/// How long the board is given to answer the confirmation at the new baud
+/// before the host goes back.
+pub const BAUD_CONFIRM_TIMEOUT_MS: u32 = 400;
+
+/// How often the confirmation is re-sent at the new baud.
+pub const BAUD_CONFIRM_REQUERY_MS: u32 = 100;
+
+/// How long a board on Microflow's firmware keeps a baud switch nobody
+/// confirmed (`BAUD_CONFIRM_MS` in the sketch).
+pub const BOARD_BAUD_REVERT_MS: u32 = 1000;
 
 /// The baud the host opens the port at.
 pub const FIRST_BAUD: u32 = BAUD_RATES[0];
@@ -119,6 +151,10 @@ pub struct Observed {
     /// The analog-mapping response — the last answer the probe asks for — has
     /// been decoded.
     pub analog_mapping: bool,
+    /// The board advertises the baud switch ([`observe_codec`]).
+    pub baud_switch: bool,
+    /// The board's last answer to a baud request ([`observe_codec`]).
+    pub baud_ack: Option<u32>,
 }
 
 /// What the host does next. After every action but the two outcomes it calls
@@ -137,6 +173,13 @@ pub enum Action {
     QueryFirmware,
     /// Write the capability query, then the analog-mapping query.
     QueryCapabilities,
+    /// Write a baud request for `baud` (`FirmataClient::encode_baud_request`).
+    RequestBaud { baud: u32 },
+    /// Switch the open port to `baud` in place and keep what was decoded:
+    /// drop only the bytes still pending (`FirmataClient::discard_pending`)
+    /// and the last baud answer (`baud_ack`). Only a host that switches in
+    /// place gets it.
+    SwitchBaud { baud: u32 },
     /// Nothing to do yet: read for `delay_ms`, feeding the codec.
     Poll { delay_ms: u32 },
     /// Firmata answered at `baud`: keep the port.
@@ -156,19 +199,43 @@ enum Phase {
     Firmware { baud: usize, booting: bool, deadline_ms: f64, next_query_ms: f64 },
     /// The firmware answered; waiting for the pin table.
     Capabilities { baud: usize, deadline_ms: f64 },
+    /// The baud request is out at `BAUD_RATES[baud]`; waiting for its answer.
+    BaudAck { baud: usize, deadline_ms: f64 },
+    /// Switched to [`FAST_BAUD`] at `switched_ms`; confirming.
+    BaudConfirm { baud: usize, switched_ms: f64, next_query_ms: f64 },
+    /// The confirmation went unanswered; back at `BAUD_RATES[baud]`, waiting
+    /// until the board has gone back too.
+    BaudRevert { baud: usize, until_ms: f64 },
 }
 
 /// One probe of one open port. See the module docs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
     switch: BaudSwitch,
+    fast_baud: bool,
     phase: Phase,
 }
 
 impl Probe {
     #[must_use]
     pub fn new(switch: BaudSwitch) -> Self {
-        Self { switch, phase: Phase::Start { baud: 0 } }
+        Self { switch, fast_baud: false, phase: Phase::Start { baud: 0 } }
+    }
+
+    /// Switch a board that can to [`FAST_BAUD`] after the handshake (see the
+    /// module docs). Off by default: a board that resets mid-session comes
+    /// back at the first baud, which a host left at the fast one cannot hear
+    /// (`docs/proposals/firmata-i2c-speed.md`, "Open before default-on").
+    #[must_use]
+    pub fn switching_to_fast_baud(self) -> Self {
+        self.switching_to_fast_baud_if(true)
+    }
+
+    /// [`switching_to_fast_baud`](Self::switching_to_fast_baud) when `enabled`.
+    #[must_use]
+    pub fn switching_to_fast_baud_if(mut self, enabled: bool) -> Self {
+        self.fast_baud = enabled;
+        self
     }
 
     /// One step. `now_ms` is any monotonic clock; `observed` is what the
@@ -228,7 +295,52 @@ impl Probe {
                 Action::Poll { delay_ms: POLL_MS }
             }
             Phase::Capabilities { baud, deadline_ms } => {
-                if observed.analog_mapping || now_ms >= deadline_ms {
+                if !(observed.analog_mapping || now_ms >= deadline_ms) {
+                    return Action::Poll { delay_ms: POLL_MS };
+                }
+                if self.fast_baud
+                    && self.switch == BaudSwitch::InPlace
+                    && observed.baud_switch
+                    && BAUD_RATES[baud] != FAST_BAUD
+                {
+                    self.phase = Phase::BaudAck { baud, deadline_ms: now_ms + f64::from(BAUD_ACK_TIMEOUT_MS) };
+                    return Action::RequestBaud { baud: FAST_BAUD };
+                }
+                Action::Connected { baud: BAUD_RATES[baud] }
+            }
+            Phase::BaudAck { baud, deadline_ms } => match observed.baud_ack {
+                Some(FAST_BAUD) => {
+                    self.phase = Phase::BaudConfirm { baud, switched_ms: now_ms, next_query_ms: f64::NEG_INFINITY };
+                    Action::SwitchBaud { baud: FAST_BAUD }
+                }
+                // The board stays (native USB answers 0), or never answered:
+                // it did not switch.
+                Some(_) => Action::Connected { baud: BAUD_RATES[baud] },
+                None if now_ms >= deadline_ms => Action::Connected { baud: BAUD_RATES[baud] },
+                None => Action::Poll { delay_ms: POLL_MS },
+            },
+            Phase::BaudConfirm { baud, switched_ms, next_query_ms } => {
+                if observed.baud_ack == Some(FAST_BAUD) {
+                    return Action::Connected { baud: FAST_BAUD };
+                }
+                if now_ms >= switched_ms + f64::from(BAUD_CONFIRM_TIMEOUT_MS) {
+                    // The board goes back on its own a second after it switched.
+                    let until_ms = switched_ms + f64::from(BOARD_BAUD_REVERT_MS) + f64::from(ANSWER_REQUERY_MS);
+                    self.phase = Phase::BaudRevert { baud, until_ms };
+                    return Action::SwitchBaud { baud: BAUD_RATES[baud] };
+                }
+                if now_ms >= next_query_ms {
+                    self.phase = Phase::BaudConfirm {
+                        baud,
+                        switched_ms,
+                        next_query_ms: now_ms + f64::from(BAUD_CONFIRM_REQUERY_MS),
+                    };
+                    return Action::RequestBaud { baud: FAST_BAUD };
+                }
+                Action::Poll { delay_ms: POLL_MS }
+            }
+            Phase::BaudRevert { baud, until_ms } => {
+                if now_ms >= until_ms {
                     Action::Connected { baud: BAUD_RATES[baud] }
                 } else {
                     Action::Poll { delay_ms: POLL_MS }
@@ -236,6 +348,15 @@ impl Probe {
             }
         }
     }
+}
+
+/// What the detection codec itself says, beyond the messages
+/// [`observe`] folds: whether the board can switch its baud, and its last
+/// answer to a baud request. A host that switches in place calls this after
+/// every feed.
+pub fn observe_codec(observed: &mut Observed, codec: &super::FirmataClient) {
+    observed.baud_switch = codec.microflow_features().baud();
+    observed.baud_ack = codec.baud_ack;
 }
 
 /// What a detection codec's decode of one chunk adds to an [`Observed`].
@@ -265,7 +386,7 @@ mod tests {
         board: &mut ScriptedBoard,
         switch: BaudSwitch,
     ) -> (Action, f64, FirmataClient, Vec<(f64, Action)>) {
-        let mut probe = Probe::new(switch);
+        let mut probe = Probe::new(switch).switching_to_fast_baud();
         let mut client = FirmataClient::new();
         let mut observed = Observed::default();
         let mut now = 0.0;
@@ -294,9 +415,17 @@ mod tests {
                     board.write(now, &client.encode_query_capabilities());
                     board.write(now, &client.encode_query_analog_mapping());
                 }
+                Action::RequestBaud { baud } => board.write(now, &client.encode_baud_request(baud)),
+                Action::SwitchBaud { baud } => {
+                    board.set_baud(baud);
+                    client.discard_pending();
+                    client.baud_ack = None;
+                    observe_codec(&mut observed, &client);
+                }
                 Action::Poll { delay_ms } => {
                     now += f64::from(delay_ms);
                     observe(&mut observed, &client.feed(&board.read(now)));
+                    observe_codec(&mut observed, &client);
                 }
                 Action::Connected { .. } | Action::NoFirmata => return (action, now, client, log),
             }
@@ -402,6 +531,101 @@ mod tests {
         assert!((budget..budget + 50.0).contains(&at), "failed at {at} ms");
     }
 
+    /// Microflow's firmware with every feature.
+    fn microflow_nano() -> ScriptedBoard {
+        ScriptedBoard::nano(57_600).microflow(0x07)
+    }
+
+    #[test]
+    fn microflow_firmware_is_switched_to_the_fast_baud_after_the_handshake() {
+        let mut board = microflow_nano();
+        let (outcome, at, client, log) = run(&mut board);
+        assert_eq!(outcome, Action::Connected { baud: FAST_BAUD });
+        assert_eq!(board.sketch_baud(), Some(FAST_BAUD));
+        assert_eq!((client.firmware_name.as_str(), client.firmware_version.as_str()), ("StandardFirmata.ino", "2.6"));
+        assert_eq!(client.profile.len(), 22, "the pin table survives the switch");
+        assert_eq!(board.resets(), 1);
+        let requests = log.iter().filter(|(_, a)| matches!(a, Action::RequestBaud { .. })).count();
+        assert_eq!(requests, 2, "the request, and its confirmation at the new baud: {log:?}");
+        // The switch costs two short round trips, not a boot.
+        let floor = f64::from(RESET_PULSE_MS) + fixtures::NANO_BOOT_MS + fixtures::NANO_CAPABILITY_MS;
+        assert!(at <= floor + 100.0, "connected at {at} ms, floor {floor} ms: {log:?}");
+        // Long after: the board kept the baud, as confirmed.
+        board.write(at + 5000.0, &client.encode_query_firmware());
+        let mut late = FirmataClient::new();
+        assert!(!late.feed(&board.read(at + 6000.0)).is_empty(), "still answering at {FAST_BAUD}");
+    }
+
+    #[test]
+    fn a_probe_switches_the_baud_only_when_asked_to() {
+        let mut probe = Probe::new(BaudSwitch::InPlace);
+        let done = Observed { firmware: true, analog_mapping: true, baud_switch: true, baud_ack: None };
+        let mut now = 0.0;
+        let outcome = loop {
+            let action = probe.advance(now, done);
+            if !matches!(action, Action::Poll { .. } | Action::Reset { .. } | Action::QueryFirmware | Action::QueryCapabilities) {
+                break action;
+            }
+            now += 10.0;
+        };
+        assert_eq!(outcome, Action::Connected { baud: FIRST_BAUD });
+    }
+
+    #[test]
+    fn a_switch_the_line_cannot_carry_goes_back_on_both_ends() {
+        let mut board = microflow_nano().bridge_without_fast_baud();
+        let (outcome, at, client, log) = run(&mut board);
+        assert_eq!(outcome, Action::Connected { baud: FIRST_BAUD }, "{log:?}");
+        assert_eq!(board.sketch_baud(), Some(FIRST_BAUD), "the board went back on its own");
+        assert_eq!(board.resets(), 1, "no second boot");
+        let switches: Vec<u32> = log
+            .iter()
+            .filter_map(|(_, a)| if let Action::SwitchBaud { baud } = a { Some(*baud) } else { None })
+            .collect();
+        assert_eq!(switches, vec![FAST_BAUD, FIRST_BAUD]);
+        // The host waits until the board has gone back, and the board answers.
+        board.write(at, &client.encode_query_firmware());
+        let mut check = FirmataClient::new();
+        check.feed(&board.read(at + 100.0));
+        assert_eq!(check.firmware_version, "2.6");
+        let floor = f64::from(RESET_PULSE_MS) + fixtures::NANO_BOOT_MS;
+        assert!(at < floor + 1600.0, "a failed switch costs about a second: {at} ms");
+    }
+
+    #[test]
+    fn firmware_without_the_baud_switch_connects_where_it_answered() {
+        // Native USB (Leonardo, Micro): the feature is not advertised.
+        let mut board = ScriptedBoard::nano(57_600).microflow(0x03);
+        let (outcome, _, _, log) = run(&mut board);
+        assert_eq!(outcome, Action::Connected { baud: FIRST_BAUD });
+        assert!(!log.iter().any(|(_, a)| matches!(a, Action::RequestBaud { .. })), "{log:?}");
+        // Stock firmware is never asked.
+        let mut stock = ScriptedBoard::nano(57_600);
+        let (_, _, _, log) = run(&mut stock);
+        assert!(!log.iter().any(|(_, a)| matches!(a, Action::RequestBaud { .. })), "{log:?}");
+    }
+
+    #[test]
+    fn a_host_that_reopens_never_switches_the_baud() {
+        // Web Serial: reopening at the fast baud would reset the board.
+        let mut board = microflow_nano();
+        let (outcome, _, _, log) = run_switching(&mut board, BaudSwitch::Reopen);
+        assert_eq!(outcome, Action::Connected { baud: FIRST_BAUD });
+        assert!(!log.iter().any(|(_, a)| matches!(a, Action::RequestBaud { .. } | Action::SwitchBaud { .. })));
+    }
+
+    #[test]
+    fn microflow_firmware_announces_without_the_version_blink() {
+        // The scripted board boots in the recorded 3.6 s; the real 2.6 image
+        // answers ~2.1 s sooner (`docs/BOARD_CONNECT_TIMINGS.md`). What the
+        // probe owes it is not to wait for a blink: it listens.
+        let blinkless = fixtures::NANO_BOOT_MS - fixtures::NANO_BLINK_MS;
+        let mut board = microflow_nano().booting_in(blinkless);
+        let (outcome, at, _, _) = run(&mut board);
+        assert_eq!(outcome, Action::Connected { baud: FAST_BAUD });
+        assert!(at < blinkless + 200.0, "connected at {at} ms after a {blinkless} ms boot");
+    }
+
     #[test]
     fn the_actions_cross_to_the_browser_as_tagged_camel_case() {
         let json = |action: Action| serde_json::to_string(&action).unwrap();
@@ -410,6 +634,8 @@ mod tests {
         assert_eq!(json(Action::QueryCapabilities), r#"{"type":"queryCapabilities"}"#);
         assert_eq!(json(Action::Connected { baud: 57_600 }), r#"{"type":"connected","baud":57600}"#);
         assert_eq!(json(Action::NoFirmata), r#"{"type":"noFirmata"}"#);
+        assert_eq!(json(Action::RequestBaud { baud: 250_000 }), r#"{"type":"requestBaud","baud":250000}"#);
+        assert_eq!(json(Action::SwitchBaud { baud: 250_000 }), r#"{"type":"switchBaud","baud":250000}"#);
     }
 
     #[test]

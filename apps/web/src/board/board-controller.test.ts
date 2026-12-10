@@ -18,7 +18,7 @@ function fakePort(label = "usb1") {
 function fakeConnection(port: unknown) {
   return {
     port,
-    session: {},
+    session: { outdatedFirmware: () => undefined },
     pinSeed: "[]",
     phase: "ready",
     write: async () => {},
@@ -31,8 +31,8 @@ function fakeReactor(): ReactorHandle & { disposed: boolean; flows: unknown[] } 
   const reactor = {
     disposed: false,
     flows: [] as unknown[],
-    applyFlow(flow: unknown) {
-      reactor.flows.push(flow);
+    applySync(sync: unknown) {
+      reactor.flows.push(sync);
       return { ok: true as const };
     },
     feedBytes() {},
@@ -286,7 +286,7 @@ describe("flow update results", () => {
 
     controller.start();
     await controller.settled();
-    h.reactors[0].applyFlow = () => ({ ok: false, error: "rejected" });
+    h.reactors[0].applySync = () => ({ ok: false, error: "rejected" });
     expect(controller.pushFlowUpdate(flow)).toEqual({ ok: false, error: "rejected" });
 
     h.faultEngine("The flow engine stopped: unreachable");
@@ -314,6 +314,42 @@ describe("flow updates", () => {
     await controller.connect();
     await controller.settled();
 
-    expect(h.reactors.at(-1)?.flows).toEqual([flow]);
+    expect(h.reactors.at(-1)?.flows).toEqual([{ kind: "snapshot", version: 1, flow }]);
+  });
+
+  test("a runtime that attaches later starts on the flow the deltas left, at their version", async () => {
+    const h = harness();
+    h.script((event) => {
+      if (event.type === "portReady") return [{ type: "probe", afterFlash: false } as BringUpAction];
+      if (event.type === "probeOk")
+        return [{ type: "notify", phase: { kind: "connected" } } as BringUpAction];
+      return [];
+    });
+    const controller = new BoardController(h.deps);
+    const node = (pin: number) => ({
+      id: "led",
+      type: "Led",
+      data: { instance: "Led", pin },
+      position: { x: 0, y: 0 },
+    });
+    controller.pushFlowSync({ kind: "snapshot", version: 3, flow: { nodes: [node(13)], edges: [] } });
+    const delta = (base: number, pin: number) => ({
+      kind: "delta" as const,
+      base,
+      version: base + 1,
+      nodes: [node(pin)],
+      removedNodes: [],
+      edges: [],
+      removedEdges: [],
+    });
+    expect(controller.pushFlowSync(delta(2, 12))).toMatchObject({ ok: false, resync: true });
+    expect(controller.pushFlowSync(delta(3, 12))).toEqual({ ok: true });
+
+    await controller.connect();
+    await controller.settled();
+
+    expect(h.reactors.at(-1)?.flows).toEqual([
+      { kind: "snapshot", version: 4, flow: { nodes: [node(12)], edges: [] } },
+    ]);
   });
 });

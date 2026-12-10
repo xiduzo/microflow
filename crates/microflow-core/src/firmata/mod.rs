@@ -63,6 +63,11 @@ pub const REPORT_FIRMWARE: u8 = 0x79;
 /// stays at the firmware's 19 ms.
 pub const SAMPLING_INTERVAL: u8 = 0x7A;
 pub const PROTOCOL_VERSION: u8 = 0xF9;
+/// Microflow's `MICROFLOW_BAUD` sysex (a user-defined id): ask the board to
+/// switch its serial baud. It answers with the same frame carrying the baud it
+/// switches to (0: not applicable, a native-USB board). See
+/// [`FirmataClient::encode_baud_request`].
+pub const MICROFLOW_BAUD: u8 = 0x0C;
 pub const SYSEX_REALTIME: u8 = 0x7F;
 pub const START_SYSEX: u8 = 0xF0;
 pub const END_SYSEX: u8 = 0xF7;
@@ -129,6 +134,8 @@ pub enum Message {
     /// human-readable diagnostics (notably I2C failures like
     /// "I2C: Too few bytes received"). Decoded text lands in `strings`.
     StringData,
+    /// A `MICROFLOW_BAUD` answer; the baud lands in `baud_ack`.
+    BaudAck,
 }
 
 // --- The client -------------------------------------------------------------
@@ -149,6 +156,9 @@ pub struct FirmataClient {
     pub protocol_version: String,
     pub firmware_name: String,
     pub firmware_version: String,
+    /// The baud of the last `MICROFLOW_BAUD` answer (0: the board has none to
+    /// switch).
+    pub baud_ack: Option<u32>,
     /// Bytes received but not yet forming a complete message. Everything before
     /// `rx_pos` is already consumed and is dropped by `compact` once per `feed`.
     rx: Vec<u8>,
@@ -346,6 +356,76 @@ impl FirmataClient {
         let mut frame = self.encode_i2c_read_continuous(address, register, size);
         frame[3] = I2C_MODE_READ << 3;
         frame
+    }
+
+    /// Arm an I2C stream (Microflow firmware, [`MicroflowFeatures::STREAMS`]):
+    /// the board reads `size` bytes from `register` of `address` every
+    /// `interval_ms`, on its own clock, and sends each as `I2C_REPLY`. The
+    /// first read is one interval away. Arming the same address and register
+    /// again changes the stream in place. `interval_ms` is clamped to
+    /// 1..=16383 (two 7-bit bytes).
+    ///
+    /// Stock firmware must not get this frame: it reads `argc != 6` as "no
+    /// register" and would read the register number as the length.
+    #[must_use]
+    pub fn encode_i2c_stream(&self, address: i32, register: i32, size: i32, interval_ms: u32) -> Vec<u8> {
+        let interval = interval_ms.clamp(1, 0x3FFF);
+        let mut frame = self.encode_i2c_read_continuous(address, register, size);
+        frame.pop();
+        frame.extend([(interval & 0x7F) as u8, (interval >> 7) as u8 & SYSEX_REALTIME, END_SYSEX]);
+        frame
+    }
+
+    /// Stop the I2C stream of `register` of `address` (Microflow firmware):
+    /// `STOP_READING` with the register, which stops exactly that stream.
+    #[must_use]
+    pub fn encode_i2c_stop_stream(&self, address: i32, register: i32) -> Vec<u8> {
+        vec![
+            START_SYSEX,
+            I2C_REQUEST,
+            address as u8,
+            0b11 << 3,
+            register as u8 & SYSEX_REALTIME,
+            (register >> 7) as u8 & SYSEX_REALTIME,
+            END_SYSEX,
+        ]
+    }
+
+    /// `I2C_CONFIG` with the bus clock (Microflow firmware,
+    /// [`MicroflowFeatures::I2C_CLOCK`]): `[delay µs, clock kHz]`, each two
+    /// 7-bit bytes. The delay is applied as given, 0 included. Stock firmware
+    /// reads the delay and ignores the rest, except that it keeps its old
+    /// delay for a 0.
+    #[must_use]
+    pub fn encode_i2c_config_clock(&self, delay: i32, clock_khz: u16) -> Vec<u8> {
+        let mut frame = self.encode_i2c_config(delay);
+        frame.pop();
+        frame.extend([(clock_khz & 0x7F) as u8, (clock_khz >> 7) as u8 & SYSEX_REALTIME, END_SYSEX]);
+        frame
+    }
+
+    /// `MICROFLOW_BAUD` (Microflow firmware, [`MicroflowFeatures::BAUD`]):
+    /// switch to `baud`. The board answers at the old baud, switches, and
+    /// switches back after a second unless the same request arrives at the new
+    /// baud — which the host sends to confirm. 21 bits in three 7-bit bytes.
+    #[must_use]
+    pub fn encode_baud_request(&self, baud: u32) -> Vec<u8> {
+        vec![
+            START_SYSEX,
+            MICROFLOW_BAUD,
+            (baud & 0x7F) as u8,
+            ((baud >> 7) & 0x7F) as u8,
+            ((baud >> 14) & 0x7F) as u8,
+            END_SYSEX,
+        ]
+    }
+
+    /// Drop whatever is buffered waiting for a frame to complete: the bytes
+    /// read around a baud switch are noise. The decoded state stays.
+    pub fn discard_pending(&mut self) {
+        self.rx.clear();
+        self.rx_pos = 0;
+        self.sysex_scanned = 0;
     }
 
     /// Stop continuous I2C reading for `address` (mode bits `0b11`).
@@ -617,6 +697,11 @@ impl FirmataClient {
                 });
                 Step::Parsed(Message::I2cReply)
             }
+            MICROFLOW_BAUD => {
+                let [a, b, c] = data else { return Step::Skipped };
+                self.baud_ack = Some(u32::from(*a) | (u32::from(*b) << 7) | (u32::from(*c) << 14));
+                Step::Parsed(Message::BaudAck)
+            }
             STRING_DATA => {
                 // `Firmata.sendString` payload: ASCII chars as 7-bit (lsb, msb)
                 // pairs between the command byte and END_SYSEX. Recombine each
@@ -666,7 +751,7 @@ enum Step {
 
 mod features;
 mod safe_state;
-pub use features::{FirmwareFeature, PIN_MODE_PIXEL, PIN_MODE_STEPPER};
+pub use features::{FirmwareFeature, MicroflowFeatures, PIN_MODE_MICROFLOW_I2C, PIN_MODE_PIXEL, PIN_MODE_STEPPER};
 pub use safe_state::{encode_safe_state, SYSTEM_RESET};
 
 pub mod probe;

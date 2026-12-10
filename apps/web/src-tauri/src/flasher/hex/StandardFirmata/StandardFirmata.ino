@@ -31,6 +31,50 @@
   - xoxo, xiduzo
 */
 
+/*
+  Microflow's build of this sketch: the images under
+  crates/microflow-core/src/flasher/firmware/, rebuilt by scripts/build-firmata.sh
+  (Firmata library 2.5.9). Beyond StandardFirmata it has:
+
+  - No version blink on the LED at boot (Firmata.disableBlinkVersion()): a
+    reset answers about 2.1 s sooner.
+  - I2C streams: a continuous read (I2C_REQUEST mode 0b10) with an interval of
+    its own (argc 8: register, length, interval in ms), read on the board's
+    clock independently of samplingInterval; re-arming the same address and
+    register updates it; STOP_READING with a register (argc 4) stops exactly
+    that read. Up to I2C_MAX_QUERIES reads.
+  - The I2C bus clock in I2C_CONFIG (argc 4: delay in us, clock in kHz), and a
+    Wire timeout, so a device that holds SCL cannot hang the board.
+  - MICROFLOW_BAUD (sysex 0x0C): switch the serial baud of a running session.
+    The board acknowledges at the old baud, switches, and switches back unless
+    the host repeats the request at the new baud within BAUD_CONFIRM_MS. Boards
+    with native USB answer 0 (their baud is not a wire speed).
+
+  The board advertises these as pin mode MICROFLOW_I2C_FEATURES (0x76) on its
+  I2C pins in the capability response; the "resolution" is the bit set
+  MICROFLOW_FEATURE_BITS. The firmware version REPORT_FIRMWARE carries is
+  Microflow's: raise MICROFLOW_FIRMWARE_*_VERSION together with
+  microflow_core::flasher::firmware::BUNDLED_FIRMWARE_VERSION whenever the
+  images change, so the app offers boards on an older build the new one.
+*/
+#define MICROFLOW_FIRMWARE_MAJOR_VERSION 2
+#define MICROFLOW_FIRMWARE_MINOR_VERSION 6
+
+#define MICROFLOW_I2C_FEATURES      0x76
+#define MICROFLOW_FEATURE_STREAMS   0x01
+#define MICROFLOW_FEATURE_I2C_CLOCK 0x02
+#define MICROFLOW_FEATURE_BAUD      0x04
+#if defined(USBCON)
+#define MICROFLOW_FEATURE_BITS (MICROFLOW_FEATURE_STREAMS | MICROFLOW_FEATURE_I2C_CLOCK)
+#else
+#define MICROFLOW_FEATURE_BITS (MICROFLOW_FEATURE_STREAMS | MICROFLOW_FEATURE_I2C_CLOCK | MICROFLOW_FEATURE_BAUD)
+#endif
+#define MICROFLOW_BAUD              0x0C
+#define DEFAULT_BAUD                57600
+#define BAUD_CONFIRM_MS             1000
+// A bus held low by a device gives up after this long (and resets TWI).
+#define I2C_WIRE_TIMEOUT_US         25000
+
 #include <Servo.h>
 #include <Wire.h>
 #include <Firmata.h>
@@ -47,7 +91,7 @@
 #define I2C_END_TX_MASK             B01000000
 #define I2C_STOP_TX                 1
 #define I2C_RESTART_TX              0
-#define I2C_MAX_QUERIES             8
+#define I2C_MAX_QUERIES             12
 #define I2C_REGISTER_NOT_SPECIFIED  -1
 
 // the minimum interval for sampling analog input
@@ -83,6 +127,10 @@ struct i2c_device_info {
   int reg;
   byte bytes;
   byte stopTX;
+  // 0: read every samplingInterval (stock). Otherwise its own period (ms),
+  // next due at `due`.
+  unsigned int interval;
+  unsigned long due;
 };
 
 /* for i2c read continuous more */
@@ -93,6 +141,14 @@ boolean isI2CEnabled = false;
 signed char queryIndex = -1;
 // default delay time between i2c read request and Wire.requestFrom()
 unsigned int i2cReadDelayTime = 0;
+// I2C bus clock (kHz) applied whenever the bus is enabled.
+unsigned int i2cClockKhz = 100;
+
+/* serial baud */
+unsigned long currentBaud = DEFAULT_BAUD;
+unsigned long previousBaud = DEFAULT_BAUD;
+boolean baudPending = false;
+unsigned long baudSwitchedAt = 0;
 
 Servo servos[MAX_SERVOS];
 byte servoPinMap[TOTAL_PINS];
@@ -184,6 +240,10 @@ void enableI2CPins()
   isI2CEnabled = true;
 
   Wire.begin();
+  Wire.setClock(i2cClockKhz * 1000UL);
+#if defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(I2C_WIRE_TIMEOUT_US, true);
+#endif
 }
 
 /* disable the i2c pins so they can be used for other functions */
@@ -191,6 +251,74 @@ void disableI2CPins() {
   isI2CEnabled = false;
   // disable read continuous mode for all devices
   queryIndex = -1;
+  i2cClockKhz = 100;
+}
+
+/* the index of the continuous read of `address`/`theRegister` with an
+ * interval of its own, or -1 */
+signed char findStream(byte address, int theRegister)
+{
+  for (signed char i = 0; i <= queryIndex; i++) {
+    if (query[i].interval != 0 && query[i].addr == address && query[i].reg == theRegister) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void removeQuery(signed char index)
+{
+  if (index < 0 || index > queryIndex) return;
+  for (signed char i = index; i < queryIndex; i++) {
+    query[i] = query[i + 1];
+  }
+  queryIndex--;
+}
+
+void sendBaud(unsigned long baud)
+{
+  Firmata.write(START_SYSEX);
+  Firmata.write(MICROFLOW_BAUD);
+  Firmata.write((byte)(baud & 0x7F));
+  Firmata.write((byte)((baud >> 7) & 0x7F));
+  Firmata.write((byte)((baud >> 14) & 0x7F));
+  Firmata.write(END_SYSEX);
+}
+
+boolean isSupportedBaud(unsigned long baud)
+{
+  // Exact or within 2.1 % on a 16 MHz AVR (U2X), and spoken by the CH340,
+  // FTDI and 16U2 bridges.
+  return baud == 57600 || baud == 115200 || baud == 250000 || baud == 500000 || baud == 1000000;
+}
+
+void baudCallback(byte argc, byte *argv)
+{
+  if (argc < 3) return;
+  unsigned long wanted = (unsigned long)argv[0] | ((unsigned long)argv[1] << 7) | ((unsigned long)argv[2] << 14);
+#if defined(USBCON)
+  // Native USB: the baud is not a wire speed.
+  sendBaud(0);
+#else
+  if (wanted == currentBaud) {
+    // The host confirms the switch at the new baud (or asks for the baud it
+    // already has): keep it.
+    baudPending = false;
+    sendBaud(currentBaud);
+    return;
+  }
+  if (!isSupportedBaud(wanted)) {
+    sendBaud(currentBaud);
+    return;
+  }
+  sendBaud(wanted);
+  Serial.flush();  // the acknowledgement leaves at the old baud
+  previousBaud = currentBaud;
+  currentBaud = wanted;
+  Serial.begin(currentBaud);
+  baudPending = true;
+  baudSwitchedAt = millis();
+#endif
 }
 
 void readAndReportData(byte address, int theRegister, byte numBytes, byte stopTX) {
@@ -541,6 +669,32 @@ void sysexCallback(byte command, byte argc, byte *argv)
           readAndReportData(slaveAddress, (int)slaveRegister, data, stopTX);
           break;
         case I2C_READ_CONTINUOUSLY:
+          if (argc == 8) {
+            {
+            // A stream: register, length and an interval of its own.
+            slaveRegister = argv[2] + (argv[3] << 7);
+            data = argv[4] + (argv[5] << 7);
+            delayTime = argv[6] + (argv[7] << 7);
+            if (delayTime == 0) delayTime = 1;
+            signed char at = findStream(slaveAddress, slaveRegister);
+            if (at < 0) {
+              if ((queryIndex + 1) >= I2C_MAX_QUERIES) {
+                Firmata.sendString("too many queries");
+                break;
+              }
+              queryIndex++;
+              at = queryIndex;
+            }
+            query[at].addr = slaveAddress;
+            query[at].reg = slaveRegister;
+            query[at].bytes = data;
+            query[at].stopTX = stopTX;
+            query[at].interval = delayTime;
+            // The first read is one interval away, as the host's own poll's.
+            query[at].due = millis() + delayTime;
+            }
+            break;
+          }
           if ((queryIndex + 1) >= I2C_MAX_QUERIES) {
             // too many queries, just ignore
             Firmata.sendString("too many queries");
@@ -561,8 +715,15 @@ void sysexCallback(byte command, byte argc, byte *argv)
           query[queryIndex].reg = slaveRegister;
           query[queryIndex].bytes = data;
           query[queryIndex].stopTX = stopTX;
+          query[queryIndex].interval = 0;
+          query[queryIndex].due = 0;
           break;
         case I2C_STOP_READING:
+          if (argc == 4) {
+            // Stop exactly the stream of this address and register.
+            removeQuery(findStream(slaveAddress, argv[2] + (argv[3] << 7)));
+            break;
+          }
           byte queryIndexToSkip;
           // if read continuous mode is enabled for only 1 i2c device, disable
           // read continuous reporting for that device
@@ -580,15 +741,7 @@ void sysexCallback(byte command, byte argc, byte *argv)
               }
             }
 
-            for (byte i = queryIndexToSkip; i < queryIndex + 1; i++) {
-              if (i < I2C_MAX_QUERIES) {
-                query[i].addr = query[i + 1].addr;
-                query[i].reg = query[i + 1].reg;
-                query[i].bytes = query[i + 1].bytes;
-                query[i].stopTX = query[i + 1].stopTX;
-              }
-            }
-            queryIndex--;
+            removeQuery(queryIndexToSkip);
           }
           break;
         default:
@@ -598,14 +751,24 @@ void sysexCallback(byte command, byte argc, byte *argv)
     case I2C_CONFIG:
       delayTime = (argv[0] + (argv[1] << 7));
 
-      if (argc > 1 && delayTime > 0) {
+      if (argc >= 4) {
+        // Microflow: the delay as given (0 included), then the bus clock.
+        i2cReadDelayTime = delayTime;
+        delayTime = argv[2] + (argv[3] << 7);
+        if (delayTime >= 10 && delayTime <= 1000) i2cClockKhz = delayTime;
+      } else if (argc > 1 && delayTime > 0) {
         i2cReadDelayTime = delayTime;
       }
 
       if (!isI2CEnabled) {
         enableI2CPins();
+      } else {
+        Wire.setClock(i2cClockKhz * 1000UL);
       }
 
+      break;
+    case MICROFLOW_BAUD:
+      baudCallback(argc, argv);
       break;
     case SERVO_CONFIG:
       if (argc > 4) {
@@ -670,6 +833,8 @@ void sysexCallback(byte command, byte argc, byte *argv)
         if (IS_PIN_I2C(pin)) {
           Firmata.write(PIN_MODE_I2C);
           Firmata.write(1);  // TODO: could assign a number to map to SCL or SDA
+          Firmata.write(MICROFLOW_I2C_FEATURES);
+          Firmata.write(MICROFLOW_FEATURE_BITS);
         }
 #ifdef FIRMATA_SERIAL_FEATURE
         serialFeature.handleCapability(pin);
@@ -774,7 +939,7 @@ void systemResetCallback()
 
 void setup()
 {
-  Firmata.setFirmwareVersion(FIRMATA_FIRMWARE_MAJOR_VERSION, FIRMATA_FIRMWARE_MINOR_VERSION);
+  Firmata.setFirmwareVersion(MICROFLOW_FIRMWARE_MAJOR_VERSION, MICROFLOW_FIRMWARE_MINOR_VERSION);
 
   Firmata.attach(ANALOG_MESSAGE, analogWriteCallback);
   Firmata.attach(DIGITAL_MESSAGE, digitalWriteCallback);
@@ -791,7 +956,10 @@ void setup()
   // Firmata.begin(Serial1);
   // However do not do this if you are using SERIAL_MESSAGE
 
-  Firmata.begin(57600);
+  // No version blink on the LED at boot: it held every reset 2.1 s before
+  // Firmata.begin() announced the firmware (docs/BOARD_CONNECT_TIMINGS.md).
+  Firmata.disableBlinkVersion();
+  Firmata.begin(DEFAULT_BAUD);
   while (!Serial) {
     ; // wait for serial port to connect. Needed for ATmega32u4-based boards and Arduino 101
   }
@@ -834,10 +1002,35 @@ void loop()
     // report i2c data for all device with read continuous mode enabled
     if (queryIndex > -1) {
       for (byte i = 0; i < queryIndex + 1; i++) {
+        if (query[i].interval == 0) {
+          readAndReportData(query[i].addr, query[i].reg, query[i].bytes, query[i].stopTX);
+        }
+      }
+    }
+  }
+
+  /* I2C STREAMS - each on its own interval, independent of samplingInterval */
+  if (queryIndex > -1) {
+    currentMillis = millis();
+    for (byte i = 0; i < queryIndex + 1; i++) {
+      if (query[i].interval != 0 && (long)(currentMillis - query[i].due) >= 0) {
+        query[i].due += query[i].interval;
+        // A read that fell more than an interval behind skips, not bursts.
+        if ((long)(currentMillis - query[i].due) >= 0) query[i].due = currentMillis + query[i].interval;
         readAndReportData(query[i].addr, query[i].reg, query[i].bytes, query[i].stopTX);
       }
     }
   }
+
+#if !defined(USBCON)
+  /* An unconfirmed baud switch goes back: the host never heard the board */
+  if (baudPending && millis() - baudSwitchedAt > BAUD_CONFIRM_MS) {
+    Serial.flush();
+    currentBaud = previousBaud;
+    Serial.begin(currentBaud);
+    baudPending = false;
+  }
+#endif
 
 #ifdef FIRMATA_SERIAL_FEATURE
   serialFeature.update();

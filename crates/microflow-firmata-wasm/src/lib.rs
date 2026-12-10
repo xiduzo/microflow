@@ -30,9 +30,10 @@
 use microflow_core::bringup::{Action as BringUpAction, BringUp, Event as BringUpEvent};
 use microflow_core::firmata::probe::{self, BaudSwitch, Observed, Probe};
 use microflow_core::firmata::{encode_safe_state, FirmataClient, Message};
-use microflow_core::flasher::firmware::standard_firmata_hex;
+use microflow_core::flasher::firmware::{outdated_bundled_firmware, standard_firmata_hex};
 use microflow_core::flasher::{
-    hex, new_driver, post_flash_wait_ms, BoardConfig, BoardType, FlashDriver, FlashStep,
+    bootloader_baud_is_a_guess, hex, new_driver_starting_at, post_flash_wait_ms, BoardConfig, BoardType,
+    FlashDriver, FlashStep, ProgressReporter,
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -357,6 +358,14 @@ impl FirmataSession {
         self.client.firmware_version.clone()
     }
 
+    /// `"<name> <version>"` when the board runs an older build of the bundled
+    /// firmware — the bring-up's `probeOutdated` — else `undefined`.
+    #[wasm_bindgen(js_name = outdatedFirmware)]
+    #[must_use]
+    pub fn outdated_firmware(&self) -> Option<String> {
+        outdated_bundled_firmware(&self.client.firmware_name, &self.client.firmware_version)
+    }
+
     #[wasm_bindgen(js_name = protocolVersion)]
     #[must_use]
     pub fn protocol_version(&self) -> String {
@@ -424,28 +433,47 @@ pub fn flash_baud(board_id: &str) -> Option<u32> {
     BoardType::from_id(board_id).map(|b| BoardConfig::find(b).baud_rate)
 }
 
+/// Whether the bootloader baud of `board_id` is a guess (a clone's bridge chip
+/// says nothing about which bootloader it carries): then the baud a flash of
+/// this device ended at is worth remembering, and passing to the next
+/// session as `firstBaud`.
+#[wasm_bindgen(js_name = flashBaudIsAGuess)]
+#[must_use]
+pub fn flash_baud_is_a_guess(board_id: &str) -> bool {
+    BoardType::from_id(board_id).is_some_and(bootloader_baud_is_a_guess)
+}
+
 /// A bootloader flashing session for one board. Drives the shared sans-IO
 /// [`FlashDriver`] (stk500v1 / stk500v2 / avr109, picked from the board type):
 /// `start()` then `advance(bytesRead)` each return a JSON `FlashStep` telling
 /// the JS executor what to do next (reset / write / read N / reacquire port /
 /// progress / done / error). The browser owns the Web Serial transport.
+/// `progress(nowMs)` says what to show the user of the step just returned.
 #[wasm_bindgen]
 pub struct FlashSession {
     driver: Box<dyn FlashDriver>,
+    reporter: ProgressReporter,
+    last: Option<FlashStep>,
 }
 
 #[wasm_bindgen]
 impl FlashSession {
     /// Create a session for `board_id` (e.g. `"nano"`) that programs `flash`
-    /// (the raw image from [`parse_hex`]).
+    /// (the raw image from [`parse_hex`]), trying `first_baud` first where the
+    /// board's bootloader baud is a guess (the baud this device last answered
+    /// at; see [`flash_baud_is_a_guess`]).
     ///
     /// # Errors
     /// Returns a `JsError` if `board_id` is not a known board.
     #[wasm_bindgen(constructor)]
-    pub fn new(board_id: &str, flash: &[u8]) -> Result<FlashSession, JsError> {
+    pub fn new(board_id: &str, flash: &[u8], first_baud: Option<u32>) -> Result<FlashSession, JsError> {
         let board = BoardType::from_id(board_id)
             .ok_or_else(|| JsError::new(&format!("unknown board id: {board_id}")))?;
-        Ok(Self { driver: new_driver(board, flash.to_vec()) })
+        Ok(Self {
+            driver: new_driver_starting_at(board, flash.to_vec(), first_baud),
+            reporter: ProgressReporter::new(),
+            last: None,
+        })
     }
 
     /// The first step (always a reset). Call once before `advance`.
@@ -453,7 +481,10 @@ impl FlashSession {
     /// # Errors
     /// Returns a `JsError` only if the step fails to serialize.
     pub fn start(&mut self) -> Result<String, JsError> {
-        step_json(&self.driver.start())
+        let step = self.driver.start();
+        let json = step_json(&step);
+        self.last = Some(step);
+        json
     }
 
     /// Provide the bytes read for the previous step (empty for non-read steps)
@@ -462,7 +493,20 @@ impl FlashSession {
     /// # Errors
     /// Returns a `JsError` only if the step fails to serialize.
     pub fn advance(&mut self, input: &[u8]) -> Result<String, JsError> {
-        step_json(&self.driver.advance(input))
+        let step = self.driver.advance(input);
+        let json = step_json(&step);
+        self.last = Some(step);
+        json
+    }
+
+    /// The progress report due for the step last returned, at `now_ms` (any
+    /// monotonic clock), as a JSON `FlashProgress`; `undefined` when nothing
+    /// new is to be shown (the reports are throttled to ten a second).
+    #[must_use]
+    pub fn progress(&mut self, now_ms: f64) -> Option<String> {
+        let step = self.last.as_ref()?;
+        let report = self.reporter.observe(step, now_ms)?;
+        serde_json::to_string(&report).ok()
     }
 }
 
@@ -496,7 +540,7 @@ impl ProbeHandshake {
     /// # Errors
     /// Returns a `JsError` only if serializing the action to JSON fails.
     pub fn advance(&mut self, now_ms: f64, firmware_seen: bool, analog_mapping_seen: bool) -> Result<String, JsError> {
-        let observed = Observed { firmware: firmware_seen, analog_mapping: analog_mapping_seen };
+        let observed = Observed { firmware: firmware_seen, analog_mapping: analog_mapping_seen, ..Observed::default() };
         serde_json::to_string(&self.inner.advance(now_ms, observed)).map_err(|e| JsError::new(&e.to_string()))
     }
 
@@ -595,6 +639,24 @@ mod tests {
     }
 
     #[test]
+    fn outdated_firmware_names_an_older_build_of_the_bundled_firmware() {
+        fn report(minor: u8) -> Vec<u8> {
+            let mut fw = vec![START_SYSEX, REPORT_FIRMWARE, 2, minor];
+            for c in "StandardFirmata.ino".bytes() {
+                fw.extend([c, 0]);
+            }
+            fw.push(END_SYSEX);
+            fw
+        }
+        let mut s = FirmataSession::new();
+        s.feed(&report(5)).expect("feed ok");
+        assert_eq!(s.outdated_firmware().as_deref(), Some("StandardFirmata.ino 2.5"));
+        let mut s = FirmataSession::new();
+        s.feed(&report(6)).expect("feed ok");
+        assert_eq!(s.outdated_firmware(), None);
+    }
+
+    #[test]
     fn analog_reporting_computes_channel_from_capabilities() {
         let mut s = FirmataSession::new();
         // 3 pins; pin 2 analog channel 0.
@@ -689,9 +751,11 @@ mod tests {
 
     #[test]
     fn flash_session_starts_with_a_reset_step() {
-        let mut s = FlashSession::new("nano", &[0u8; 8]).expect("nano session");
+        let mut s = FlashSession::new("nano", &[0u8; 8], None).expect("nano session");
         let json = s.start().expect("start");
         assert!(json.contains("\"kind\":\"reset\""), "got: {json}");
+        assert_eq!(s.progress(0.0).as_deref(), Some(r#"{"phase":"syncing","percent":0}"#));
+        assert_eq!(s.progress(1.0), None, "nothing new to show");
     }
 
     // The unknown-board path returns a JsError, which cannot be constructed on

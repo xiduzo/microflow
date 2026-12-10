@@ -255,6 +255,19 @@ pub(crate) fn effective_register(device: &str, address: u8, register: u8) -> u8 
     }
 }
 
+/// The fastest I2C bus clock (kHz) the preset's device takes, per its
+/// datasheet: 400 (fast mode) for every known sensor; 100 for `custom` and
+/// anything unrecognised, whose device nobody has vouched for.
+#[must_use]
+pub(crate) fn max_clock_khz(device: &str) -> u16 {
+    match normalize_device(device).as_str() {
+        "tcs34725" | "sht21temp" | "sht21humidity" | "bme280temp" | "bme280humidity" | "bmp280temp"
+        | "bmp280pressure" | "bh1750" | "vl53l0x" => 400,
+        d if d.starts_with("mpu6050") => 400,
+        _ => 100,
+    }
+}
+
 /// Whether this device is a no-hold SHT2x/HTU21 measurement that NACKs until its
 /// conversion completes, so the host must pause between the register write and the
 /// read. The delay *magnitude* differs by target (the runtime is capped by
@@ -289,6 +302,15 @@ mod tests {
         assert_eq!(OutputFormat::Raw.decode(), ByteDecode::Raw);
         assert_eq!(OutputFormat::UnsignedInt.decode(), ByteDecode::Fold { sign_extend: false });
         assert_eq!(OutputFormat::SignedInt.decode(), ByteDecode::Fold { sign_extend: true });
+    }
+
+    #[test]
+    fn only_known_sensors_take_fast_mode() {
+        for device in ["mpu6050_accel", "MPU6050_gyro", "tcs34725", "sht21_temp", "bmp280_pressure", "bh1750"] {
+            assert_eq!(max_clock_khz(device), 400, "{device}");
+        }
+        assert_eq!(max_clock_khz("custom"), 100);
+        assert_eq!(max_clock_khz("something_new"), 100);
     }
 
     #[test]

@@ -30,6 +30,23 @@ MICROFLOW_HW_PORT=/dev/cu.usbserial-XXX cargo test --lib lab_ -- --ignored --noc
 Nothing a host does makes a reset board answer sooner than 3.6 s. A connect is
 that floor plus what the host adds.
 
+### The bundled firmware no longer blinks
+
+The 2.1 s above is `Firmata.begin()`'s version blink on the LED. The firmware
+the app flashes (`crates/microflow-core/src/flasher/firmware/*.hex`, built by
+`scripts/build-firmata.sh`) calls `Firmata.disableBlinkVersion()` and reports
+firmware version 2.6 (`BUNDLED_FIRMWARE_VERSION`). The expected floor on the
+measured Nano is the bootloader window alone, ≈ 1.5 s. Not yet measured on
+hardware: every number in this document is from the 2.5 image, and the probe
+constants below still carry the 2.5 margins. Upstream `StandardFirmata` and any
+board that keeps a 2.5 image still blink, so the constants must keep fitting a
+3.6 s boot.
+
+A board that reports `StandardFirmata.ino` below 2.6 connects, is then
+disconnected, and gets an offer to update (`ProbeOutdated` in
+`microflow_core::bringup`; the prompt is `apps/web/src/board/flash-offer.ts`).
+A no probes again and connects with the old firmware; reconnects never ask.
+
 ## The probe
 
 One machine, `microflow_core::firmata::probe`, sans-IO, decides the handshake
@@ -79,10 +96,20 @@ port stays, and the probe itself waits for the fresh sketch's announcement),
 `REENUMERATION_WAIT_MS` for a native-USB board (AVR109) or an unknown one. No
 host sleeps before a flash: the drivers reset the board themselves.
 
-The desktop keeps the bootloader baud each device last answered at
-(`flasher/mod.rs`, in memory, keyed by USB ids + serial number or port), so a
-clone whose bootloader is not at its board's default baud pays the wrong guess
-(a round of sync attempts, ≈ 5 s) once per run of the app.
+Both hosts keep the bootloader baud each device last answered at and start
+the next flash of that device there, so a clone whose bootloader is not at its
+board's default baud pays the wrong guess once per device. The desktop keeps it
+in `bootloader-bauds.json` in the app data dir (`flasher/baud_memory.rs`,
+keyed by USB ids + serial number, or USB ids + port name without one); the
+browser in `localStorage` (`board/bootloader-bauds.ts`, keyed by USB ids, the
+only identity Web Serial gives). On the modelled clock the wrong guess on a
+115200 Nano costs 3.85 s (a flash of 5.48 s becomes 1.63 s;
+`flasher/tests.rs::the_baud_a_flash_ended_at_is_where_the_next_flash_of_that_device_starts`).
+
+A running flash reports a phase (`syncing`, `writing`, `done`, `error`) and the
+share of pages written, through core's `flasher::progress::ProgressReporter`:
+at most one report per 100 ms, a new phase at once. The drivers do not read
+the image back, so there is no verify phase.
 
 The browser's flash reads (`readExact` in `web-serial.ts`) resolve when the
 bytes are in; they do not poll.
@@ -128,6 +155,11 @@ A steady input sends nothing. A port report is 3 bytes and follows its cause
 in 3 ms (median; p99 3.2 ms).
 
 ## I2C
+
+On Microflow's firmware (2.6 and up) the board reads each device itself, on
+that node's own interval, and the host sends nothing per read
+([ADR-0060](adr/0060-i2c-streams-on-microflow-firmware.md)); the rest of this
+section is the host-polled path every other Firmata uses.
 
 The runtime reads each I2C device with a read-once request every `freq` ms
 of its node ([ADR-0057](adr/0057-each-i2c-device-is-polled-at-its-own-rate.md)).
