@@ -16,9 +16,10 @@ pub const BUNDLED_FIRMWARE_NAME: &str = "StandardFirmata.ino";
 /// (`MICROFLOW_FIRMWARE_*_VERSION` in the sketch). 2.5 is upstream
 /// `StandardFirmata` (version blink at boot, I2C reads on the sampling
 /// interval only); 2.6 adds no blink, I2C streams, the bus clock and the baud
-/// switch (`docs/proposals/firmata-i2c-speed.md`). Raised together with the
-/// sketch whenever the images change, so the app can offer the new one.
-pub const BUNDLED_FIRMWARE_VERSION: (u8, u8) = (2, 6);
+/// switch (`docs/proposals/firmata-i2c-speed.md`); 2.7 keeps a confirmed baud
+/// across a reset. Raised together with the sketch whenever the images
+/// change, so the app can offer the new one.
+pub const BUNDLED_FIRMWARE_VERSION: (u8, u8) = (2, 7);
 
 /// True when a board reports an older build of the bundled firmware: the same
 /// name and a lower version than [`BUNDLED_FIRMWARE_VERSION`]. Anything else —
@@ -74,7 +75,8 @@ mod tests {
     fn only_an_older_build_of_the_bundled_firmware_is_outdated() {
         assert!(is_outdated_bundled_firmware("StandardFirmata.ino", "2.5"));
         assert!(is_outdated_bundled_firmware("StandardFirmata.ino", "1.9"));
-        assert!(!is_outdated_bundled_firmware("StandardFirmata.ino", "2.6"));
+        assert!(is_outdated_bundled_firmware("StandardFirmata.ino", "2.6"));
+        assert!(!is_outdated_bundled_firmware("StandardFirmata.ino", "2.7"));
         assert!(!is_outdated_bundled_firmware("StandardFirmata.ino", "2.10"), "decimal, not octal");
         assert!(!is_outdated_bundled_firmware("StandardFirmataPlus.ino", "2.5"), "another sketch");
         assert!(!is_outdated_bundled_firmware("ConfigurableFirmata.ino", "2.5"));
@@ -83,6 +85,6 @@ mod tests {
             outdated_bundled_firmware("StandardFirmata.ino", "2.5").as_deref(),
             Some("StandardFirmata.ino 2.5")
         );
-        assert_eq!(outdated_bundled_firmware("StandardFirmata.ino", "2.6"), None);
+        assert_eq!(outdated_bundled_firmware("StandardFirmata.ino", "2.7"), None);
     }
 }

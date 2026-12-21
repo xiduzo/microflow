@@ -92,9 +92,18 @@ impl SerialIo for TeePort {
         self.0.lock().unwrap().port.bytes_to_read()
     }
 
+    fn baud(&mut self) -> Option<u32> {
+        self.0.lock().unwrap().port.baud_rate().ok()
+    }
+
     /// The real port's second handle, as the app's session reads it — so a
     /// smoke run exercises the reader thread — with the same tee.
+    /// `MICROFLOW_HW_POLLED=1` gives none, so the actor reads the port itself:
+    /// the path every Windows session takes.
     fn reader(&mut self) -> Option<Box<dyn Read + Send>> {
+        if std::env::var("MICROFLOW_HW_POLLED").is_ok_and(|v| v == "1") {
+            return None;
+        }
         let port = self.0.lock().unwrap().port.reader()?;
         Some(Box::new(TeeReader { port, link: Arc::clone(&self.0) }))
     }
@@ -180,7 +189,7 @@ impl Board {
         let detected = crate::hardware::detect_firmata(&port_name)
             .unwrap_or_else(|| panic!("no Firmata answer on {port_name}: is StandardFirmata flashed?"));
         let mut port = detected.port;
-        port.set_timeout(Duration::from_millis(READ_TIMEOUT_MS)).unwrap();
+        port.set_timeout(Duration::from_millis(POLLED_READ_TIMEOUT_MS)).unwrap();
         let link = Arc::new(Mutex::new(Link { port, received: Vec::new(), reads: Vec::new(), written: 0, writes: Vec::new() }));
 
         let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
@@ -195,7 +204,6 @@ impl Board {
         let stopped = spawn_actor(rx, move || {
             let mut actor = Actor::new(
                 actor_events,
-                handle.clone(),
                 CloudPerformer::on_recording_pool(self_tx.clone(), handle).0,
                 self_tx,
                 ended_tx,
@@ -288,10 +296,22 @@ impl Board {
 
     /// End the session the way the app does (dropping it writes the safe
     /// state), stop the actor, and keep the port so the test can still query.
+    ///
+    /// A session at the fast baud sends its board back to the first baud as
+    /// it ends, and the port follows it there: an answer to a later query is
+    /// the board saying it went.
     fn shut_down(&mut self) {
+        use microflow_core::firmata::probe::{FAST_BAUD, FIRST_BAUD};
         self.tx.send(ActorMsg::Shutdown).unwrap();
         let stopped = self.stopped.take().expect("running");
         assert!(stopped.wait(Duration::from_secs(2)), "the actor stopped");
+        let mut link = self.link.lock().unwrap();
+        if link.port.baud_rate().ok() == Some(FAST_BAUD) {
+            // The board answers the request at the old baud first.
+            std::thread::sleep(Duration::from_millis(50));
+            link.port.set_baud_rate(FIRST_BAUD).unwrap();
+            let _ = link.port.clear(serialport::ClearBuffer::Input);
+        }
     }
 }
 
@@ -724,6 +744,10 @@ fn a_session_ends_and_its_port_reopens_at_once_twenty_times() {
 /// timed from the write to the read that completed the answer.
 fn pin_state_round_trips(board: &Board, count: usize) -> Vec<Duration> {
     let mut round_trips = Vec::new();
+    // The wait between queries varies, so they are not in step with anything
+    // the board does on a period (its sampling interval, a stream): a fixed
+    // wait meets a periodic report at the same few phases, query after query.
+    let mut seed: u32 = 0x2545_F491;
     for _ in 0..count {
         let (asked, start) = {
             let mut link = board.link.lock().unwrap();
@@ -745,7 +769,8 @@ fn pin_state_round_trips(board: &Board, count: usize) -> Vec<Duration> {
             assert!(asked.elapsed() < Duration::from_secs(2), "no pin-state answer");
         };
         round_trips.push(answered.saturating_duration_since(asked));
-        std::thread::sleep(Duration::from_millis(7));
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        std::thread::sleep(Duration::from_micros(4000 + u64::from(seed >> 19)));
     }
     round_trips
 }
@@ -900,16 +925,28 @@ fn set_sampling_interval(board: &Board, ms: u8) {
     board.link.lock().unwrap().port.write_all(&[START_SYSEX, 0x7A, ms & 0x7F, ms >> 7, END_SYSEX]).unwrap();
 }
 
+/// The numbers in the comma-separated `name`, or `default` when it is not set.
+fn env_list(name: &str, default: &[u8]) -> Vec<u8> {
+    std::env::var(name).map_or_else(
+        |_| default.to_vec(),
+        |list| list.split(',').map(|n| n.trim().parse().unwrap_or_else(|_| panic!("{name}: {n:?}"))).collect(),
+    )
+}
+
+/// What each sampling interval costs, per number of analog inputs: the
+/// reports' rate and evenness, and the round trip of a query sent alongside.
+/// `MICROFLOW_HW_ANALOG_CHANNELS` (default `1,8`) and `MICROFLOW_HW_ANALOG_MS`
+/// (default `19,10,5,2,1`) choose the rows.
 #[test]
 #[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
 fn lab_analog_ceiling_and_latency_under_it() {
     let board = Board::connect();
     eprintln!("channels | interval | reports/s (all) | A0 reports/s | bytes/s in | A0 inter-arrival median / p99 / max | pin-state round trip median / p99 / max");
-    for channels in [1u8, 8] {
+    for channels in env_list("MICROFLOW_HW_ANALOG_CHANNELS", &[1, 8]) {
         let mut nodes: Vec<FlowNode> = (0..channels).map(analog_sensor).collect();
         nodes.push(led());
         board.apply(nodes);
-        for ms in [19u8, 10, 5, 2, 1] {
+        for ms in env_list("MICROFLOW_HW_ANALOG_MS", &[19, 10, 5, 2, 1]) {
             set_sampling_interval(&board, ms);
             std::thread::sleep(Duration::from_millis(400));
             let (from, since) = (board.link.lock().unwrap().received.len(), Instant::now());
@@ -1116,6 +1153,296 @@ fn lab_reset_recovery_time() {
     }
     eprintln!("{}", summary("reset edge → firmware re-announced", announced));
     eprintln!("{}", summary("reset edge → LED restored (as the board's pin state says)", restored));
+}
+
+// --- Lab: wired inputs ------------------------------------------------------
+
+fn env_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+}
+
+/// The analog reports for `channel` in `received[from..]`: when the read that
+/// completed each came in, and its value.
+fn channel_reports(link: &Link, from: usize, channel: u8) -> Vec<(Instant, u32)> {
+    let bytes = &link.received;
+    let mut reports = Vec::new();
+    let mut read = 0;
+    for i in from..bytes.len().saturating_sub(2) {
+        if bytes[i] != (0xE0 | channel) || bytes[i + 1] >= 0x80 || bytes[i + 2] >= 0x80 {
+            continue;
+        }
+        while link.reads[read].1 < i + 3 {
+            read += 1;
+        }
+        reports.push((link.reads[read].0, u32::from(bytes[i + 1]) | (u32::from(bytes[i + 2]) << 7)));
+    }
+    reports
+}
+
+/// The level of digital `pin` in each report of its port in `received[from..]`,
+/// and when the read that completed the report came in.
+fn pin_levels(link: &Link, from: usize, pin: u8) -> Vec<(Instant, bool)> {
+    let bytes = &link.received;
+    let mut levels = Vec::new();
+    let mut read = 0;
+    for i in from..bytes.len().saturating_sub(2) {
+        if bytes[i] != (0x90 | (pin / 8)) || bytes[i + 1] >= 0x80 || bytes[i + 2] >= 0x80 {
+            continue;
+        }
+        while link.reads[read].1 < i + 3 {
+            read += 1;
+        }
+        let port = u16::from(bytes[i + 1]) | (u16::from(bytes[i + 2]) << 7);
+        levels.push((link.reads[read].0, port & (1 << (pin % 8)) != 0));
+    }
+    levels
+}
+
+/// From each of `changes` to the first webview message at or after it that
+/// carries an event of `source`.
+fn to_the_webview(changes: &[Instant], messages: &[(Instant, Vec<serde_json::Value>)], source: &str) -> Vec<Duration> {
+    let carrying: Vec<Instant> =
+        messages.iter().filter(|(_, events)| from_source(events, source) > 0).map(|(at, _)| *at).collect();
+    changes
+        .iter()
+        .filter_map(|change| carrying.iter().find(|at| *at >= change).map(|at| at.duration_since(*change)))
+        .collect()
+}
+
+/// A button and a potentiometer (and a PN532 NFC reader) on a real board,
+/// through the runtime actor:
+/// what the wire carries at rest, and (with hands on the board) how long a
+/// press and a turn take from the read that brought them in to the webview
+/// message carrying their event.
+///
+/// From `apps/web` (a name after `bun run smoke:hardware --` adds to the
+/// suite's filter, it does not narrow it):
+///
+/// `MICROFLOW_HW_POT=1 MICROFLOW_HW_NFC=0x24 MICROFLOW_HW_HANDS_S=20 cargo test
+/// --manifest-path src-tauri/Cargo.toml --lib lab_wired_button_and_pot -- --ignored --nocapture`
+///
+/// - `MICROFLOW_HW_BUTTON_PIN` (default 3): the button's digital pin.
+/// - `MICROFLOW_HW_BUTTON_PULLUP=1`: the button closes to ground and needs the
+///   internal pull-up. Without it the pin is a plain input (external resistor).
+/// - `MICROFLOW_HW_POT` (default 1): the potentiometer's analog channel.
+/// - `MICROFLOW_HW_POT_THRESHOLD` (default 0): the Sensor's change threshold;
+///   a new Sensor node has 1.
+/// - `MICROFLOW_HW_NFC=0x24`: a PN532 on the I2C bus (A4/A5) at that address,
+///   read by a `Pn532` node alongside.
+/// - `MICROFLOW_HW_HANDS_S` (default 0): seconds to press and turn. At 0 only
+///   the rest is measured.
+/// - `MICROFLOW_HW_ARM_S` (default 0): wait up to this long for a first press
+///   before the hands-on window opens. At 0 it opens at once.
+///
+/// Drives no pin.
+#[test]
+#[ignore = "needs a board running StandardFirmata with a button and a potentiometer (bun run smoke:hardware)"]
+fn lab_wired_button_and_pot() {
+    let button_pin = u8::try_from(env_number("MICROFLOW_HW_BUTTON_PIN", 3)).expect("a pin");
+    let pot = u8::try_from(env_number("MICROFLOW_HW_POT", 1)).expect("an analog channel");
+    let pullup = env_number("MICROFLOW_HW_BUTTON_PULLUP", 0) != 0;
+    let threshold = env_number("MICROFLOW_HW_POT_THRESHOLD", 0);
+    let hands = Duration::from_secs(env_number("MICROFLOW_HW_HANDS_S", 0));
+    let arm = Duration::from_secs(env_number("MICROFLOW_HW_ARM_S", 0));
+
+    let nfc = std::env::var("MICROFLOW_HW_NFC").ok().map(|address| {
+        let address = address.trim();
+        address
+            .strip_prefix("0x")
+            .map_or_else(|| address.parse::<u8>().ok(), |hex| u8::from_str_radix(hex, 16).ok())
+            .unwrap_or_else(|| panic!("bad MICROFLOW_HW_NFC {address:?}"))
+    });
+
+    let board = Board::connect();
+    let mut nodes = vec![
+        node("btn", "Button", serde_json::json!({ "instance": "Button", "pin": button_pin, "isPullup": pullup })),
+        node("pot", "Sensor", serde_json::json!({ "instance": "Sensor", "pin": format!("A{pot}"), "type": "analog", "threshold": threshold })),
+    ];
+    if let Some(address) = nfc {
+        nodes.push(node("nfc", "Pn532", serde_json::json!({ "instance": "Pn532", "address": address, "pollIntervalMs": 300 })));
+    }
+    board.apply(nodes);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let measure = |label: &str, window: Duration| {
+        let (from, written_before, since) = {
+            let link = board.link.lock().unwrap();
+            (link.received.len(), link.written, Instant::now())
+        };
+        let diagnostics_before = board.events.named("node-diagnostic").len();
+        std::thread::sleep(window);
+        let secs = since.elapsed().as_secs_f64();
+        let messages = board.events.messages_since(since);
+        let link = board.link.lock().unwrap();
+        let bytes = link.received.len() - from;
+        let written = link.written - written_before;
+        let (i2c_replies, error_strings) =
+            (count(&link.received[from..], &[START_SYSEX, 0x77]), count(&link.received[from..], &[START_SYSEX, 0x71]));
+        let reports = channel_reports(&link, from, pot);
+        let every_level = pin_levels(&link, 0, button_pin);
+        drop(link);
+        // The level the window opened at is the last one reported before it.
+        let mut level = every_level.iter().rev().find(|(at, _)| *at < since).map(|(_, level)| *level);
+        let resting = level.map_or("never reported", |high| if high { "high" } else { "low" });
+        let levels: Vec<(Instant, bool)> = every_level.into_iter().filter(|(at, _)| *at >= since).collect();
+        let edges: Vec<(Instant, bool)> =
+            levels.iter().copied().filter(|(_, now)| level.replace(*now).is_some_and(|before| before != *now)).collect();
+
+        let events: Vec<&serde_json::Value> = messages.iter().flat_map(|(_, events)| events).collect();
+        let (pot_events, button_events) = (
+            events.iter().filter(|event| event["source"] == "pot").count(),
+            events.iter().filter(|event| event["source"] == "btn").count(),
+        );
+        eprintln!("\n== {label} ({secs:.1} s)");
+        eprintln!(
+            "wire: {:.0} bytes/s in, {:.0} bytes/s out; A{pot} {:.1} reports/s; pin {button_pin} {resting} at the start, {} port reports",
+            bytes as f64 / secs,
+            written as f64 / secs,
+            reports.len() as f64 / secs,
+            levels.len()
+        );
+        if nfc.is_some() {
+            let cards: Vec<String> =
+                events.iter().filter(|event| event["source"] == "nfc").map(|event| event["value"].to_string()).collect();
+            eprintln!(
+                "NFC reader: {:.1} I2C replies/s, {:.1} error strings/s, {} node diagnostics; {} events {cards:?}",
+                i2c_replies as f64 / secs,
+                error_strings as f64 / secs,
+                board.events.named("node-diagnostic").len() - diagnostics_before,
+                cards.len()
+            );
+        }
+        eprintln!(
+            "webview: {:.1} messages/s carrying {:.1} Sensor events/s and {button_events} Button events",
+            messages.len() as f64 / secs,
+            pot_events as f64 / secs,
+        );
+        if let (Some(low), Some(high)) = (reports.iter().map(|r| r.1).min(), reports.iter().map(|r| r.1).max()) {
+            let seen = last_per_read(&reports);
+            let moved: Vec<Instant> = seen.windows(2).filter(|w| w[0].1 != w[1].1).map(|w| w[1].0).collect();
+            eprintln!(
+                "A{pot}: {low}..{high}; {} of {} reports change the value ({:.1}/s)",
+                moved.len(),
+                seen.len(),
+                moved.len() as f64 / secs
+            );
+            let latency = to_the_webview(&moved, &messages, "pot");
+            if !latency.is_empty() {
+                eprintln!("{}", summary(&format!("A{pot} changed report read → message with its Sensor event"), latency));
+            }
+        }
+        if !edges.is_empty() {
+            let bounces = edges.windows(2).filter(|w| w[1].0.duration_since(w[0].0) < Duration::from_millis(10)).count();
+            eprintln!(
+                "pin {button_pin}: {} edges ({} to high), {bounces} within 10 ms of the one before",
+                edges.len(),
+                edges.iter().filter(|edge| edge.1).count()
+            );
+            let instants: Vec<Instant> = edges.iter().map(|edge| edge.0).collect();
+            let latency = to_the_webview(&instants, &messages, "btn");
+            if !latency.is_empty() {
+                eprintln!("{}", summary(&format!("pin {button_pin} edge read → message with a Button event"), latency));
+            }
+        }
+        if let Some(event) = events.iter().find(|event| event["source"] == "btn") {
+            eprintln!("a Button event: {event}");
+        }
+        (levels.len(), reports.len())
+    };
+
+    let (port_reports, analog_reports) = measure("at rest: hands off", Duration::from_secs(4));
+    assert!(analog_reports > 0, "A{pot} reports once the flow enables it");
+    eprintln!("{}", summary("pin-state query → answer, with these inputs live", pin_state_round_trips(&board, 150)));
+    if port_reports > 0 {
+        eprintln!("pin {button_pin} moved with hands off: a floating input? (MICROFLOW_HW_BUTTON_PULLUP=1 for a button to ground)");
+    }
+    if !hands.is_zero() {
+        if !arm.is_zero() {
+            // Wait for a first press, so the window opens when someone is there.
+            eprintln!("\n>>> armed: the first press of the button opens the window (waiting up to {} s)", arm.as_secs());
+            let (from, armed) = (board.link.lock().unwrap().received.len(), Instant::now());
+            while pin_levels(&board.link.lock().unwrap(), from, button_pin).is_empty() {
+                assert!(armed.elapsed() < arm, "nobody pressed the button in {arm:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            eprintln!("first press after {:.1?}", armed.elapsed());
+        }
+        eprintln!("\n>>> press the button, turn the potentiometer and present a card for {} s", hands.as_secs());
+        measure("hands on", hands);
+    }
+    assert!(board.events.named("runtime-crashed").is_empty(), "no crash");
+    assert!(board.events.named("node-diagnostic").iter().all(|d| d["severity"] != "error"), "no node errors");
+}
+
+/// A `Pn532` node polling a PN532 for a long time: when (if ever) its I2C
+/// replies stop. Prints the reply rate every 10 s and fails at the first
+/// window without a reply.
+///
+/// `MICROFLOW_HW_NFC=0x24 MICROFLOW_HW_SOAK_S=1800 cargo test --manifest-path
+/// src-tauri/Cargo.toml --lib lab_pn532_soak -- --ignored --nocapture`
+///
+/// - `MICROFLOW_HW_SOAK_S` (default 1200): how long to poll.
+/// - `MICROFLOW_HW_POT`: also enable that analog channel, like the bench flow.
+#[test]
+#[ignore = "needs a board running StandardFirmata with a PN532 on I2C (bun run smoke:hardware)"]
+fn lab_pn532_soak() {
+    let address = std::env::var("MICROFLOW_HW_NFC").map_or(0x24, |address| {
+        let address = address.trim();
+        address
+            .strip_prefix("0x")
+            .map_or_else(|| address.parse::<u8>().ok(), |hex| u8::from_str_radix(hex, 16).ok())
+            .unwrap_or_else(|| panic!("bad MICROFLOW_HW_NFC {address:?}"))
+    });
+    let soak = Duration::from_secs(env_number("MICROFLOW_HW_SOAK_S", 1200));
+    let board = Board::connect();
+    let mut nodes =
+        vec![node("nfc", "Pn532", serde_json::json!({ "instance": "Pn532", "address": address, "pollIntervalMs": 300 }))];
+    if let Ok(pot) = std::env::var("MICROFLOW_HW_POT") {
+        nodes.push(node("pot", "Sensor", serde_json::json!({ "instance": "Sensor", "pin": format!("A{}", pot.trim()), "type": "analog", "threshold": 1 })));
+    }
+    board.apply(nodes);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let started = Instant::now();
+    let (mut replies_total, mut errors_total) = (0, 0);
+    while started.elapsed() < soak {
+        let from = board.link.lock().unwrap().received.len();
+        std::thread::sleep(Duration::from_secs(10));
+        let link = board.link.lock().unwrap();
+        let (replies, errors) =
+            (count(&link.received[from..], &[START_SYSEX, 0x77]), count(&link.received[from..], &[START_SYSEX, 0x71]));
+        // `D5 4B 00` (InListPassiveTarget: no target) as Firmata's 7-bit pairs.
+        let no_card = count(&link.received[from..], &[0x55, 0x01, 0x4B, 0x00, 0x00, 0x00]);
+        let bytes = link.received.len() - from;
+        drop(link);
+        replies_total += replies;
+        errors_total += errors;
+        let diagnostics = board.events.named("node-diagnostic").len();
+        eprintln!(
+            "{:>6.0} s: {replies} I2C replies ({no_card} \"no card\" responses), {errors} error strings, {diagnostics} node diagnostics so far",
+            started.elapsed().as_secs_f64()
+        );
+        if replies == 0 {
+            // Is the board itself still there, or only the reader gone?
+            eprintln!("no reply in 10 s; {bytes} bytes in from the board in that window");
+            let (start, asked) = {
+                let mut link = board.link.lock().unwrap();
+                link.port.write_all(&[START_SYSEX, PIN_STATE_QUERY, LED_PIN, END_SYSEX]).unwrap();
+                (link.received.len(), Instant::now())
+            };
+            std::thread::sleep(Duration::from_secs(2));
+            let link = board.link.lock().unwrap();
+            let answered = count(&link.received[start..], &[START_SYSEX, PIN_STATE_RESPONSE, LED_PIN]) > 0;
+            eprintln!(
+                "a pin-state query {} within {:.1?}; {} bytes in since",
+                if answered { "is answered" } else { "gets no answer" },
+                asked.elapsed(),
+                link.received.len() - start
+            );
+        }
+        assert!(replies > 0, "the PN532 stopped replying after {:.0?} ({replies_total} replies, {errors_total} error strings before)", started.elapsed());
+    }
+    eprintln!("still replying after {soak:?}: {replies_total} replies, {errors_total} error strings");
 }
 
 #[test]

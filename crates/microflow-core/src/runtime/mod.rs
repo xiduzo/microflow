@@ -1011,16 +1011,18 @@ impl FlowRuntime {
     /// Ask for `node_id`'s next poll: on its own cadence (engine clock, no
     /// drift), or a probe interval away while nothing answers its read.
     fn schedule_poll(&self, node_id: &str, poll: I2cPoll, reqs: &mut ScheduleRequests) {
-        let delay_ms = if self.no_ack.is_throttled(poll.read) {
-            i2c_throttle::PROBE_INTERVAL_MS
+        #[allow(clippy::cast_precision_loss)]
+        let due_ms = if self.no_ack.is_throttled(poll.read) {
+            self.now_ms + i2c_throttle::PROBE_INTERVAL_MS as f64
         } else {
             let origin = self.poll_origin.get(node_id).copied().unwrap_or(self.now_ms);
-            context::periodic_delay_ms(origin, self.now_ms, u64::from(poll.interval_ms))
+            context::periodic_due_ms(origin, self.now_ms, u64::from(poll.interval_ms))
         };
         reqs.timers.push(TimerRequest::Schedule {
             node_id: node_id.to_string(),
             method: I2C_POLL_METHOD.to_string(),
-            delay_ms,
+            delay_ms: context::delay_to_ms(due_ms, self.now_ms),
+            due_ms,
         });
     }
 
@@ -1445,7 +1447,7 @@ impl FlowRuntime {
                 TimerRequest::Cancel { node_id, method } => {
                     (Self::take_outstanding(&mut self.outstanding, &node_id, &method), None)
                 }
-                TimerRequest::Schedule { node_id, method, delay_ms } => {
+                TimerRequest::Schedule { node_id, method, delay_ms, due_ms } => {
                     let id = self.next_wakeup_id;
                     self.next_wakeup_id += 1;
                     // The previous timer for this `(node, method)`, if any, is
@@ -1460,7 +1462,7 @@ impl FlowRuntime {
                         self.outstanding.entry(node_id.clone()).or_default().insert(method.clone(), id);
                         None
                     };
-                    (previous, Some(Wakeup { id, node_id, method, delay_ms }))
+                    (previous, Some(Wakeup { id, node_id, method, delay_ms, due_ms }))
                 }
             };
             if let Some(old) = previous {
@@ -1897,8 +1899,9 @@ mod tests {
     }
 
     /// An I2C device never touches the board's sampling interval, whatever
-    /// its rate: the interval paces every analog report, and stays at the
-    /// firmware's 19 ms.
+    /// its rate: the interval paces every analog report, and is the analog
+    /// inputs' own — written once for the Sensor, and not again as the
+    /// devices are polled or leave.
     #[test]
     fn no_i2c_device_moves_the_sampling_interval() {
         use serde_json::json;
@@ -1911,7 +1914,8 @@ mod tests {
         written.extend(rt.wake("slow", I2C_POLL_METHOD).outbound_bytes);
         written.extend(rt.wake("fast", I2C_POLL_METHOD).outbound_bytes);
         written.extend(rt.update_flow(FlowUpdate { nodes: vec![pot], edges: vec![] }).outbound_bytes);
-        assert!(!contains(&written, &[0xF0, 0x7A]), "no SAMPLING_INTERVAL: {written:02X?}");
+        let intervals: Vec<&[u8]> = written.windows(5).filter(|w| w[..2] == [0xF0, 0x7A]).collect();
+        assert_eq!(intervals, [&[0xF0, 0x7A, 5, 0, 0xF7]], "one analog input's interval, once: {written:02X?}");
     }
 
     /// The recorded no-ACK traffic of a real board, replayed: after

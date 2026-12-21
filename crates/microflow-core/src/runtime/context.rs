@@ -19,6 +19,11 @@ pub type WakeupId = u64;
 
 /// A future self-callback a timer node asked for. The host arms a timer for
 /// `delay_ms`; when it fires it calls `FlowRuntime::wake(node_id, method)`.
+///
+/// `due_ms` is the same moment on the engine clock (the clock the host sets
+/// with `set_now`), to the fraction of a millisecond: `delay_ms` is the wait
+/// to it from the turn's `now`, rounded up to a whole one. A host whose
+/// timers are finer than a millisecond arms for `due_ms`.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
@@ -32,6 +37,7 @@ pub struct Wakeup {
     pub method: String,
     #[ts(type = "number")]
     pub delay_ms: u64,
+    pub due_ms: f64,
 }
 
 /// An outbound cloud call a node asked the host to perform (ADR-0009): the
@@ -266,8 +272,9 @@ impl Effects {
 /// its own methods.
 #[derive(Debug)]
 pub(super) enum TimerRequest {
-    /// Arm a future wake, in place of any pending one.
-    Schedule { node_id: String, method: String, delay_ms: u64 },
+    /// Arm a future wake, in place of any pending one: `delay_ms` from the
+    /// turn's `now`, which is `due_ms` on the engine clock.
+    Schedule { node_id: String, method: String, delay_ms: u64, due_ms: f64 },
     /// Cancel any pending wake.
     Cancel { node_id: String, method: String },
 }
@@ -290,18 +297,29 @@ pub struct ScheduleRequests {
     pub diagnostics: Vec<NodeDiagnostic>,
 }
 
-/// The wait, from `now_ms`, for the tick after the one nearest to `now_ms`, of
-/// a timer ticking every `period_ms` from `origin_ms`
-/// ([`RuntimeContext::schedule_periodic`]). Between half a period and a period
-/// and a half, and a whole number of milliseconds: rounded up, so the wakeup
-/// is never ahead of its tick.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub(super) fn periodic_delay_ms(origin_ms: f64, now_ms: f64, period_ms: u64) -> u64 {
+/// When the tick after the one nearest to `now_ms` is due, on the engine
+/// clock, for a timer ticking every `period_ms` from `origin_ms`
+/// ([`RuntimeContext::schedule_periodic`]): between half a period and a period
+/// and a half after `now_ms`.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn periodic_due_ms(origin_ms: f64, now_ms: f64, period_ms: u64) -> f64 {
     let period = period_ms.max(1) as f64;
     let elapsed = (now_ms - origin_ms).max(0.0);
     let this_tick = (elapsed / period).round();
-    let next_due = origin_ms + (this_tick + 1.0) * period;
-    (next_due - now_ms).ceil().max(1.0) as u64
+    origin_ms + (this_tick + 1.0) * period
+}
+
+/// The wait from `now_ms` to `due_ms` as a whole number of milliseconds:
+/// rounded up, so the wakeup is never ahead of its moment.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(super) fn delay_to_ms(due_ms: f64, now_ms: f64) -> u64 {
+    (due_ms - now_ms).ceil().max(1.0) as u64
+}
+
+/// The wait, from `now_ms`, for [`periodic_due_ms`].
+#[cfg(test)]
+pub(super) fn periodic_delay_ms(origin_ms: f64, now_ms: f64, period_ms: u64) -> u64 {
+    delay_to_ms(periodic_due_ms(origin_ms, now_ms, period_ms), now_ms)
 }
 
 /// Capabilities handed to a component for the duration of one dispatch call:
@@ -347,11 +365,13 @@ impl<'a> RuntimeContext<'a> {
     /// Ask the host to call back `dispatch_internal(method, …)` on this node
     /// after `delay_ms`. Replaces `std::thread::sleep` for timer nodes. A node
     /// has one wakeup per method: scheduling it again replaces the pending one.
+    #[allow(clippy::cast_precision_loss)]
     pub fn schedule_wakeup(&mut self, method: &str, delay_ms: u64) {
         self.requests.timers.push(TimerRequest::Schedule {
             node_id: self.node_id.to_string(),
             method: method.to_string(),
             delay_ms,
+            due_ms: self.now_ms + delay_ms as f64,
         });
     }
 
@@ -368,7 +388,13 @@ impl<'a> RuntimeContext<'a> {
     /// than half a period late has missed ticks: they are skipped, not sent in
     /// a burst, and the timer is back on its ticks with the next one.
     pub fn schedule_periodic(&mut self, method: &str, origin_ms: f64, period_ms: u64) {
-        self.schedule_wakeup(method, periodic_delay_ms(origin_ms, self.now_ms, period_ms));
+        let due_ms = periodic_due_ms(origin_ms, self.now_ms, period_ms);
+        self.requests.timers.push(TimerRequest::Schedule {
+            node_id: self.node_id.to_string(),
+            method: method.to_string(),
+            delay_ms: delay_to_ms(due_ms, self.now_ms),
+            due_ms,
+        });
     }
 
     /// Cancel a pending wakeup previously scheduled for this node + method
@@ -483,6 +509,7 @@ mod apply_tests {
                 node_id: "t".to_string(),
                 method: "_tick".to_string(),
                 delay_ms: 100,
+                due_ms: 100.0,
             }],
             cancellations: vec![7],
             cloud_requests: vec![CloudRequest {
@@ -631,7 +658,7 @@ mod wire_tests {
     #[test]
     fn effects_reach_the_webview_in_camel_case() {
         let effects = Effects {
-            wakeups: vec![Wakeup { id: 1, node_id: "node-1".into(), method: "tick".into(), delay_ms: 10 }],
+            wakeups: vec![Wakeup { id: 1, node_id: "node-1".into(), method: "tick".into(), delay_ms: 10, due_ms: 10.0 }],
             cloud_requests: vec![
                 request(CloudRequestKind::MqttPublish {
                     broker_id: "b1".into(),

@@ -38,7 +38,11 @@
 //!   still in flight when the port is handed to the runtime.
 //! - **Then the fast baud, where it is free.** A board on Microflow's firmware
 //!   that can switch its baud ([`MicroflowFeatures::BAUD`]) is asked to go to
-//!   [`FAST_BAUD`], on a host that switches in place. The board answers at the
+//!   [`FAST_BAUD`], on a host that switches in place and under the host's
+//!   [`FastBaud`] policy: by default only a board that keeps the baud across
+//!   a reset ([`MicroflowFeatures::BAUD_RESUME`]), since any other comes back
+//!   from a reset at the first baud, where a host left at the fast one cannot
+//!   hear it. The board answers at the
 //!   old baud and switches; the host follows and confirms at the new baud. A
 //!   switch nobody confirms is undone by the board after
 //!   [`BOARD_BAUD_REVERT_MS`], and by the host after
@@ -142,6 +146,19 @@ pub enum BaudSwitch {
     Reopen,
 }
 
+/// What a board's firmware can do about its serial baud
+/// ([`MicroflowFeatures`](super::MicroflowFeatures)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BaudSupport {
+    /// Nothing: the baud is the sketch's.
+    #[default]
+    Fixed,
+    /// It switches in a running session, and boots at the sketch's baud.
+    Switches,
+    /// It switches, and boots at the baud a host last confirmed.
+    SwitchesAndKeepsIt,
+}
+
 /// What the host's detection codec has decoded since the probe began (or
 /// since the last [`Action::SetBaud`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,8 +168,8 @@ pub struct Observed {
     /// The analog-mapping response — the last answer the probe asks for — has
     /// been decoded.
     pub analog_mapping: bool,
-    /// The board advertises the baud switch ([`observe_codec`]).
-    pub baud_switch: bool,
+    /// What the board advertises about its baud ([`observe_codec`]).
+    pub baud_support: BaudSupport,
     /// The board's last answer to a baud request ([`observe_codec`]).
     pub baud_ack: Option<u32>,
 }
@@ -208,34 +225,63 @@ enum Phase {
     BaudRevert { baud: usize, until_ms: f64 },
 }
 
+/// Which boards the probe switches to [`FAST_BAUD`] after the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FastBaud {
+    /// None: every board stays at the baud it answered at.
+    #[default]
+    Never,
+    /// A board that boots at the fast baud again after a reset
+    /// ([`MicroflowFeatures::BAUD_RESUME`](super::MicroflowFeatures::BAUD_RESUME)),
+    /// so a reset in the middle of the session does not lose it.
+    WhenItSurvivesAReset,
+    /// Every board that can switch. One that cannot keep the baud comes back
+    /// from a reset at the first baud, which a host at the fast one cannot
+    /// hear: the session is lost until the port is opened again.
+    Whenever,
+}
+
 /// One probe of one open port. See the module docs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
     switch: BaudSwitch,
-    fast_baud: bool,
+    fast_baud: FastBaud,
     phase: Phase,
 }
 
 impl Probe {
     #[must_use]
     pub fn new(switch: BaudSwitch) -> Self {
-        Self { switch, fast_baud: false, phase: Phase::Start { baud: 0 } }
+        Self { switch, fast_baud: FastBaud::Never, phase: Phase::Start { baud: 0 } }
     }
 
-    /// Switch a board that can to [`FAST_BAUD`] after the handshake (see the
-    /// module docs). Off by default: a board that resets mid-session comes
-    /// back at the first baud, which a host left at the fast one cannot hear
-    /// (`docs/proposals/firmata-i2c-speed.md`, "Open before default-on").
+    /// Switch the boards `policy` names to [`FAST_BAUD`] after the handshake
+    /// (see the module docs).
+    #[must_use]
+    pub fn with_fast_baud(mut self, policy: FastBaud) -> Self {
+        self.fast_baud = policy;
+        self
+    }
+
+    /// Switch every board that can to [`FAST_BAUD`] ([`FastBaud::Whenever`]).
     #[must_use]
     pub fn switching_to_fast_baud(self) -> Self {
-        self.switching_to_fast_baud_if(true)
+        self.with_fast_baud(FastBaud::Whenever)
     }
 
     /// [`switching_to_fast_baud`](Self::switching_to_fast_baud) when `enabled`.
     #[must_use]
-    pub fn switching_to_fast_baud_if(mut self, enabled: bool) -> Self {
-        self.fast_baud = enabled;
-        self
+    pub fn switching_to_fast_baud_if(self, enabled: bool) -> Self {
+        self.with_fast_baud(if enabled { FastBaud::Whenever } else { FastBaud::Never })
+    }
+
+    /// Whether the policy takes a board that advertises what `observed` holds.
+    fn takes(&self, observed: Observed) -> bool {
+        match self.fast_baud {
+            FastBaud::Never => false,
+            FastBaud::WhenItSurvivesAReset => observed.baud_support == BaudSupport::SwitchesAndKeepsIt,
+            FastBaud::Whenever => observed.baud_support != BaudSupport::Fixed,
+        }
     }
 
     /// One step. `now_ms` is any monotonic clock; `observed` is what the
@@ -298,10 +344,7 @@ impl Probe {
                 if !(observed.analog_mapping || now_ms >= deadline_ms) {
                     return Action::Poll { delay_ms: POLL_MS };
                 }
-                if self.fast_baud
-                    && self.switch == BaudSwitch::InPlace
-                    && observed.baud_switch
-                    && BAUD_RATES[baud] != FAST_BAUD
+                if self.switch == BaudSwitch::InPlace && self.takes(observed) && BAUD_RATES[baud] != FAST_BAUD
                 {
                     self.phase = Phase::BaudAck { baud, deadline_ms: now_ms + f64::from(BAUD_ACK_TIMEOUT_MS) };
                     return Action::RequestBaud { baud: FAST_BAUD };
@@ -355,7 +398,12 @@ impl Probe {
 /// answer to a baud request. A host that switches in place calls this after
 /// every feed.
 pub fn observe_codec(observed: &mut Observed, codec: &super::FirmataClient) {
-    observed.baud_switch = codec.microflow_features().baud();
+    let features = codec.microflow_features();
+    observed.baud_support = match (features.baud(), features.baud_resume()) {
+        (true, true) => BaudSupport::SwitchesAndKeepsIt,
+        (true, false) => BaudSupport::Switches,
+        (false, _) => BaudSupport::Fixed,
+    };
     observed.baud_ack = codec.baud_ack;
 }
 
@@ -386,7 +434,14 @@ mod tests {
         board: &mut ScriptedBoard,
         switch: BaudSwitch,
     ) -> (Action, f64, FirmataClient, Vec<(f64, Action)>) {
-        let mut probe = Probe::new(switch).switching_to_fast_baud();
+        run_probe(board, switch, Probe::new(switch).switching_to_fast_baud())
+    }
+
+    fn run_probe(
+        board: &mut ScriptedBoard,
+        switch: BaudSwitch,
+        mut probe: Probe,
+    ) -> (Action, f64, FirmataClient, Vec<(f64, Action)>) {
         let mut client = FirmataClient::new();
         let mut observed = Observed::default();
         let mut now = 0.0;
@@ -559,7 +614,8 @@ mod tests {
     #[test]
     fn a_probe_switches_the_baud_only_when_asked_to() {
         let mut probe = Probe::new(BaudSwitch::InPlace);
-        let done = Observed { firmware: true, analog_mapping: true, baud_switch: true, baud_ack: None };
+        let done =
+            Observed { firmware: true, analog_mapping: true, baud_support: BaudSupport::SwitchesAndKeepsIt, baud_ack: None };
         let mut now = 0.0;
         let outcome = loop {
             let action = probe.advance(now, done);
@@ -569,6 +625,30 @@ mod tests {
             now += 10.0;
         };
         assert_eq!(outcome, Action::Connected { baud: FIRST_BAUD });
+    }
+
+    /// The policy a host runs by default: the fast baud for a board that
+    /// comes back at it after a reset, and for no other.
+    #[test]
+    fn only_a_board_that_keeps_the_baud_across_a_reset_is_switched_by_default() {
+        use crate::firmata::MicroflowFeatures as F;
+        let by_default = || Probe::new(BaudSwitch::InPlace).with_fast_baud(FastBaud::WhenItSurvivesAReset);
+        let switch_only = F::STREAMS | F::I2C_CLOCK | F::BAUD;
+
+        let mut keeps_it = ScriptedBoard::nano(57_600).microflow(switch_only | F::BAUD_RESUME);
+        let (outcome, ..) = run_probe(&mut keeps_it, BaudSwitch::InPlace, by_default());
+        assert_eq!(outcome, Action::Connected { baud: FAST_BAUD });
+
+        let mut loses_it = ScriptedBoard::nano(57_600).microflow(switch_only);
+        let (outcome, _, _, log) = run_probe(&mut loses_it, BaudSwitch::InPlace, by_default());
+        assert_eq!(outcome, Action::Connected { baud: FIRST_BAUD });
+        assert!(!log.iter().any(|(_, a)| matches!(a, Action::RequestBaud { .. })), "never asked: {log:?}");
+        assert_eq!(loses_it.sketch_baud(), Some(FIRST_BAUD));
+
+        // Told to switch whatever the board keeps, the probe does.
+        let mut forced = ScriptedBoard::nano(57_600).microflow(switch_only);
+        let (outcome, ..) = run(&mut forced);
+        assert_eq!(outcome, Action::Connected { baud: FAST_BAUD });
     }
 
     #[test]

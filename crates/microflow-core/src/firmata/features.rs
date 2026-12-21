@@ -44,6 +44,9 @@ impl MicroflowFeatures {
     pub const I2C_CLOCK: u8 = 0x02;
     /// `MICROFLOW_BAUD`: the serial baud switches in a running session.
     pub const BAUD: u8 = 0x04;
+    /// A confirmed baud survives a reset: the board boots at it and announces
+    /// there, and goes back to 57600 when no host confirms it again.
+    pub const BAUD_RESUME: u8 = 0x08;
 
     #[must_use]
     pub fn from_bits(bits: u8) -> Self {
@@ -60,6 +63,10 @@ impl MicroflowFeatures {
     #[must_use]
     pub fn baud(self) -> bool {
         self.0 & Self::BAUD != 0
+    }
+    #[must_use]
+    pub fn baud_resume(self) -> bool {
+        self.0 & Self::BAUD_RESUME != 0
     }
 }
 

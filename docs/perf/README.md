@@ -14,6 +14,7 @@ break. Each document describes the system as it stands.
 | [06-desktop-ipc-batch.md](06-desktop-ipc-batch.md) | How one runtime turn reaches the webview on desktop, and what ordering is guaranteed. |
 | [07-generated-wire-types.md](07-generated-wire-types.md) | Where the cross-language wire types come from and what guards them against drift. |
 | [08-wasm-error-seam.md](08-wasm-error-seam.md) | The fault taxonomy for calls into the wasm runtime, and where each class is routed. |
+| [09-host-timing.md](09-host-timing.md) | When a timer fires and how old an analog value is on the desktop: the timer thread, exact due times, the sampling interval, the link's baud. |
 
 ## Reference points
 

@@ -8,7 +8,7 @@
 
 use super::port_monitor::PortMonitor;
 use super::types::{BoardState, PinInfo};
-use microflow_core::firmata::probe::{self, Action, BaudSwitch, Observed, Probe};
+use microflow_core::firmata::probe::{self, Action, BaudSwitch, FastBaud, Observed, Probe};
 use microflow_core::firmata::FirmataClient;
 use std::time::{Duration, Instant};
 
@@ -102,15 +102,22 @@ pub(super) struct Found {
 /// Run the shared handshake on an open port. `None` when no Firmata answered
 /// or the port failed.
 pub(super) fn run_probe(port: &mut impl ProbePort) -> Option<Found> {
-    run_probe_with(port, Probe::new(BaudSwitch::InPlace).switching_to_fast_baud_if(fast_baud_enabled()))
+    run_probe_with(port, Probe::new(BaudSwitch::InPlace).with_fast_baud(fast_baud_policy()))
 }
 
-/// Whether the probe switches Microflow's firmware to the fast baud
-/// (`probe::FAST_BAUD`): `MICROFLOW_FAST_BAUD=1`. Off by default until a
-/// board that resets mid-session is reconnected at the first baud (see
-/// `Probe::switching_to_fast_baud`).
-pub(super) fn fast_baud_enabled() -> bool {
-    std::env::var("MICROFLOW_FAST_BAUD").is_ok_and(|v| v == "1")
+/// Which boards the probe switches to the fast baud (`probe::FAST_BAUD`).
+/// By default the ones that keep it across a reset
+/// ([`FastBaud::WhenItSurvivesAReset`]: Microflow's firmware from 2.7), whose
+/// session the actor keeps alive through one (`runtime::host`).
+/// `MICROFLOW_FAST_BAUD=0` leaves every board at the baud it answered at;
+/// `MICROFLOW_FAST_BAUD=1` also switches a board that comes back from a reset
+/// at 57600, where the session cannot hear it.
+pub(super) fn fast_baud_policy() -> FastBaud {
+    match std::env::var("MICROFLOW_FAST_BAUD").as_deref() {
+        Ok("0") => FastBaud::Never,
+        Ok("1") => FastBaud::Whenever,
+        _ => FastBaud::WhenItSurvivesAReset,
+    }
 }
 
 /// [`run_probe`] with a probe of the caller's (the hardware smoke tests pick

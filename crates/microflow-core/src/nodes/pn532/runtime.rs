@@ -18,6 +18,11 @@
 //! read — that RDY-poll is what keeps the PN532 from clock-stretching long
 //! enough to wedge a no-timeout AVR `Wire` bus (see `docs/PN532_NFC.md`).
 //!
+//! The wait for a card is a **one-byte status read** ([`STATUS_READ_LEN`]): the
+//! module prefixes every read with its status byte and keeps the frame until it
+//! is read in full, so the frame is fetched ([`RESP_READ_LEN`]) only once that
+//! byte says ready. An empty field costs 9 wire bytes a poll, not 55.
+//!
 //! ## Scope (V1)
 //! Reads the UID of one ISO14443-A target (Mifare/NTAG) and emits it as an
 //! uppercase hex string on the `value` handle, firing on change. Codegen is not
@@ -40,6 +45,17 @@ const SAM_CONFIGURATION: &[u8] = &[0xD4, 0x14, 0x01, 0x14, 0x01];
 /// 106 kbps ISO14443 type A (`BrTy=00`).
 const IN_LIST_PASSIVE_TARGET: &[u8] = &[0xD4, 0x4A, 0x01, 0x00];
 
+/// `RFConfiguration` payload (`TFI + PD`), item `0x05` (`MaxRetries`):
+/// `MxRtyATR = 0xFF` (the default), `MxRtyPSL = 0x01` (the default) and
+/// `MxRtyPassiveActivation =` [`PASSIVE_ACTIVATION_RETRIES`]. The default `0xFF`
+/// retries forever: with no card, `InListPassiveTarget` would never answer and
+/// every cycle would write the next one over a command still running, which
+/// wedges the module (it ends up holding SCL low). With a bound, each command
+/// ends in a "no target" response before the next is written.
+const RF_CONFIGURATION_RETRIES: &[u8] = &[0xD4, 0x32, 0x05, 0xFF, 0x01, PASSIVE_ACTIVATION_RETRIES];
+/// Passive activation attempts per `InListPassiveTarget`.
+const PASSIVE_ACTIVATION_RETRIES: u8 = 0x10;
+
 /// TFI byte for a PN532 → host frame. The host → PN532 direction is `0xD4`.
 const TFI_FROM_PN532: u8 = 0xD5;
 /// Response code for `InListPassiveTarget` (`command + 1`).
@@ -48,8 +64,11 @@ const RESP_IN_LIST: u8 = 0x4B;
 /// Bytes to read when consuming the `SAMConfiguration` ACK: status byte + the
 /// 6-byte ACK frame (`00 00 FF 00 FF 00`).
 const ACK_READ_LEN: i32 = 7;
-/// Bytes to read when polling for the `InListPassiveTarget` response: status byte
-/// + up to a 23-byte response (enough for a 7-byte NTAG/Ultralight UID).
+/// Bytes to read when asking whether a frame is ready: the status byte alone.
+/// The frame stays with the module until a longer read takes it.
+const STATUS_READ_LEN: i32 = 1;
+/// Bytes to read when fetching a ready frame after `InListPassiveTarget`: status
+/// byte + up to a 23-byte response (enough for a 7-byte NTAG/Ultralight UID).
 const RESP_READ_LEN: i32 = 24;
 
 /// One-shot delay after power-on / `i2c_config` before the first command, so the
@@ -58,10 +77,11 @@ const BOOT_DELAY_MS: u64 = 50;
 /// Gap between writing a command and reading its reply — the PN532 ACKs within
 /// ~1 ms; this gives `StandardFirmata`'s async write→reply room to sequence.
 const SETTLE_MS: u64 = 5;
-/// Gap between successive response-poll reads (and the read watchdog): short, so
-/// the device is never asked to stretch the clock while we wait.
+/// Gap between a not-ready status and the next status read (and the read
+/// watchdog): short, so the device is never asked to stretch the clock while we
+/// wait.
 const READ_GAP_MS: u64 = 20;
-/// Response-poll reads before giving up this cycle and re-issuing the command.
+/// Not-ready reads before giving up this cycle and re-issuing the command.
 /// Bounds the fast poll loop when no card is in the field (`~MAX × READ_GAP`).
 const MAX_READ_ATTEMPTS: u8 = 8;
 
@@ -73,15 +93,22 @@ enum St {
     Start,
     /// SAM frame written; the next tick issues the ACK read.
     SamSettle,
-    /// ACK read issued; the next reply (skip-validated) starts polling.
+    /// ACK read issued; the next reply (skip-validated) bounds the retries.
     SamRead,
+    /// `RFConfiguration` written; the next tick issues the ACK read.
+    RetriesSettle,
+    /// ACK read issued; the next reply (skip-validated) starts polling.
+    RetriesRead,
     /// Between poll cycles: the next tick writes a fresh `InListPassiveTarget`.
     /// Detection is one-shot, so every cycle must re-issue the command — not just
     /// re-read, or a card is only ever detected once.
     PollIdle,
-    /// `InListPassiveTarget` written; the next tick issues the response read.
+    /// `InListPassiveTarget` written, or the module was not ready: the next tick
+    /// issues a status read.
     PollSettle,
-    /// Response read issued; the next reply is parsed for a UID.
+    /// Status read issued; the next reply says whether a frame is ready.
+    PollStatus,
+    /// Frame read issued; the next reply is parsed for a UID.
     PollRead,
 }
 
@@ -89,7 +116,7 @@ pub(crate) struct Pn532 {
     base: ComponentBase,
     config: Pn532Config,
     state: St,
-    /// Consecutive not-ready / ACK-only response reads this poll cycle.
+    /// Not-ready statuses and frames that were not the response, this poll cycle.
     read_attempts: u8,
 }
 
@@ -141,10 +168,11 @@ impl Pn532 {
         match self.state {
             St::Start | St::SamRead => self.send_sam(ctx),
             St::SamSettle => self.read(ctx, ACK_READ_LEN, St::SamRead),
-            // Idle → (re)issue the detection command; a PollRead tick is the
-            // watchdog after a lost reply — both re-write `InListPassiveTarget`.
-            St::PollIdle | St::PollRead => self.send_poll(ctx),
-            St::PollSettle => self.read(ctx, RESP_READ_LEN, St::PollRead),
+            St::RetriesSettle => self.read(ctx, ACK_READ_LEN, St::RetriesRead),
+            // Idle → (re)issue the detection command; a tick with a read out is
+            // the watchdog after a lost reply — both re-write `InListPassiveTarget`.
+            St::RetriesRead | St::PollIdle | St::PollStatus | St::PollRead => self.send_poll(ctx),
+            St::PollSettle => self.read(ctx, STATUS_READ_LEN, St::PollStatus),
         }
     }
 
@@ -155,16 +183,43 @@ impl Pn532 {
     fn reply(&mut self, bytes: &[u8], ctx: &mut RuntimeContext) -> Result<(), RuntimeError> {
         match self.state {
             // SAM ACK/response is not validated — any reply means the module
-            // accepted the config; start looking for a card.
+            // accepted the config; bound its retries, then look for a card.
             St::SamRead => {
                 ctx.cancel_wakeup("_tick");
+                self.send(ctx, RF_CONFIGURATION_RETRIES, St::RetriesSettle)
+            }
+            St::RetriesRead => {
+                ctx.cancel_wakeup("_tick");
                 self.send_poll(ctx)
+            }
+            St::PollStatus => {
+                ctx.cancel_wakeup("_tick");
+                // The status byte alone: ready means a frame waits to be read.
+                if bytes.first().is_some_and(|status| status & 0x01 != 0) {
+                    self.read(ctx, RESP_READ_LEN, St::PollRead)
+                } else {
+                    self.wait_or_give_up(ctx);
+                    Ok(())
+                }
             }
             St::PollRead => {
                 ctx.cancel_wakeup("_tick");
                 self.handle_poll_reply(bytes, ctx)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The response is not here yet. Ask for the status again after a gap,
+    /// bounded so an empty field doesn't spin — then re-issue the command next
+    /// cycle.
+    fn wait_or_give_up(&mut self, ctx: &mut RuntimeContext) {
+        self.read_attempts = self.read_attempts.saturating_add(1);
+        if self.read_attempts >= MAX_READ_ATTEMPTS {
+            self.schedule_next_poll(ctx);
+        } else {
+            self.state = St::PollSettle;
+            ctx.schedule_wakeup("_tick", READ_GAP_MS);
         }
     }
 
@@ -181,16 +236,17 @@ impl Pn532 {
                 self.schedule_next_poll(ctx);
                 Ok(())
             }
-            // The response for this poll isn't here yet (RDY clear, or we read the
-            // ACK / a leftover SAM response). Read again shortly, bounded so an
-            // empty field doesn't spin — then re-issue the command next cycle.
+            // The frame was the command's ACK: the response comes next, so ask
+            // for the status at once. Counted, so a module that only ever ACKs
+            // cannot hold the loop.
+            Reply::Ack if self.read_attempts + 1 < MAX_READ_ATTEMPTS => {
+                self.read_attempts += 1;
+                self.read(ctx, STATUS_READ_LEN, St::PollStatus)
+            }
+            // Not the response for this poll (RDY clear after all, a leftover
+            // SAM response, a NACK, a damaged frame).
             Reply::NotReady | Reply::Ack | Reply::Nack | Reply::Malformed => {
-                self.read_attempts = self.read_attempts.saturating_add(1);
-                if self.read_attempts >= MAX_READ_ATTEMPTS {
-                    self.schedule_next_poll(ctx);
-                } else {
-                    self.read(ctx, RESP_READ_LEN, St::PollRead)?;
-                }
+                self.wait_or_give_up(ctx);
                 Ok(())
             }
         }
@@ -446,11 +502,16 @@ mod tests {
             vec![0x00, 0x00, 0xFF, 0x04, 0xFC, 0xD4, 0x4A, 0x01, 0x00, 0xE1, 0x00],
             "`InListPassiveTarget` frame",
         );
+        assert_eq!(
+            build_frame(RF_CONFIGURATION_RETRIES),
+            vec![0x00, 0x00, 0xFF, 0x06, 0xFA, 0xD4, 0x32, 0x05, 0xFF, 0x01, 0x10, 0xE5, 0x00],
+            "`RFConfiguration` MaxRetries frame",
+        );
     }
 
     #[test]
     fn build_frame_checksums_satisfy_the_zero_sum_property() {
-        for payload in [SAM_CONFIGURATION, IN_LIST_PASSIVE_TARGET, &[0xD5, 0x4B, 0x00][..]] {
+        for payload in [SAM_CONFIGURATION, IN_LIST_PASSIVE_TARGET, RF_CONFIGURATION_RETRIES, &[0xD5, 0x4B, 0x00][..]] {
             let f = build_frame(payload);
             let len = f[3];
             let lcs = f[4];
@@ -590,12 +651,26 @@ mod tests {
         let out = h.tick(&mut n);
         assert!(!contains(&out, &sam) && !contains(&out, &poll), "second tick only reads");
 
-        // ACK reply → writes `InListPassiveTarget`.
+        // ACK reply → bounds the passive activation retries.
+        let retries = h.client.encode_i2c_write(addr, &build_frame(RF_CONFIGURATION_RETRIES));
         let out = h.reply(&mut n, &[0x01, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00]);
-        assert!(contains(&out, &poll), "SAM reply must write `InListPassiveTarget`, got {out:02X?}");
+        assert!(contains(&out, &retries), "SAM reply must write `RFConfiguration`, got {out:02X?}");
 
-        // tick: issues the response read.
-        h.tick(&mut n);
+        // tick: its ACK read; the ACK → writes `InListPassiveTarget`.
+        let out = h.tick(&mut n);
+        assert!(!contains(&out, &retries) && !contains(&out, &poll), "the tick only reads");
+        let out = h.reply(&mut n, &[0x01, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00]);
+        assert!(contains(&out, &poll), "the retries ACK must write `InListPassiveTarget`, got {out:02X?}");
+
+        // tick: asks for the status. Ready → the frame is read: the ACK.
+        let status = h.client.encode_i2c_read(addr, STATUS_READ_LEN);
+        let frame = h.client.encode_i2c_read(addr, RESP_READ_LEN);
+        assert_eq!(h.tick(&mut n), status, "the wait is a one-byte status read");
+        assert_eq!(h.reply(&mut n, &[0x01]), frame, "a ready status fetches the frame");
+
+        // The ACK → the status again, at once; ready → the response is read.
+        assert_eq!(h.reply(&mut n, &[0x01, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00]), status);
+        assert_eq!(h.reply(&mut n, &[0x01]), frame);
 
         // Response reply with a card → emits the UID hex string.
         h.reply(&mut n, &in_list_response(&[0x04, 0xA2, 0xB1, 0xC3]));
@@ -603,18 +678,51 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_field_is_polled_with_status_reads_alone() {
+        let mut h = Harness::new();
+        let mut n = node();
+        let addr = i32::from(Pn532Config::default().address);
+        let status = h.client.encode_i2c_read(addr, STATUS_READ_LEN);
+        let poll = h.client.encode_i2c_write(addr, &build_frame(IN_LIST_PASSIVE_TARGET));
+
+        // The command is written and acknowledged; no card ever comes.
+        n.state = St::PollIdle;
+        assert!(contains(&h.tick(&mut n), &poll));
+        h.tick(&mut n);
+        h.reply(&mut n, &[0x01]);
+        h.reply(&mut n, &[0x01, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00]);
+
+        // Every wait from here is the status byte, a gap apart, until the cycle
+        // gives up and the command is due again.
+        let mut reads = 0;
+        while n.state != St::PollIdle {
+            assert_eq!(n.state, St::PollStatus);
+            assert!(h.reply(&mut n, &[0x00]).is_empty(), "a not-ready status reads nothing at once");
+            if n.state == St::PollSettle {
+                assert_eq!(h.tick(&mut n), status, "the next wait is a status read");
+            }
+            reads += 1;
+            assert!(reads <= MAX_READ_ATTEMPTS, "the loop is bounded");
+        }
+        assert_eq!(n.read_attempts, 0);
+        assert!(contains(&h.tick(&mut n), &poll), "the next cycle re-issues the command");
+    }
+
+    #[test]
     fn re_reads_when_the_response_is_not_ready_then_gives_up_and_repolls() {
         let mut h = Harness::new();
         let mut n = node();
-        // Force into the response-read state.
-        n.state = St::PollRead;
+        // Force into the status-read state.
+        n.state = St::PollStatus;
 
-        // A not-ready read re-issues a read (stays in the poll loop).
+        // A not-ready status waits a gap, then asks again (stays in the poll loop).
         let out = h.reply(&mut n, &[0x00]); // status bit clear
+        assert!(out.is_empty(), "a not-ready status reads nothing at once");
+        assert_eq!(n.state, St::PollSettle);
         let addr = i32::from(Pn532Config::default().address);
-        let read = h.client.encode_i2c_read(addr, RESP_READ_LEN);
-        assert!(contains(&out, &read), "not-ready reply must read again, got {out:02X?}");
-        assert_eq!(n.state, St::PollRead);
+        let read = h.client.encode_i2c_read(addr, STATUS_READ_LEN);
+        assert_eq!(h.tick(&mut n), read, "the next tick asks for the status again");
+        assert_eq!(n.state, St::PollStatus);
 
         // After MAX_READ_ATTEMPTS not-ready reads, it stops looping and schedules
         // the next poll cycle instead (bounds the spin on an empty field).
@@ -646,7 +754,9 @@ mod tests {
         assert!(contains(&out, &poll), "next cycle must re-issue `InListPassiveTarget`, got {out:02X?}");
         assert_eq!(n.state, St::PollSettle);
 
-        h.tick(&mut n); // PollSettle → issue the response read
+        h.tick(&mut n); // PollSettle → ask for the status
+        h.reply(&mut n, &[0x01]); // ready → the frame is read
+        assert_eq!(n.state, St::PollRead);
         h.reply(&mut n, &in_list_response(&[0x11, 0x22, 0x33, 0x44]));
         assert_eq!(h.emitted_value(), Some(ComponentValue::String("11223344".to_string())));
     }

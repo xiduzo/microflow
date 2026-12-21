@@ -22,9 +22,15 @@
 //! analog report, so one slow sensor would slow every analog input. Instead the
 //! runtime polls each device with a read-once request on its own interval (an
 //! engine-clock timer per polling node, `FlowRuntime::poll_i2c`), and the
-//! sampling interval stays at the firmware's 19 ms. The plan names the polls
-//! that start (new, or a changed read or interval) and stop; a poll that did
-//! not change keeps its timer and its cadence.
+//! sampling interval belongs to the analog inputs alone. The plan names the
+//! polls that start (new, or a changed read or interval) and stop; a poll that
+//! did not change keeps its timer and its cadence.
+//!
+//! The sampling interval is how old an analog value can be when it reaches the
+//! flow, so the plan sets it as short as the link carries
+//! ([`analog_sampling_interval_ms`]): 5 ms for one analog input, longer as
+//! more of them share the link, and the firmware's 19 ms from four up and
+//! with none. It is written in the arm phase, ahead of the reporting it paces.
 //!
 //! The plan is a **diff**: the bus config is written, and a poll restarted,
 //! only when it differs from what the board already holds ([`AppliedBus`]). An
@@ -72,11 +78,47 @@ pub const I2C_FAST_KHZ: u16 = 400;
 /// The I2C bus clock (kHz) otherwise (`Wire`'s default).
 pub const I2C_STANDARD_KHZ: u16 = 100;
 
-/// What the runtime last put on the board's I2C bus — the previous state
-/// [`plan_board`] diffs the desired one against. The default is a board fresh
-/// from reset: no bus config, nothing polled.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// The sampling interval (ms) of a board fresh from reset: `StandardFirmata`'s.
+pub const FIRMWARE_SAMPLING_INTERVAL_MS: u16 = 19;
+
+/// The shortest sampling interval (ms) the plan asks for: one analog input's.
+pub const FASTEST_SAMPLING_INTERVAL_MS: u16 = 5;
+
+/// The sampling interval (ms) for a board reporting `analog_inputs` analog
+/// pins: [`FASTEST_SAMPLING_INTERVAL_MS`] for each of them, up to the
+/// firmware's own.
+///
+/// Every reporting pin sends 3 bytes per interval, and a 57600-baud link
+/// carries 5760 a second for everything the board says. Measured on a Nano
+/// (CH340) as the median round trip of a query sent alongside, 4.7 ms with
+/// one pin at 19 ms: one pin at 10 ms adds 0.1 ms to it and at 5 ms 0.8 ms;
+/// two pins at 10 ms add 0.2 ms and at 5 ms 1.4 ms (p99 12 ms, from 8); four
+/// pins at 5 ms add 3.7 ms. At 2 ms one pin's reports reach the host in clumps
+/// up to 22 ms apart: later than at 19 ms. So the analog inputs together get
+/// about a tenth of the link, 600 bytes/s, shared.
+#[must_use]
+pub fn analog_sampling_interval_ms(analog_inputs: usize) -> u16 {
+    let shared = u16::try_from(analog_inputs).unwrap_or(u16::MAX).saturating_mul(FASTEST_SAMPLING_INTERVAL_MS);
+    if analog_inputs == 0 {
+        FIRMWARE_SAMPLING_INTERVAL_MS
+    } else {
+        shared.min(FIRMWARE_SAMPLING_INTERVAL_MS)
+    }
+}
+
+/// The sampling interval the board should hold for `desired`.
+fn wanted_sampling_interval(desired: &DesiredBoard) -> u16 {
+    analog_sampling_interval_ms(desired.report.values().filter(|&&is_analog| is_analog).count())
+}
+
+/// What the runtime last put on the board beyond its reporting set — the
+/// previous state [`plan_board`] diffs the desired one against. The default is
+/// a board fresh from reset: no bus config, nothing polled, the firmware's
+/// sampling interval.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedBus {
+    /// The sampling interval (ms) the board holds.
+    pub sampling_interval_ms: u16,
     /// The `I2C_CONFIG` read-delay (µs) on the board; `None` = never configured.
     pub i2c_config_delay: Option<i32>,
     /// The bus clock (kHz) that config set, if the firmware takes one.
@@ -90,11 +132,23 @@ impl AppliedBus {
     #[must_use]
     pub fn after(&self, desired: &DesiredBoard) -> Self {
         Self {
+            sampling_interval_ms: wanted_sampling_interval(desired),
             // A bus nothing listens on is forgotten, so the next I2C node
             // configures it again (and gets its pins back in I2C mode).
             i2c_config_delay: wanted_i2c_delay(desired),
             i2c_clock_khz: wanted_i2c_delay(desired).and(desired.i2c_clock_khz),
             i2c_polls: desired.i2c_polls.clone(),
+        }
+    }
+}
+
+impl Default for AppliedBus {
+    fn default() -> Self {
+        Self {
+            sampling_interval_ms: FIRMWARE_SAMPLING_INTERVAL_MS,
+            i2c_config_delay: None,
+            i2c_clock_khz: None,
+            i2c_polls: BTreeMap::new(),
         }
     }
 }
@@ -127,6 +181,10 @@ pub struct BoardPlan {
     /// one ([`DesiredBoard::i2c_clock_khz`]).
     pub i2c_config_clock: Option<u16>,
     // --- arm phase (after per-node initialize) ---
+    /// The sampling interval (ms) to set, when the analog inputs want another
+    /// than the board holds ([`analog_sampling_interval_ms`]). Ahead of the
+    /// analog enables, so a new input reports on it from its first report.
+    pub sampling_interval_ms: Option<u16>,
     /// Analog channels to start reporting (pin numbers; independent per channel).
     /// After initialize, so the first report reads the pin as an analog input.
     pub analog_enable: Vec<u8>,
@@ -251,6 +309,11 @@ impl BoardPlan {
     /// Emit the **arm** phase: switch reporting on. Runs *after* per-node
     /// initialize, so each input pin is in its mode before it reports.
     pub fn encode_arm(&self, writer: &mut impl BoardWriter) {
+        if let Some(interval) = self.sampling_interval_ms {
+            if let Err(e) = writer.sampling_interval(i32::from(interval)) {
+                log::warn!("sampling interval ({interval} ms) failed: {e}");
+            }
+        }
         for &pin in &self.analog_enable {
             // A failure here (pin not flagged analog in the seeded table) means
             // the board will never stream this pin — surface it; a silent drop
@@ -318,6 +381,10 @@ pub fn plan_board(prev_report: &HashMap<u8, bool>, prev_bus: &AppliedBus, desire
     let digital_enable = sorted(needed.difference(&prev).map(|&p| p * 8).collect());
     let digital_disable = sorted(prev.difference(&needed).map(|&p| p * 8).collect());
 
+    // The sampling interval, only when the board holds another.
+    let wanted_interval = wanted_sampling_interval(desired);
+    let sampling_interval_ms = (prev_bus.sampling_interval_ms != wanted_interval).then_some(wanted_interval);
+
     // The bus config, only when the board does not hold it already.
     let held = |delay: i32| prev_bus.i2c_config_delay == Some(delay) && prev_bus.i2c_clock_khz == desired.i2c_clock_khz;
     let i2c_config_delay = wanted_i2c_delay(desired).filter(|&delay| !held(delay));
@@ -338,6 +405,7 @@ pub fn plan_board(prev_report: &HashMap<u8, bool>, prev_bus: &AppliedBus, desire
         digital_disable,
         i2c_config_delay,
         i2c_config_clock,
+        sampling_interval_ms,
         analog_enable,
         digital_enable,
         i2c_polls_started,
@@ -388,7 +456,38 @@ mod tests {
         // Re-applying the same reporting set + no I2C ⇒ an all-empty plan (no bytes).
         let set = report(&[(2, false), (14, true)]);
         let desired = DesiredBoard { report: set.clone(), ..Default::default() };
-        assert_eq!(plan_board(&set, &AppliedBus::default(), &desired), BoardPlan::default());
+        let applied = AppliedBus::default().after(&desired);
+        assert_eq!(plan_board(&set, &applied, &desired), BoardPlan::default());
+    }
+
+    #[test]
+    fn the_sampling_interval_is_shared_by_the_analog_inputs() {
+        let intervals: Vec<u16> = (0..=5).map(analog_sampling_interval_ms).collect();
+        assert_eq!(intervals, [19, 5, 10, 15, 19, 19], "none, then one to five analog inputs");
+        assert_eq!(analog_sampling_interval_ms(usize::MAX), FIRMWARE_SAMPLING_INTERVAL_MS);
+    }
+
+    #[test]
+    fn the_sampling_interval_is_written_when_the_analog_inputs_change_and_only_then() {
+        let one = DesiredBoard { report: report(&[(14, true), (2, false)]), ..Default::default() };
+        let fresh = AppliedBus::default();
+        let plan = plan_board(&HashMap::new(), &fresh, &one);
+        assert_eq!(plan.sampling_interval_ms, Some(5), "one analog input");
+        let bytes = arm_bytes(&plan);
+        let at = |needle: &[u8]| bytes.windows(needle.len()).position(|w| w == needle).expect("written");
+        assert!(at(&[0xF0, 0x7A, 5, 0, 0xF7]) < at(&[0xC0, 0x01]), "ahead of the report it paces: {bytes:02X?}");
+
+        let applied = fresh.after(&one);
+        assert_eq!(plan_board(&one.report, &applied, &one).sampling_interval_ms, None, "the board holds it");
+
+        let two = DesiredBoard { report: report(&[(14, true), (15, true)]), ..Default::default() };
+        assert_eq!(plan_board(&one.report, &applied, &two).sampling_interval_ms, Some(10));
+
+        // No analog input left: back to what a board fresh from reset holds.
+        let none = DesiredBoard { report: report(&[(2, false)]), ..Default::default() };
+        let plan = plan_board(&two.report, &applied.after(&two), &none);
+        assert_eq!(plan.sampling_interval_ms, Some(FIRMWARE_SAMPLING_INTERVAL_MS));
+        assert_eq!(applied.after(&two).after(&none), AppliedBus::default());
     }
 
     #[test]
@@ -440,7 +539,7 @@ mod tests {
     }
 
     fn bus(entries: &[(&str, I2cPoll)]) -> AppliedBus {
-        AppliedBus { i2c_config_delay: Some(0), i2c_clock_khz: None, i2c_polls: polls(entries) }
+        AppliedBus { i2c_config_delay: Some(0), i2c_clock_khz: None, i2c_polls: polls(entries), ..Default::default() }
     }
 
     fn wanting(entries: &[(&str, I2cPoll)]) -> DesiredBoard {
@@ -495,7 +594,7 @@ mod tests {
     }
 
     /// The board's one sampling interval paces the analog reports; no I2C
-    /// device touches it, whatever its rate. A plan never writes it.
+    /// device touches it, whatever its rate. It follows the analog inputs.
     #[test]
     fn no_poll_rate_ever_reaches_the_sampling_interval() {
         let desired = DesiredBoard {
@@ -503,7 +602,11 @@ mod tests {
             ..wanting(&[("slow", poll(0x40, 0, 500)), ("fast", poll(0x68, 0x3B, 10))])
         };
         let plan = plan_board(&HashMap::new(), &AppliedBus::default(), &desired);
-        let bytes = [setup_bytes(&plan, &[14]), arm_bytes(&plan)].concat();
+        assert_eq!(plan.sampling_interval_ms, Some(analog_sampling_interval_ms(1)), "the one analog input's");
+
+        let no_analog = wanting(&[("slow", poll(0x40, 0, 500)), ("fast", poll(0x68, 0x3B, 10))]);
+        let plan = plan_board(&HashMap::new(), &AppliedBus::default(), &no_analog);
+        let bytes = [setup_bytes(&plan, &[]), arm_bytes(&plan)].concat();
         assert!(!bytes.windows(2).any(|w| w == [0xF0, 0x7A]), "no SAMPLING_INTERVAL: {bytes:02X?}");
     }
 
@@ -692,7 +795,7 @@ mod tests {
         assert!(at(&[0xF4, 15, 2]) < at(&[0xC1, 0x01]), "analog mode before its channel reports");
         assert!(bytes.windows(2).any(|w| w == [0xF0, 0x78]), "the bus is configured");
         assert!(!bytes.windows(2).any(|w| w == [0xF0, 0x76]), "no read before the first poll: {bytes:02X?}");
-        assert!(!bytes.windows(2).any(|w| w == [0xF0, 0x7A]), "the sampling interval is left alone");
+        assert!(at(&[0xF0, 0x7A, 5, 0, 0xF7]) < at(&[0xC1, 0x01]), "the one analog input's interval, before it reports");
         let first = effects.wakeups.iter().find(|w| w.node_id == "dev").expect("the poll's timer");
         assert_eq!(first.delay_ms, 100, "the first read is one interval away");
     }

@@ -4,6 +4,7 @@
 - **Date:** 2026-12-09
 - **Deciders:** sander
 - **Extends:** [ADR-0045](0045-core-time-is-the-engine-clock.md)
+- **Amended by:** [ADR-0061](0061-timers-and-analog-samples-arrive-on-time.md) (D3: the analog inputs set the sampling interval; no I2C device does)
 
 > **Decision:** the runtime reads an I2C device by sending a read-once
 > `I2C_REQUEST` (mode `0b01`) every `freq` ms of that node, on an engine-clock

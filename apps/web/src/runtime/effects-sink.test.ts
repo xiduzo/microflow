@@ -46,7 +46,7 @@ describe("applyEffects (ADR-0008 canonical order)", () => {
     const fx: Effects = {
       outboundBytes: [0x90, 0x01, 0x00],
       componentEvents: [event("value")],
-      wakeups: [{ id: 9, nodeId: "t", method: "_tick", delayMs: 100 }],
+      wakeups: [{ id: 9, nodeId: "t", method: "_tick", delayMs: 100, dueMs: 100 }],
       cancellations: [7],
       cloudRequests: [
         {

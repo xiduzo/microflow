@@ -648,11 +648,12 @@ mod tests {
             fw.push(END_SYSEX);
             fw
         }
+        let (_, bundled) = microflow_core::flasher::firmware::BUNDLED_FIRMWARE_VERSION;
         let mut s = FirmataSession::new();
-        s.feed(&report(5)).expect("feed ok");
-        assert_eq!(s.outdated_firmware().as_deref(), Some("StandardFirmata.ino 2.5"));
+        s.feed(&report(bundled - 1)).expect("feed ok");
+        assert_eq!(s.outdated_firmware(), Some(format!("StandardFirmata.ino 2.{}", bundled - 1)));
         let mut s = FirmataSession::new();
-        s.feed(&report(6)).expect("feed ok");
+        s.feed(&report(bundled)).expect("feed ok");
         assert_eq!(s.outdated_firmware(), None);
     }
 

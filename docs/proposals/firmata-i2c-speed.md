@@ -1,6 +1,7 @@
 # Proposal: I2C as fast as analog and digital
 
-Status: the recommended package is prototyped (ADR-0060). Nothing in this
+Status: the recommended package is built (ADR-0060), and the fast baud is the
+desktop's default on firmware 2.7 (ADR-0062). Nothing else in this
 document is measured on hardware yet: every number is computed from frame
 sizes, baud rates and bus timing, unless it says "measured". The hardware test
 that measures them is at the end.
@@ -54,7 +55,7 @@ The I2C bus is the second limit: six 14-byte reads take ≈ 11 ms per round at
 | 1 | **Board-side per-device streams** (interval in the continuous-read frame) | No host timer, no request bytes; −1.6 ms and the timer jitter per read; works in a throttled background tab; analog stays at 19 ms | Low: new argc only; stock firmware never gets it (capability gate) | Yes: ConfigurableFirmata `I2CFirmata` and the protocol's `i2c.md` both lack it |
 | 2 | **Boot blink off** | −2.1 s on every connect and reset | None for the protocol; old images get an update offer | Already a library call (`disableBlinkVersion`) |
 | 3 | **400 kHz bus, opt-in per device** | Bus time per 14-byte read 1.8 → 0.5 ms; matters from 3 devices up | Low: only when every device is a known fast-mode preset; unknown parts keep 100 kHz | Yes: an `I2C_CONFIG` extension fits the spec's user-defined tail |
-| 4 | **Fast baud, 250000** | 4.3× the link: 3 × 14-byte at 237 Hz, 6 at 118 Hz | **High**: a board that resets mid-session comes back at 57600, and a host at 250000 cannot hear it. The browser cannot switch at all (a reopen resets the board). | Unlikely: hosts expect a fixed 57600 |
+| 4 | **Fast baud, 250000** | 4.3× the link: 3 × 14-byte at 237 Hz, 6 at 118 Hz | Medium: the board has to come back from a reset at the session's baud (ADR-0062). The browser cannot switch at all (a reopen resets the board). | Unlikely: hosts expect a fixed 57600 |
 | 5 | Wire timeout (`setWireTimeout`, 25 ms) | A stuck bus no longer hangs the board | None | Yes |
 | 6 | 7-bit packing of I2C data (8 bytes in 7) | Reply 35 → 23 B (−34%) | Medium: a new reply sysex | Possible, low interest |
 | 7 | Batching several devices into one reply | −6 B per device (−17%) | Medium: a new reply sysex | Unlikely |
@@ -78,8 +79,8 @@ The I2C bus is the second limit: six 14-byte reads take ≈ 11 ms per round at
 
 ## The package
 
-Recommended and prototyped: **1 + 2 + 3 + 5**, with **4** built but off by
-default (`MICROFLOW_FAST_BAUD=1` on the desktop).
+Built: **1 + 2 + 3 + 5**, and **4** on the desktop for a board that keeps
+its baud across a reset (`MICROFLOW_FAST_BAUD=0` turns it off).
 
 | Part | Firmware | Host (core, both hosts) | Old firmware |
 | --- | --- | --- | --- |
@@ -87,7 +88,8 @@ default (`MICROFLOW_FAST_BAUD=1` on the desktop).
 | Streams | Continuous read with argc 8 (register, length, interval); keyed upsert and keyed stop (argc 4); 12 queries; own `due` per stream | `runtime` arms streams when ≤ 12 distinct reads (`I2C_STREAM_SLOTS`), else polls; throttle re-arms at 1 s; re-announce re-arms | Unchanged ADR-0057 polls |
 | Bus clock | `I2C_CONFIG` argc ≥ 4 carries kHz (10–1000) | `reconcile` votes 400 when every node's preset is fast (`max_clock_khz`), else 100 | Never sent |
 | Blink | `disableBlinkVersion()`, version 2.6 | `BUNDLED_FIRMWARE_VERSION` (2, 6); `ProbeOutdated` offers an update | 2.5 is offered an update once |
-| Baud switch | Sysex `0x0C`: ack at the old baud, switch, revert after 1 s unless confirmed | `probe` `RequestBaud`/`SwitchBaud`, confirm or revert; `Probe::switching_to_fast_baud` | Not advertised: stays at 57600 |
+| Baud switch | Sysex `0x0C`: ack at the old baud, switch, revert after 1 s unless confirmed | `probe` `RequestBaud`/`SwitchBaud`, confirm or revert; `probe::FastBaud` | Not advertised: stays at 57600 |
+| Baud resume (2.7) | A confirmed baud is stored and booted at; given up after 0.5 s unconfirmed | Feature bit `0x08`; the desktop session confirms on a re-announce and switches back when it ends (`KeptBaud`) | 2.6 switches only with `MICROFLOW_FAST_BAUD=1` |
 
 Expected result for MPU6050s at 57600 with the package (computed): one device
 at 100 Hz with 14-byte reads (61% of the link); three at 50 Hz with 14-byte
@@ -96,12 +98,14 @@ reads. With the fast baud: six at 100 Hz with 14-byte reads (84%). Each
 sample reaches the host ≈ 8 ms after the board reads it at 57600, ≈ 3 ms at
 250000.
 
-## Open before default-on of the fast baud
+## A reset at the fast baud
 
 A board that resets during a session (brownout, a servo on the 5 V rail) boots
-at 57600. The desktop's reset guard sees silence, but the host stays at
-250000. Default-on needs the host to fall back to 57600 on silence, and the
-same for a confirm whose ack was lost (board fast, host reverted).
+at the baud the session confirmed, announces there, and the session confirms
+it again ([ADR-0062](../adr/0062-the-fast-baud-survives-a-reset.md)). Measured:
+ten of ten resets re-announced in 1.46 s, as at 57600. A confirm whose ack is
+lost leaves the board at 57600 and the host at 250000 until the port is
+opened again.
 
 ## Upstream
 

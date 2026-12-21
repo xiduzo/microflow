@@ -6,7 +6,7 @@
 //! thread** that also owns the serial port; everything else talks to it over a
 //! `Send + Sync` `UnboundedSender<ActorMsg>` kept in `AppState`. The `!Send`
 //! runtime is built *inside* the thread, so nothing unsendable ever crosses the
-//! spawn boundary — only `Send` handles (services, the Tokio handle, the channel)
+//! spawn boundary — only `Send` handles (services, the channel)
 //! do.
 //!
 //! **Inbound serial.** A board session reads its port on a **reader thread**
@@ -20,8 +20,9 @@
 //! `Actor::run`).
 //!
 //! Each message maps to one core entry point whose returned [`Effects`] the actor
-//! applies: write `outbound_bytes` to the port, arm Tokio timers for `wakeups`
-//! (firing `ActorMsg::Wake`), abort them on `cancellations`, and hand the
+//! applies: write `outbound_bytes` to the port, arm host timers for `wakeups`
+//! (each posts an `ActorMsg::Wake` at its deadline, see
+//! [`timers`](crate::runtime::timers)), cancel them on `cancellations`, and hand the
 //! turn's component events to the [`EventBatch`], which sends the webview at
 //! most one `component-events` message per frame interval (see
 //! [`event_batch`](crate::runtime::event_batch)). On `Connect` the runtime is rebuilt fresh and the last flow
@@ -43,6 +44,7 @@ use crate::runtime::cloud_performer::{CloudPerformer, Reconciled};
 use crate::runtime::event_batch::{EventBatch, Offer};
 use crate::runtime::webview_events::WebviewEvents;
 use crate::runtime::supervisor::{self, CrashGuard, Fault, RuntimeCrash, RuntimeStatus, Verdict};
+use crate::runtime::timers::{TimerId, Timers};
 use microflow_core::flow_sync::{FlowModel, FlowSync};
 use microflow_core::runtime::{
     CloudRequest, CloudRequestKind, ComponentEvent, ComponentValue, Effects,
@@ -58,19 +60,25 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-/// The serial read timeout the actor sets once it owns the port: how long one
-/// read of a silent port waits. On the reader thread that is how soon it
-/// notices its session ended. For a port the actor reads itself it is short so
-/// the idle loop cycles back to drain pending `ActorMsg`s promptly (the latency
-/// of a message that arrives during an idle read ≈ this) without spinning hot;
-/// only the idle read waits it out — between queued messages such a port is
-/// read only when it has bytes (see `Actor::run`).
+/// The serial read timeout of a session's reader thread: how long one read of
+/// a silent port waits, which is how soon the thread notices its session
+/// ended.
 const READ_TIMEOUT_MS: u64 = 10;
+
+/// The serial read timeout of a port the actor reads itself (every port on
+/// Windows): how long the idle read of a silent port keeps the actor from its
+/// queue. A message that arrives during that read — a timer above all — waits
+/// for it to end, so this is how late a timer can fire on a quiet board: at
+/// 10 ms a 60 Hz oscillator ran at 46 ticks a second, each a median 7 ms late.
+/// One millisecond is the shortest a serial port takes, and a thousand short
+/// reads a second is the price of not spinning. Only the idle read waits it
+/// out — between queued messages such a port is read only when it has bytes
+/// (see `Actor::run`).
+const POLLED_READ_TIMEOUT_MS: u64 = 1;
 
 /// A message the actor thread processes; each carries only `Send` data and maps
 /// to one `FlowRuntime` entry point.
@@ -239,13 +247,10 @@ pub fn run_actor(
     self_tx: UnboundedSender<ActorMsg>,
     session_ended: Sender<SessionId>,
     events: WebviewEvents,
-    rt_handle: Handle,
     cloud: Arc<CloudPerformer>,
 ) -> ActorStopped {
     supervisor::install_panic_hook();
-    spawn_actor(rx, move || {
-        Actor::new(events, rt_handle, cloud, self_tx, session_ended, Box::new(FlowRuntime::new))
-    })
+    spawn_actor(rx, move || Actor::new(events, cloud, self_tx, session_ended, Box::new(FlowRuntime::new)))
 }
 
 /// Run the actor `build` makes on its own thread until `Shutdown` (or every
@@ -332,12 +337,21 @@ pub trait SerialIo: Read + Write + Send {
 
     /// A second handle on the same port for the session's reader thread to
     /// read from, while this one stays with the actor for writing. Its reads
-    /// must give up after [`READ_TIMEOUT_MS`] like this one's. `None` when the
+    /// must give up after [`READ_TIMEOUT_MS`]. `None` when the
     /// port cannot give one: the actor then reads this handle itself.
     fn reader(&mut self) -> Option<Box<dyn Read + Send>>;
+
+    /// The baud the port is set to, when it can say.
+    fn baud(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 impl SerialIo for Box<dyn serialport::SerialPort> {
+    fn baud(&mut self) -> Option<u32> {
+        serialport::SerialPort::baud_rate(self.as_ref()).ok()
+    }
+
     fn bytes_to_read(&mut self) -> std::io::Result<u32> {
         serialport::SerialPort::bytes_to_read(self.as_ref()).map_err(Into::into)
     }
@@ -437,6 +451,40 @@ impl Drop for SerialReader {
     }
 }
 
+/// What a session at the fast baud holds to keep its board there.
+///
+/// Microflow's firmware keeps a confirmed baud across a reset
+/// (`MicroflowFeatures::BAUD_RESUME`): the board boots at it, announces its
+/// firmware there, and waits half a second for a host to confirm the baud
+/// before it gives the baud up and goes to 57600. The session is that host:
+/// it answers the announcement with the confirmation, ahead of anything the
+/// runtime writes to re-apply the flow, so the reset costs the session a boot
+/// and nothing else. When the session ends it sends the board back to the
+/// first baud, where the next host looks for it.
+struct KeptBaud {
+    /// `MICROFLOW_BAUD` for the session's baud.
+    confirm: Vec<u8>,
+    /// `MICROFLOW_BAUD` for the first baud.
+    release: Vec<u8>,
+    /// The last byte read opened a sysex: a firmware report's two first bytes
+    /// can arrive in two reads.
+    sysex_opened: bool,
+}
+
+impl KeptBaud {
+    /// Whether `bytes`, read after everything read before, hold the start of
+    /// a firmware report: a board that booted.
+    fn announced_in(&mut self, bytes: &[u8]) -> bool {
+        use microflow_core::firmata::{REPORT_FIRMWARE, START_SYSEX};
+        let mut announced = false;
+        for &byte in bytes {
+            announced |= self.sysex_opened && byte == REPORT_FIRMWARE;
+            self.sysex_opened = byte == START_SYSEX;
+        }
+        announced
+    }
+}
+
 /// A serial I/O failure ended the session (already reported).
 #[derive(Debug)]
 pub struct SessionEnded;
@@ -474,12 +522,47 @@ pub struct BoardSession {
     /// The thread reading the port, when the port gave it a handle of its
     /// own; `None` = the actor reads `port` itself. Stops with the session.
     reader: Option<SerialReader>,
+    /// Set while the session runs at the fast baud.
+    kept_baud: Option<KeptBaud>,
 }
 
 impl BoardSession {
     #[must_use]
     pub fn new(id: SessionId, port: Box<dyn SerialIo>, ended: Sender<SessionId>) -> Self {
-        Self { id, port, ended, safe_state: Vec::new(), failed: false, reader: None }
+        Self { id, port, ended, safe_state: Vec::new(), failed: false, reader: None, kept_baud: None }
+    }
+
+    /// The session runs at `baud`: at the fast baud — which only the probe's
+    /// switch on Microflow's firmware reaches — it keeps the board there
+    /// through a reset and sends it back when it ends (see [`KeptBaud`]).
+    /// Any other baud, a third-party sketch's 115200 included, and `None` (a
+    /// port that cannot say) change nothing: no such board is sent a
+    /// `MICROFLOW_BAUD`.
+    #[must_use]
+    pub fn at_baud(mut self, baud: Option<u32>) -> Self {
+        use microflow_core::firmata::probe::{FAST_BAUD, FIRST_BAUD};
+        let codec = microflow_core::firmata::FirmataClient::new();
+        self.kept_baud = baud.filter(|&baud| baud == FAST_BAUD).map(|baud| KeptBaud {
+            confirm: codec.encode_baud_request(baud),
+            release: codec.encode_baud_request(FIRST_BAUD),
+            sysex_opened: false,
+        });
+        self
+    }
+
+    /// `bytes` came in from the board. If they announce its firmware — it
+    /// booted — and the session keeps a baud, confirm the baud to it.
+    ///
+    /// # Errors
+    /// [`SessionEnded`] on an I/O failure, after reporting it.
+    pub fn confirm_baud_if_announced(&mut self, bytes: &[u8]) -> Result<(), SessionEnded> {
+        let Some(kept) = self.kept_baud.as_mut() else { return Ok(()) };
+        if !kept.announced_in(bytes) {
+            return Ok(());
+        }
+        log::info!("[actor] the board of session {} booted at the session's baud; confirming it", self.id);
+        let confirm = kept.confirm.clone();
+        self.write(&confirm)
     }
 
     /// Start reading the port on a thread of the session's own, posting what
@@ -577,12 +660,20 @@ impl Drop for BoardSession {
     /// Best effort: a failure here is not reported — the session is already
     /// over, and the board link learns about a gone port from the port scan.
     fn drop(&mut self) {
-        if self.failed || self.safe_state.is_empty() {
+        if self.failed {
             return;
         }
-        match self.port.write_all(&self.safe_state) {
-            Ok(()) => log::info!("[actor] wrote the safe state to session {}", self.id),
-            Err(e) => log::debug!("[actor] safe state not written to session {}: {e}", self.id),
+        if !self.safe_state.is_empty() {
+            match self.port.write_all(&self.safe_state) {
+                Ok(()) => log::info!("[actor] wrote the safe state to session {}", self.id),
+                Err(e) => log::debug!("[actor] safe state not written to session {}: {e}", self.id),
+            }
+        }
+        // Last: everything before it was written at the session's baud.
+        if let Some(kept) = &self.kept_baud {
+            if let Err(e) = self.port.write_all(&kept.release) {
+                log::debug!("[actor] session {}'s board not sent back to the first baud: {e}", self.id);
+            }
         }
     }
 }
@@ -622,15 +713,19 @@ struct Actor<E: HostEvents> {
     /// The crash that tripped the guard, for `runtime_status`.
     halt_crash: Option<RuntimeCrash>,
     events: E,
-    rt_handle: Handle,
     self_tx: UnboundedSender<ActorMsg>,
     /// Where a [`BoardSession`] reports its own end (to the board link).
     session_ended: Sender<SessionId>,
     /// Monotonic clock origin; `now_ms` is elapsed-since-start.
     start: Instant,
+    /// When the turn being handled started: the runtime's `now`, and the
+    /// moment the delays of the timers it arms count from.
+    now: Instant,
+    /// The thread that posts a fired timer to the actor's queue.
+    host_timers: Timers,
     /// Live host timers keyed by wakeup id, so cancellations + fired timers
     /// can be dropped.
-    timers: HashMap<WakeupId, tokio::task::AbortHandle>,
+    timers: HashMap<WakeupId, TimerId>,
     /// Performs cloud `Effects` (ADR-0009) on the broker pool and owns the MQTT
     /// subscriptions. `EffectsSink::perform_cloud` delegates here.
     cloud: Arc<CloudPerformer>,
@@ -643,18 +738,18 @@ struct Actor<E: HostEvents> {
     /// whether the batch it was armed for is still the one held.
     ui_batch: u64,
     /// The armed flush timer; `None` whenever `ui_events` is empty.
-    flush_timer: Option<tokio::task::AbortHandle>,
+    flush_timer: Option<TimerId>,
 }
 
 impl<E: HostEvents> Actor<E> {
     fn new(
         events: E,
-        rt_handle: Handle,
         cloud: Arc<CloudPerformer>,
         self_tx: UnboundedSender<ActorMsg>,
         session_ended: Sender<SessionId>,
         make_runtime: RuntimeFactory,
     ) -> Self {
+        let start = Instant::now();
         // Cloud nodes are sans-IO and auto-registered by core (the `cloud`
         // feature); the actor only supplies the `CloudPerformer` that performs
         // their recorded requests.
@@ -669,10 +764,11 @@ impl<E: HostEvents> Actor<E> {
             halted: false,
             halt_crash: None,
             events,
-            rt_handle,
+            host_timers: Timers::new(self_tx.clone()),
             self_tx,
             session_ended,
-            start: Instant::now(),
+            start,
+            now: start,
             timers: HashMap::new(),
             cloud,
             midi: crate::runtime::midi::MidiManager::new(),
@@ -682,9 +778,10 @@ impl<E: HostEvents> Actor<E> {
         }
     }
 
-    /// Advance the runtime clock to now.
+    /// Advance the runtime clock to now: the start of a turn.
     fn set_now(&mut self) {
-        self.rt.set_now(self.start.elapsed().as_secs_f64() * 1000.0);
+        self.now = Instant::now();
+        self.rt.set_now(self.now.duration_since(self.start).as_secs_f64() * 1000.0);
     }
 
     fn run(mut self, mut rx: UnboundedReceiver<ActorMsg>) {
@@ -703,7 +800,7 @@ impl<E: HostEvents> Actor<E> {
             // and every input (buttons, I2C, NFC) goes silent while outbound floods.
             //
             // The read between messages happens only when the port holds bytes:
-            // a read on a silent port waits out `READ_TIMEOUT_MS`, which put that
+            // a read on a silent port waits out its timeout, which put that
             // wait behind every queued message (a 60fps timer could not keep its
             // period on a quiet board). Bytes that are there are still read after
             // every message; the wait for bytes that are not belongs to the idle
@@ -852,8 +949,8 @@ impl<E: HostEvents> Actor<E> {
     /// an interval ticking twice as fast after a replug). `seed`: seed the pin
     /// table from the live session, if there is one.
     fn rebuild_runtime(&mut self, seed: bool) {
-        for (_, handle) in self.timers.drain() {
-            handle.abort();
+        for (_, timer) in self.timers.drain() {
+            self.host_timers.cancel(timer);
         }
         self.epoch += 1;
         self.rt = (self.make_runtime)();
@@ -893,7 +990,7 @@ impl<E: HostEvents> Actor<E> {
 
     /// A board connected: hold its port, and — unless halted — build a fresh
     /// runtime seeded from its pin table and re-apply the flow.
-    fn connect(&mut self, port: Box<dyn SerialIo>, pins_json: String, session: SessionId) {
+    fn connect(&mut self, mut port: Box<dyn SerialIo>, pins_json: String, session: SessionId) {
         // Diagnostic (Bug B): the seeded table decides which pins the
         // runtime will accept analog reporting for (a pin needs
         // `analogChannel >= 0`). Logging the raw JSON distinguishes
@@ -903,8 +1000,10 @@ impl<E: HostEvents> Actor<E> {
         // Replacing a live session drops it, which writes its safe state.
         // The old session's reader is stopping by the time the new one's starts.
         self.session = None;
+        let baud = port.baud();
         let board = BoardSession::new(session, port, self.session_ended.clone())
             .with_safe_state(safe_state_for(&pins_json))
+            .at_baud(baud)
             .with_reader(&self.self_tx);
         let reading = if board.has_reader() { "read on its own thread" } else { "read by the actor" };
         self.session = Some(board);
@@ -920,9 +1019,16 @@ impl<E: HostEvents> Actor<E> {
 
     /// Process one message. Returns `false` on shutdown.
     fn handle(&mut self, msg: ActorMsg) -> bool {
+        // Whatever state the runtime is in, a board that booted keeps its baud.
+        if let ActorMsg::Bytes { session, bytes } = &msg {
+            self.keep_baud(*session, bytes);
+        }
         if self.halted && msg.drives_runtime() {
             return true;
         }
+        // Every message is a turn on the clock as it stands: a flow update
+        // arms its timers from now, like a wake does.
+        self.set_now();
         let ends_event_batch = msg.ends_event_batch();
         let had_session = self.session.is_some();
         let keep_running = self.handle_message(msg);
@@ -936,8 +1042,10 @@ impl<E: HostEvents> Actor<E> {
     fn handle_message(&mut self, msg: ActorMsg) -> bool {
         match msg {
             ActorMsg::Connect { port, pins_json, session } => {
+                // The actor's own handle is read only when the port gives the
+                // session no second one; the reader thread's has its own timeout.
                 let mut port = port;
-                let _ = port.set_timeout(Duration::from_millis(READ_TIMEOUT_MS));
+                let _ = port.set_timeout(Duration::from_millis(POLLED_READ_TIMEOUT_MS));
                 self.connect(Box::new(port), pins_json, session);
             }
             ActorMsg::Disconnect => {
@@ -981,22 +1089,18 @@ impl<E: HostEvents> Actor<E> {
                 self.midi.reconcile(&self.rt, &self.self_tx);
             }
             ActorMsg::Call { id, method, value } => {
-                self.set_now();
                 let effects = self.rt.dispatch(&id, &method, value);
                 self.apply(effects);
             }
             ActorMsg::Key { accelerator, pressed } => {
-                self.set_now();
                 let effects = self.rt.dispatch_key_event(&accelerator, pressed);
                 self.apply(effects);
             }
             ActorMsg::Deliver { id, topic, payload } => {
-                self.set_now();
                 let effects = self.rt.deliver_message(&id, &topic, &payload);
                 self.apply(effects);
             }
             ActorMsg::MidiMessage { port_name, bytes } => {
-                self.set_now();
                 let effects = self.rt.dispatch_midi_message(&port_name, &bytes);
                 self.apply(effects);
             }
@@ -1004,7 +1108,6 @@ impl<E: HostEvents> Actor<E> {
                 // A reader outlives its session by up to one read: what it
                 // posts after that belongs to no board the runtime knows.
                 if self.session.as_ref().is_some_and(|live| live.id == session) {
-                    self.set_now();
                     let effects = self.rt.feed_bytes(&bytes);
                     self.apply(effects);
                 }
@@ -1016,7 +1119,6 @@ impl<E: HostEvents> Actor<E> {
                 }
             }
             ActorMsg::Inject { source, handle, value } => {
-                self.set_now();
                 let effects = self.rt.inject_event(&source, &handle, value);
                 self.apply(effects);
             }
@@ -1025,7 +1127,6 @@ impl<E: HostEvents> Actor<E> {
             }
             ActorMsg::Wake { id, node_id, method, .. } => {
                 self.timers.remove(&id);
-                self.set_now();
                 let effects = self.rt.wake(&node_id, &method);
                 self.apply(effects);
             }
@@ -1049,6 +1150,16 @@ impl<E: HostEvents> Actor<E> {
         true
     }
 
+    /// `bytes` came in on `session`: confirm its baud to a board that booted
+    /// (see [`KeptBaud`]), before the runtime writes anything in answer.
+    fn keep_baud(&mut self, session: SessionId, bytes: &[u8]) {
+        let Some(live) = self.session.as_mut().filter(|live| live.id == session) else { return };
+        if live.confirm_baud_if_announced(bytes).is_err() {
+            self.session = None;
+            self.flush_events();
+        }
+    }
+
     /// Read available serial bytes into the codec and apply the resulting turn
     /// — for a session the actor reads itself; one with a reader thread is
     /// never read here. Halted, the bytes are read (so a dead port is still
@@ -1056,10 +1167,12 @@ impl<E: HostEvents> Actor<E> {
     fn pump_port(&mut self) {
         let mut buf = [0u8; 256];
         let Some(session) = self.polled_session() else { return };
+        let id = session.id;
         match session.read(&mut buf) {
             Ok(0) => {}
-            Ok(_) if self.halted => {}
+            Ok(n) if self.halted => self.keep_baud(id, &buf[..n]),
             Ok(n) => {
+                self.keep_baud(id, &buf[..n]);
                 self.set_now();
                 let effects = self.rt.feed_bytes(&buf[..n]);
                 self.apply(effects);
@@ -1087,7 +1200,7 @@ impl<E: HostEvents> Actor<E> {
         }
         self.ui_batch += 1;
         if let Some(timer) = self.flush_timer.take() {
-            timer.abort();
+            self.host_timers.cancel(timer);
         }
     }
 
@@ -1103,14 +1216,10 @@ impl<E: HostEvents> Actor<E> {
     /// actor out of its blocking receive. One timer per batch, armed when the
     /// batch gets its first events — an empty batch has none.
     fn arm_flush_timer(&mut self, due_in: Duration) {
-        let tx = self.self_tx.clone();
-        let batch = self.ui_batch;
-        let join = self.rt_handle.spawn(async move {
-            tokio::time::sleep(due_in).await;
-            let _ = tx.send(ActorMsg::FlushEvents { batch });
-        });
-        if let Some(stale) = self.flush_timer.replace(join.abort_handle()) {
-            stale.abort();
+        let message = ActorMsg::FlushEvents { batch: self.ui_batch };
+        let timer = self.host_timers.arm(Instant::now() + due_in, message);
+        if let Some(stale) = self.flush_timer.replace(timer) {
+            self.host_timers.cancel(stale);
         }
     }
 
@@ -1126,7 +1235,7 @@ impl<E: HostEvents> Actor<E> {
 }
 
 /// The desktop platform primitives behind the ADR-0008 [`EffectsSink`] hooks:
-/// serial write, Tokio timer arm/abort, cloud calls, and Tauri `emit` — at
+/// serial write, host timer arm/cancel, cloud calls, and Tauri `emit` — at
 /// once for everything but the component events, which leave batched. The canonical
 /// *order* these fire in is owned by `Effects::apply`, not here.
 impl<E: HostEvents> EffectsSink for Actor<E> {
@@ -1139,24 +1248,29 @@ impl<E: HostEvents> EffectsSink for Actor<E> {
     }
 
     fn cancel_wakeup(&mut self, id: WakeupId) {
-        if let Some(handle) = self.timers.remove(&id) {
-            handle.abort();
+        if let Some(timer) = self.timers.remove(&id) {
+            self.host_timers.cancel(timer);
         }
     }
 
-    /// Arm a host timer that fires `ActorMsg::Wake` after the wakeup's delay.
+    /// Arm a host timer that posts `ActorMsg::Wake` at the moment the wakeup
+    /// is due on the engine clock — the clock [`Self::set_now`] gives the
+    /// runtime, counted from `start` — to the fraction of a millisecond. The
+    /// time the turn itself took is not added to it, and neither is the
+    /// rounding of `delay_ms`.
     fn arm_wakeup(&mut self, wakeup: &Wakeup) {
-        let tx = self.self_tx.clone();
-        let id = wakeup.id;
-        let epoch = self.epoch;
-        let node_id = wakeup.node_id.clone();
-        let method = wakeup.method.clone();
-        let delay_ms = wakeup.delay_ms;
-        let join = self.rt_handle.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            let _ = tx.send(ActorMsg::Wake { id, epoch, node_id, method });
-        });
-        self.timers.insert(id, join.abort_handle());
+        let message = ActorMsg::Wake {
+            id: wakeup.id,
+            epoch: self.epoch,
+            node_id: wakeup.node_id.clone(),
+            method: wakeup.method.clone(),
+        };
+        // A due time no clock can hold (never from core) falls back on the delay.
+        let deadline = Duration::try_from_secs_f64(wakeup.due_ms / 1000.0)
+            .ok()
+            .and_then(|since_start| self.start.checked_add(since_start))
+            .unwrap_or_else(|| self.now + Duration::from_millis(wakeup.delay_ms));
+        self.timers.insert(wakeup.id, self.host_timers.arm(deadline, message));
     }
 
     /// Perform a cloud node's outbound call (ADR-0009) by delegating to the
@@ -1349,6 +1463,66 @@ mod tests {
         drop(s.with_safe_state(safe_state_for(&pins_json(20))));
         let twenty = microflow_core::firmata::PinProfile::new(vec![microflow_core::firmata::PinCaps::default(); 20]);
         assert_eq!(*written.lock().unwrap(), microflow_core::firmata::encode_safe_state(&twenty));
+    }
+
+    /// A firmware report as a board sends it at boot, after its protocol version.
+    fn boot_announcement() -> Vec<u8> {
+        vec![0xF9, 2, 5, 0xF0, 0x79, 2, 7, b'S', 0, b'F', 0, 0xF7]
+    }
+
+    #[test]
+    fn a_session_at_the_fast_baud_confirms_it_to_a_board_that_booted() {
+        use microflow_core::firmata::probe::FAST_BAUD;
+        let confirm = microflow_core::firmata::FirmataClient::new().encode_baud_request(FAST_BAUD);
+        let port = ScriptedPort::new(vec![], None);
+        let written = Arc::clone(&port.written);
+        let (s, _ended) = session(port);
+        let mut s = s.at_baud(Some(FAST_BAUD));
+
+        s.confirm_baud_if_announced(&[0x90, 0x04, 0x00, 0xE0, 0x10, 0x02]).unwrap();
+        assert!(written.lock().unwrap().is_empty(), "reports are not an announcement");
+
+        s.confirm_baud_if_announced(&boot_announcement()).unwrap();
+        assert_eq!(*written.lock().unwrap(), confirm);
+
+        // The report's first two bytes in two reads: still one announcement.
+        written.lock().unwrap().clear();
+        let announcement = boot_announcement();
+        s.confirm_baud_if_announced(&announcement[..4]).unwrap();
+        assert!(written.lock().unwrap().is_empty());
+        s.confirm_baud_if_announced(&announcement[4..]).unwrap();
+        assert_eq!(*written.lock().unwrap(), confirm);
+
+        // Another sysex is not one.
+        written.lock().unwrap().clear();
+        s.confirm_baud_if_announced(&[0xF0, 0x77, 0x24, 0, 0, 0, 1, 0, 0xF7, 0x79]).unwrap();
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_at_any_other_baud_confirms_nothing_and_sends_no_baud_on_drop() {
+        use microflow_core::firmata::probe::FIRST_BAUD;
+        for baud in [Some(FIRST_BAUD), Some(115_200), None] {
+            let port = ScriptedPort::new(vec![], None);
+            let written = Arc::clone(&port.written);
+            let (s, _ended) = session(port);
+            let mut s = s.at_baud(baud);
+            s.confirm_baud_if_announced(&boot_announcement()).unwrap();
+            drop(s);
+            assert!(written.lock().unwrap().is_empty(), "{baud:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_at_the_fast_baud_sends_its_board_back_after_the_safe_state() {
+        use microflow_core::firmata::probe::{FAST_BAUD, FIRST_BAUD};
+        let port = ScriptedPort::new(vec![], None);
+        let written = Arc::clone(&port.written);
+        let (s, _ended) = session(port);
+        let safe_state = safe_state_for(&pins_json(20));
+        drop(s.with_safe_state(safe_state.clone()).at_baud(Some(FAST_BAUD)));
+        let release = microflow_core::firmata::FirmataClient::new().encode_baud_request(FIRST_BAUD);
+        assert_eq!(*written.lock().unwrap(), [safe_state, release].concat());
     }
 
     #[test]
@@ -1596,7 +1770,6 @@ mod tests {
             let (cloud, brokers) = CloudPerformer::on_recording_pool(self_tx.clone(), tokio.handle().clone());
             let mut actor = Actor::new(
                 events.clone(),
-                tokio.handle().clone(),
                 Arc::clone(&cloud),
                 self_tx,
                 ended_tx,
@@ -1917,10 +2090,10 @@ mod tests {
         let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (cloud, brokers) = CloudPerformer::on_recording_pool(tx.clone(), tokio.handle().clone());
-        let (handle, self_tx) = (tokio.handle().clone(), tx.clone());
+        let self_tx = tx.clone();
         let stopped = spawn_actor(rx, move || {
             let (ended_tx, _ended_rx) = std::sync::mpsc::channel();
-            Actor::new(RecordingEvents::default(), handle, cloud, self_tx, ended_tx, Box::new(FlowRuntime::new))
+            Actor::new(RecordingEvents::default(), cloud, self_tx, ended_tx, Box::new(FlowRuntime::new))
         });
 
         let subscriber =
@@ -2764,17 +2937,17 @@ mod tests {
     }
 
     /// The app's shape: the actor on its own thread, blocked on its channel,
-    /// with a Tokio runtime that fires its timers. Returns the messages'
+    /// with its timer thread firing its timers. Returns the messages'
     /// sizes after `keys` key turns sent `gap` apart, once every event is in.
     fn key_turns_through_a_running_actor(keys: usize, gap: Duration, interval: Duration) -> Vec<usize> {
         let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (cloud, _brokers) = CloudPerformer::on_recording_pool(tx.clone(), tokio.handle().clone());
         let events = SentEvents::default();
-        let (handle, self_tx, actor_events) = (tokio.handle().clone(), tx.clone(), events.clone());
+        let (self_tx, actor_events) = (tx.clone(), events.clone());
         let stopped = spawn_actor(rx, move || {
             let (ended_tx, _ended_rx) = std::sync::mpsc::channel();
-            let mut actor = Actor::new(actor_events, handle, cloud, self_tx, ended_tx, Box::new(FlowRuntime::new));
+            let mut actor = Actor::new(actor_events, cloud, self_tx, ended_tx, Box::new(FlowRuntime::new));
             // Applied to the runtime directly: a `FlowUpdate` message would
             // probe this machine's MIDI devices.
             let hotkey = |id: &str| node(id, "Hotkey", serde_json::json!({ "accelerator": "x" }));
