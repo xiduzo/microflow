@@ -4,6 +4,7 @@
 - **Date:** 2026-12-09
 - **Deciders:** sander
 - **Extends:** [ADR-0057](0057-each-i2c-device-is-polled-at-its-own-rate.md)
+- **Amended by:** [ADR-0062](0062-the-fast-baud-survives-a-reset.md) (D5: the baud survives a reset, and the switch is the default)
 
 > **Decision:** on a board that runs Microflow's `StandardFirmata.ino` (2.6 and
 > later), the runtime arms one board-side continuous read per I2C read, each

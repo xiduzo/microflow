@@ -306,9 +306,10 @@ mod sim_tests {
         assert_eq!(rig.board.i2c_reads(0x29), 2);
     }
 
-    /// D24: an I2C device does not slow the analog inputs. The board keeps its
-    /// 19 ms sampling interval — an analog pin reports ~52 times a second —
-    /// while the device is read on its own 100 ms, ten times a second.
+    /// D24: an I2C device does not slow the analog inputs. The board's
+    /// sampling interval is the one analog input's 5 ms — it reports 200 times
+    /// a second — while the device is read on its own 100 ms, ten times a
+    /// second.
     #[test]
     fn an_i2c_device_leaves_the_analog_rate_alone() {
         let mut rig = SimRig::connect(SimBoard::new(BoardLayout::uno()));
@@ -325,8 +326,8 @@ mod sim_tests {
             vec![],
         );
         rig.run(1000);
-        assert_eq!(rig.board.sampling_interval_ms(), 19);
-        assert_eq!(rig.board.analog_reports(0), 1000 / 19, "A0 at the firmware's 19 ms");
+        assert_eq!(rig.board.sampling_interval_ms(), 5);
+        assert_eq!(rig.board.analog_reports(0), 1000 / 5, "A0 at one analog input's 5 ms");
         assert_eq!(rig.board.i2c_reads(0x68), 10, "the device at its own 100 ms");
         assert!(rig.board.violations().is_empty(), "{:?}", rig.board.violations());
     }
@@ -374,7 +375,7 @@ mod sim_tests {
         assert_eq!(rig.diagnostics().len(), 1);
         assert_eq!(rig.board.i2c_reads(0x29), 68, "the neighbour at its 50 ms throughout");
         assert_eq!(rig.last_value("tcs"), Some(&bytes(&[7, 8])));
-        assert_eq!(rig.board.analog_reports(0), 3400 / 19, "the analog rate is untouched");
+        assert_eq!(rig.board.analog_reports(0), 3400 / 5, "the analog rate is untouched");
         assert!(rig.board.violations().is_empty(), "{:?}", rig.board.violations());
 
         // Back: the next probe is answered, the badge clears, and it is read
@@ -462,7 +463,7 @@ mod sim_tests {
         rig.run(1000);
         assert_eq!(rig.board.bytes_received(), armed, "the host sends nothing per read");
         assert_eq!(rig.board.i2c_reads(0x68), 50 + 20, "accel every 20 ms, gyro every 50 ms");
-        assert_eq!(rig.board.analog_reports(0), 1000 / 19, "the analog rate is untouched");
+        assert_eq!(rig.board.analog_reports(0), 1000 / 5, "the analog rate is untouched");
         assert_eq!(rig.last_value("accel"), Some(&bytes(&[1, 2, 3, 4, 5, 6])));
         assert_eq!(rig.last_value("gyro"), Some(&bytes(&[7, 8, 9, 10, 11, 12])));
         assert!(rig.board.violations().is_empty(), "{:?}", rig.board.violations());

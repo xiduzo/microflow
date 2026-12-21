@@ -342,7 +342,7 @@ I2C reads are request/response — the host must explicitly ask for data. Two ap
 
 **Read-once polling, per device (chosen, [ADR-0057](adr/0057-each-i2c-device-is-polled-at-its-own-rate.md)):** with `autoread` on, the node's `board_wiring()` returns an `I2cPoll` (its read and its `freq` interval). The runtime owns one engine-clock timer per polling node (`_i2c_poll`) and sends a read-once `I2C_REQUEST` (mode bits `0b01`, with the register) on every tick. The first read is one interval after the node starts.
 
-Firmata's continuous reads (mode bits `0b10`) are not used: they all run on the board's single sampling interval, which also paces every analog report, so one slow device would slow every analog input. The runtime never writes `SAMPLING_INTERVAL`; the analog rate stays at the firmware's 19 ms, and each device keeps its own rate.
+Firmata's continuous reads (mode bits `0b10`) are not used: they all run on the board's single sampling interval, which also paces every analog report, so one slow device would slow every analog input. No I2C device moves `SAMPLING_INTERVAL`: the analog inputs set it ([ADR-0061](adr/0061-timers-and-analog-samples-arrive-on-time.md)), and each device keeps its own rate.
 
 A device that does not answer is polled once a second instead of at its interval after 8 empty replies in a row, and goes back to its interval on its first full reply (`runtime/i2c_throttle.rs`).
 

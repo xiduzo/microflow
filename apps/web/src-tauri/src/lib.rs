@@ -215,7 +215,6 @@ pub fn run() {
                 actor_tx.clone(),
                 session_ended_tx,
                 webview_events,
-                rt_handle,
                 cloud,
             );
             *actor_stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stopped);

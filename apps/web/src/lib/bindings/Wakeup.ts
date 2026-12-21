@@ -3,5 +3,10 @@
 /**
  * A future self-callback a timer node asked for. The host arms a timer for
  * `delay_ms`; when it fires it calls `FlowRuntime::wake(node_id, method)`.
+ *
+ * `due_ms` is the same moment on the engine clock (the clock the host sets
+ * with `set_now`), to the fraction of a millisecond: `delay_ms` is the wait
+ * to it from the turn's `now`, rounded up to a whole one. A host whose
+ * timers are finer than a millisecond arms for `due_ms`.
  */
-export type Wakeup = { id: number, nodeId: string, method: string, delayMs: number, };
+export type Wakeup = { id: number, nodeId: string, method: string, delayMs: number, dueMs: number, };

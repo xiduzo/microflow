@@ -251,6 +251,8 @@ fn stamped(baud: u32) -> (Instant, Stamped) {
 #[test]
 #[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
 fn lab_connect_phases_over_thirty_cold_connects() {
+    use super::firmata::ProbePort;
+    use microflow_core::firmata::probe::{FAST_BAUD, FIRST_BAUD};
     let (mut opened, mut edges, mut first, mut firmware, mut capabilities, mut totals) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut failures = 0;
@@ -269,7 +271,9 @@ fn lab_connect_phases_over_thirty_cold_connects() {
         };
         assert_eq!(found.client.firmware_name, "StandardFirmata.ino");
         assert_eq!(found.client.profile.len(), 22, "round {round}: the whole pin table");
-        assert!(port.bauds.is_empty(), "round {round}: found at the first baud");
+        // Found at the first baud; the one switch is the one to the fast baud
+        // that follows the handshake.
+        assert!(port.bauds.iter().all(|&baud| baud == FAST_BAUD), "round {round}: bauds tried {:?}", port.bauds);
         let (edge, asked) = (port.edge.unwrap(), port.capabilities_asked.unwrap());
         opened.push(Some(open_done - opening));
         edges.push(Some(edge - opening));
@@ -278,6 +282,12 @@ fn lab_connect_phases_over_thirty_cold_connects() {
         capabilities.push(Some(done - asked));
         totals.push(Some(done - opening));
         announced.push(announcements(&port.bytes));
+        if found.baud == FAST_BAUD {
+            // As a session ends: the board goes back to the first baud, so
+            // the next round meets it where a new host does.
+            port.write(&found.client.encode_baud_request(FIRST_BAUD)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     eprintln!("{}", stats("open()", &opened));
     eprintln!("{}", stats("open start → DTR edge", &edges));
@@ -572,6 +582,262 @@ fn streamed(session: &mut Session, targets: &[I2cTarget], interval_ms: u32, wind
     session.send(&session.client.encode_report_analog(0, false));
     session.pump(Duration::from_millis(100));
     (gaps, analog, short)
+}
+
+/// Which 7-bit addresses answer on the bus: one byte read from each of
+/// 0x08..=0x77, at 100 kHz. A device that ACKs returns the byte; an empty
+/// address returns an empty reply. Use it to fill in `MICROFLOW_HW_I2C`.
+///
+/// From `apps/web`: `MICROFLOW_HW_PORT=/dev/cu.usbserial… cargo test --manifest-path
+/// src-tauri/Cargo.toml --lib lab_i2c_scan -- --ignored --nocapture`
+///
+/// Drives nothing; I2C on A4/A5.
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_i2c_scan() {
+    let (mut session, baud, _) = connect_for_speed(false);
+    eprintln!("{} {} at {baud} baud", session.client.firmware_name, session.client.firmware_version);
+    session.send(&session.client.encode_i2c_config(0));
+    session.pump(Duration::from_millis(100));
+    session.client.i2c_data.clear();
+    let (mut answered, mut silent) = (Vec::new(), 0);
+    for address in 0x08u8..=0x77 {
+        session.send(&session.client.encode_i2c_read(i32::from(address), 1));
+        let until = Instant::now() + Duration::from_millis(100);
+        let mut reply = None;
+        while reply.is_none() && Instant::now() < until {
+            session.pump(Duration::from_millis(1));
+            reply = session.client.i2c_data.pop();
+        }
+        session.client.i2c_data.clear();
+        match reply {
+            Some(reply) if !reply.data.is_empty() => answered.push((address, reply.data)),
+            Some(_) => {}
+            None => silent += 1,
+        }
+    }
+    for (address, data) in &answered {
+        eprintln!("0x{address:02X} answers: {}", hex(data));
+    }
+    eprintln!("{} of 112 addresses answer; {silent} reads got no reply at all", answered.len());
+}
+
+/// What the fast baud costs the next connect, by how the session at it ended.
+///
+/// A board on Microflow's firmware from 2.7 keeps a confirmed baud across a
+/// reset, so that a session survives one (`runtime::host`'s `KeptBaud`). A
+/// session that ends sends the board back to the first baud; one that does
+/// not (a crash, a pulled cable) leaves the baud stored, and the next host's
+/// reset boots the board at it: the board waits for a confirmation, gives the
+/// baud up and announces at the first baud. This prints how long each connect
+/// takes.
+///
+/// From `apps/web`: `MICROFLOW_HW_PORT=/dev/cu.usbserial… cargo test --manifest-path
+/// src-tauri/Cargo.toml --lib lab_fast_baud_and_the_next_connect -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_fast_baud_and_the_next_connect() {
+    use microflow_core::firmata::probe::{FAST_BAUD, FIRST_BAUD};
+    let (mut session, baud, took) = connect_for_speed(true);
+    eprintln!("{} {} switched to {baud} baud; connect {took:.2?}", session.client.firmware_name, session.client.firmware_version);
+    if baud != FAST_BAUD {
+        eprintln!("this board does not switch its baud: nothing to measure");
+        return;
+    }
+    // Ended without a word, as a crash ends it.
+    drop(session);
+    let (unclean, baud, took) = connect_for_speed(false);
+    eprintln!("the next connect after a session that just stopped: {took:.2?}, at {baud} baud");
+    assert_eq!(baud, FIRST_BAUD);
+    drop(unclean);
+    let (plain, baud, took) = connect_for_speed(false);
+    eprintln!("the connect after that: {took:.2?}, at {baud} baud");
+    drop(plain);
+
+    // Ended as the actor's session ends it: the board is sent back.
+    (session, ..) = connect_for_speed(true);
+    session.send(&session.client.encode_baud_request(FIRST_BAUD));
+    session.pump(Duration::from_millis(50));
+    drop(session);
+    let (clean, baud, took) = connect_for_speed(false);
+    eprintln!("the next connect after a session that sent the board back: {took:.2?}, at {baud} baud");
+    assert_eq!(baud, FIRST_BAUD);
+    drop(clean);
+}
+
+/// Free an I2C bus a device holds, and say whether it was held.
+///
+/// A board that resets in the middle of a read leaves the device it was
+/// reading part-way through a byte, holding SDA low for clocks that never
+/// come: every later read then gets no reply, from any address, until the
+/// device loses power. This clocks SCL by hand, through plain Firmata pin
+/// modes on the board's I2C pins before the bus is configured (`OUTPUT` drives
+/// the line low, `INPUT` lets the pull-up raise it), until the device lets go
+/// of SDA, and ends with a STOP.
+///
+/// A device that holds SCL low (stretching the clock for an answer it never
+/// finishes) cannot be clocked free: the test says so and fails. That one
+/// needs the device's reset line or its power taken away.
+///
+/// From `apps/web`: `MICROFLOW_HW_PORT=/dev/cu.usbserial… cargo test --manifest-path
+/// src-tauri/Cargo.toml --lib lab_i2c_bus_recover -- --ignored --nocapture`.
+/// `MICROFLOW_HW_SDA` / `MICROFLOW_HW_SCL`: the pin numbers (default 18 and
+/// 19, a Nano's or an Uno's A4 and A5).
+#[test]
+#[ignore = "needs a board running StandardFirmata (bun run smoke:hardware)"]
+fn lab_i2c_bus_recover() {
+    const INPUT: u8 = 0;
+    const OUTPUT: u8 = 1;
+    let pin = |name: &str, default: u8| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (sda, scl) = (pin("MICROFLOW_HW_SDA", 18), pin("MICROFLOW_HW_SCL", 19));
+    assert_eq!(sda / 8, scl / 8, "SDA and SCL on one digital port");
+
+    let (mut session, ..) = connect_for_speed(false);
+    let mode = |session: &mut Session, pin: u8, mode: u8| {
+        session.send(&[0xF4, pin, mode]);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    // The port's level, as the board answers a report enable: `(SDA, SCL)`.
+    let levels = |session: &mut Session| {
+        let port = sda / 8;
+        session.send(&[0xD0 | port, 1]);
+        let until = Instant::now() + Duration::from_millis(60);
+        let (mut bytes, mut buf) = (Vec::new(), [0u8; 64]);
+        while Instant::now() < until {
+            if let Ok(n) = session.port.read(&mut buf) {
+                bytes.extend_from_slice(&buf[..n]);
+            }
+        }
+        let report = bytes.windows(3).rev().find(|w| w[0] == 0x90 | port).expect("the port's report");
+        let value = u16::from(report[1]) | (u16::from(report[2]) << 7);
+        (value >> (sda % 8) & 1 == 1, value >> (scl % 8) & 1 == 1)
+    };
+
+    mode(&mut session, sda, INPUT);
+    mode(&mut session, scl, INPUT);
+    let (sda_high, scl_high) = levels(&mut session);
+    eprintln!("idle bus: SDA {}, SCL {}", if sda_high { "high" } else { "LOW (held)" }, if scl_high { "high" } else { "LOW (held)" });
+
+    let mut clocks = 0;
+    while !levels(&mut session).0 && clocks < 32 {
+        mode(&mut session, scl, OUTPUT);
+        mode(&mut session, scl, INPUT);
+        clocks += 1;
+    }
+    // A STOP: SDA rises while SCL is high.
+    mode(&mut session, sda, OUTPUT);
+    mode(&mut session, sda, INPUT);
+    let (sda_high, scl_high) = levels(&mut session);
+    eprintln!("after {clocks} clock(s) and a STOP: SDA {}, SCL {}", if sda_high { "high" } else { "LOW" }, if scl_high { "high" } else { "LOW" });
+    session.send(&[0xD0 | (sda / 8), 0]);
+    assert!(scl_high, "a device holds SCL low: only its reset or a power cycle frees the bus");
+    assert!(sda_high, "SDA is still held after {clocks} clocks");
+}
+
+/// One I2C read of `length` bytes from `address`, no register: the bytes, and
+/// how long the reply took. `None` when nothing came back in 100 ms.
+fn i2c_read(session: &mut Session, address: u8, length: u8) -> Option<(Vec<u8>, Duration)> {
+    session.client.i2c_data.clear();
+    let sent = Instant::now();
+    session.send(&session.client.encode_i2c_read(i32::from(address), i32::from(length)));
+    while sent.elapsed() < Duration::from_millis(100) {
+        session.pump(Duration::from_millis(1));
+        if let Some(reply) = session.client.i2c_data.pop() {
+            return Some((reply.data, sent.elapsed()));
+        }
+    }
+    None
+}
+
+/// Whether a PN532 answers "ready?" to a one-byte read and keeps its frame for
+/// the longer read after it: what the `Pn532` node's wait for a card relies on.
+/// It prints what the reader answers to: one-byte reads after `SAMConfiguration` until the status byte is 1, the
+/// same read again (is the frame still there?), the ACK and the response read
+/// in full, and then one-byte reads against 24-byte reads while
+/// `InListPassiveTarget` waits for a card that is not there.
+///
+/// From `apps/web`: `MICROFLOW_HW_PORT=/dev/cu.usbserial… MICROFLOW_HW_NFC=0x24 cargo test
+/// --manifest-path src-tauri/Cargo.toml --lib lab_pn532_ready_poll -- --ignored --nocapture`
+///
+/// Drives nothing; I2C on A4/A5. Keep cards away from the reader.
+#[test]
+#[ignore = "needs a board running StandardFirmata with a PN532 on I2C (bun run smoke:hardware)"]
+fn lab_pn532_ready_poll() {
+    const SAM_CONFIGURATION: [u8; 12] = [0x00, 0x00, 0xFF, 0x05, 0xFB, 0xD4, 0x14, 0x01, 0x14, 0x01, 0x02, 0x00];
+    const IN_LIST_PASSIVE_TARGET: [u8; 11] = [0x00, 0x00, 0xFF, 0x04, 0xFC, 0xD4, 0x4A, 0x01, 0x00, 0xE1, 0x00];
+    // RFConfiguration, item 1 (RF field), off.
+    const RF_FIELD_OFF: [u8; 11] = [0x00, 0x00, 0xFF, 0x04, 0xFC, 0xD4, 0x32, 0x01, 0x00, 0xF9, 0x00];
+    let Ok(spec) = std::env::var("MICROFLOW_HW_NFC") else {
+        eprintln!("MICROFLOW_HW_NFC is not set: no PN532 was read");
+        return;
+    };
+    let spec = spec.trim();
+    let address = spec
+        .strip_prefix("0x")
+        .map_or_else(|| spec.parse::<u8>().ok(), |hex| u8::from_str_radix(hex, 16).ok())
+        .unwrap_or_else(|| panic!("bad MICROFLOW_HW_NFC {spec:?}"));
+
+    let (mut session, ..) = connect_for_speed(false);
+    session.send(&session.client.encode_i2c_config(0));
+    session.pump(Duration::from_millis(100));
+
+    // One-byte reads until the status byte says ready: how many, and how long.
+    let until_ready = |session: &mut Session, what: &str| {
+        let asked = Instant::now();
+        let mut polls = 0;
+        loop {
+            polls += 1;
+            let status = i2c_read(session, address, 1).map(|(data, _)| data);
+            if status.as_deref().is_some_and(|data| data.first().is_some_and(|byte| byte & 1 == 1)) {
+                eprintln!("{what}: ready after {polls} one-byte read(s), {:.1?}", asked.elapsed());
+                return;
+            }
+            assert!(asked.elapsed() < Duration::from_millis(500), "{what}: never ready, last status {status:?}");
+        }
+    };
+    let read = |session: &mut Session, what: &str, length: u8| {
+        let (data, took) = i2c_read(session, address, length).unwrap_or_else(|| panic!("{what}: no reply"));
+        eprintln!("{what} ({length} B, {took:.1?}): {}", hex(&data));
+        data
+    };
+
+    session.send(&session.client.encode_i2c_write(i32::from(address), &SAM_CONFIGURATION));
+    until_ready(&mut session, "SAMConfiguration ACK");
+    read(&mut session, "the status byte again", 1);
+    let ack = read(&mut session, "the ACK, read in full after the one-byte reads", 7);
+    assert_eq!(ack, [0x01, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00], "the one-byte reads left the ACK in place");
+    until_ready(&mut session, "SAMConfiguration response");
+    let response = read(&mut session, "the response, read in full", 10);
+    assert_eq!(response[..9], [0x01, 0x00, 0x00, 0xFF, 0x02, 0xFE, 0xD5, 0x15, 0x16], "the response is whole");
+
+    session.send(&session.client.encode_i2c_write(i32::from(address), &IN_LIST_PASSIVE_TARGET));
+    until_ready(&mut session, "InListPassiveTarget ACK");
+    read(&mut session, "the ACK", 7);
+    for length in [1u8, 24] {
+        let mut took = Vec::new();
+        let mut statuses = Vec::new();
+        for _ in 0..20 {
+            let (data, trip) = i2c_read(&mut session, address, length).expect("a reply");
+            statuses.push(data.first().copied().unwrap_or(0xFF));
+            took.push(trip.as_secs_f64() * 1000.0);
+            session.pump(Duration::from_millis(20));
+        }
+        statuses.sort_unstable();
+        statuses.dedup();
+        eprintln!(
+            "no card, {length}-byte read: status bytes {statuses:02X?}; {} wire bytes a reply; {}",
+            7 + 2 * usize::from(length),
+            summary("round trip", took)
+        );
+    }
+
+    // Leave the reader as it was found: the pending InListPassiveTarget keeps
+    // the RF field on, so abort it by switching the field off.
+    session.send(&session.client.encode_i2c_write(i32::from(address), &RF_FIELD_OFF));
+    until_ready(&mut session, "RFConfiguration (field off) ACK");
+    read(&mut session, "the ACK", 7);
+    until_ready(&mut session, "RFConfiguration response");
+    read(&mut session, "the response", 9);
 }
 
 /// What the I2C package buys on this board: connect time, the round trip of a

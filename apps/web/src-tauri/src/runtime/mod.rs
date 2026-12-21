@@ -21,6 +21,8 @@
 //!   reaches the broker pool through, and its recording adapter.
 //! - [`webview_events`] — `WebviewEvents`: the one `tauri::ipc::Channel` the
 //!   webview attaches, which carries every actor event to it in order.
+//! - [`timers`] — the actor's host timers: one thread that posts a fired
+//!   timer to the actor's queue at its deadline.
 //! - [`supervisor`] — the crash-loop guard and panic fingerprint behind the
 //!   actor's respawn-on-panic (a turn that panics rebuilds the runtime).
 //!
@@ -36,4 +38,5 @@ pub mod host;
 pub mod midi;
 pub mod services;
 pub mod supervisor;
+pub mod timers;
 pub mod webview_events;

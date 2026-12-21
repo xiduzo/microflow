@@ -7,7 +7,7 @@ through it — the browser wasm reactor at
 `apps/web/src/hooks/use-component-events.ts:36` — so node values, wire
 animation, and the devtools dev-log stay in lock-step across platforms.
 
-It is a hot path. Three sensors sampled at the board's ~19 ms interval plus a
+It is a hot path. Three sensors sampled at the board's 15 ms interval plus a
 60 Hz oscillator put it in the low hundreds of calls per second, on a canvas
 whose edge and node counts grow without bound.
 

@@ -49,6 +49,14 @@
     The board acknowledges at the old baud, switches, and switches back unless
     the host repeats the request at the new baud within BAUD_CONFIRM_MS. Boards
     with native USB answer 0 (their baud is not a wire speed).
+  - The baud survives a reset (MICROFLOW_FEATURE_BAUD_RESUME). A confirmed
+    baud other than DEFAULT_BAUD is kept in the last three bytes of the EEPROM.
+    A board that boots with one stored starts at it and announces there, so a
+    host still in its session hears the board it lost; that host confirms with
+    MICROFLOW_BAUD as after a switch. If nobody does within
+    BAUD_RESUME_CONFIRM_MS the board forgets the baud, goes to DEFAULT_BAUD and
+    announces again: a new host finds it where every Firmata host looks. A
+    switch to DEFAULT_BAUD forgets the stored baud and needs no confirmation.
 
   The board advertises these as pin mode MICROFLOW_I2C_FEATURES (0x76) on its
   I2C pins in the capability response; the "resolution" is the bit set
@@ -58,26 +66,36 @@
   images change, so the app offers boards on an older build the new one.
 */
 #define MICROFLOW_FIRMWARE_MAJOR_VERSION 2
-#define MICROFLOW_FIRMWARE_MINOR_VERSION 6
+#define MICROFLOW_FIRMWARE_MINOR_VERSION 7
 
 #define MICROFLOW_I2C_FEATURES      0x76
 #define MICROFLOW_FEATURE_STREAMS   0x01
 #define MICROFLOW_FEATURE_I2C_CLOCK 0x02
 #define MICROFLOW_FEATURE_BAUD      0x04
+#define MICROFLOW_FEATURE_BAUD_RESUME 0x08
 #if defined(USBCON)
 #define MICROFLOW_FEATURE_BITS (MICROFLOW_FEATURE_STREAMS | MICROFLOW_FEATURE_I2C_CLOCK)
 #else
-#define MICROFLOW_FEATURE_BITS (MICROFLOW_FEATURE_STREAMS | MICROFLOW_FEATURE_I2C_CLOCK | MICROFLOW_FEATURE_BAUD)
+#define MICROFLOW_FEATURE_BITS (MICROFLOW_FEATURE_STREAMS | MICROFLOW_FEATURE_I2C_CLOCK | MICROFLOW_FEATURE_BAUD | MICROFLOW_FEATURE_BAUD_RESUME)
 #endif
 #define MICROFLOW_BAUD              0x0C
 #define DEFAULT_BAUD                57600
 #define BAUD_CONFIRM_MS             1000
+// How long a board that booted at its stored baud waits for a host to confirm
+// it. A host in a session answers the announcement within milliseconds; a new
+// host waits this much longer for the board to come to DEFAULT_BAUD.
+#define BAUD_RESUME_CONFIRM_MS      500
+// The stored baud: magic, code, code inverted, at the end of the EEPROM.
+#define BAUD_STORE_MAGIC            0xB5
 // A bus held low by a device gives up after this long (and resets TWI).
 #define I2C_WIRE_TIMEOUT_US         25000
 
 #include <Servo.h>
 #include <Wire.h>
 #include <Firmata.h>
+#if !defined(USBCON)
+#include <EEPROM.h>
+#endif
 
 #include "./lw_ws2812.h"
 #include "./ws2812.h"
@@ -149,6 +167,8 @@ unsigned long currentBaud = DEFAULT_BAUD;
 unsigned long previousBaud = DEFAULT_BAUD;
 boolean baudPending = false;
 unsigned long baudSwitchedAt = 0;
+// The pending baud is the stored one this boot started at.
+boolean baudResumed = false;
 
 Servo servos[MAX_SERVOS];
 byte servoPinMap[TOTAL_PINS];
@@ -292,6 +312,52 @@ boolean isSupportedBaud(unsigned long baud)
   return baud == 57600 || baud == 115200 || baud == 250000 || baud == 500000 || baud == 1000000;
 }
 
+#if !defined(USBCON)
+byte codeOfBaud(unsigned long baud)
+{
+  switch (baud) {
+    case 115200: return 1;
+    case 250000: return 2;
+    case 500000: return 3;
+    case 1000000: return 4;
+    default: return 0;
+  }
+}
+
+unsigned long baudOfCode(byte code)
+{
+  switch (code) {
+    case 1: return 115200;
+    case 2: return 250000;
+    case 3: return 500000;
+    case 4: return 1000000;
+    default: return 0;
+  }
+}
+
+// The baud a confirmed switch left for the next boot; 0 when there is none.
+unsigned long storedBaud()
+{
+  byte code = EEPROM.read(E2END - 1);
+  if (EEPROM.read(E2END - 2) != BAUD_STORE_MAGIC || EEPROM.read(E2END) != (byte)~code) return 0;
+  return baudOfCode(code);
+}
+
+// Keep `baud` for the next boot; DEFAULT_BAUD (or any baud with no code)
+// forgets the stored one. Writes only the bytes that change.
+void storeBaud(unsigned long baud)
+{
+  byte code = codeOfBaud(baud);
+  if (code == 0) {
+    EEPROM.update(E2END - 2, 0xFF);
+    return;
+  }
+  EEPROM.update(E2END - 1, code);
+  EEPROM.update(E2END, (byte)~code);
+  EEPROM.update(E2END - 2, BAUD_STORE_MAGIC);
+}
+#endif
+
 void baudCallback(byte argc, byte *argv)
 {
   if (argc < 3) return;
@@ -304,7 +370,10 @@ void baudCallback(byte argc, byte *argv)
     // The host confirms the switch at the new baud (or asks for the baud it
     // already has): keep it.
     baudPending = false;
+    baudResumed = false;
     sendBaud(currentBaud);
+    // A host is in a session at this baud: the next boot starts at it.
+    if (storedBaud() != (currentBaud == DEFAULT_BAUD ? 0 : currentBaud)) storeBaud(currentBaud);
     return;
   }
   if (!isSupportedBaud(wanted)) {
@@ -316,8 +385,16 @@ void baudCallback(byte argc, byte *argv)
   previousBaud = currentBaud;
   currentBaud = wanted;
   Serial.begin(currentBaud);
-  baudPending = true;
-  baudSwitchedAt = millis();
+  baudResumed = false;
+  if (wanted == DEFAULT_BAUD) {
+    // Going back to the baud every host starts at ends the fast session:
+    // nothing to confirm, nothing to resume.
+    baudPending = false;
+    if (storedBaud() != 0) storeBaud(DEFAULT_BAUD);
+  } else {
+    baudPending = true;
+    baudSwitchedAt = millis();
+  }
 #endif
 }
 
@@ -959,7 +1036,18 @@ void setup()
   // No version blink on the LED at boot: it held every reset 2.1 s before
   // Firmata.begin() announced the firmware (docs/BOARD_CONNECT_TIMINGS.md).
   Firmata.disableBlinkVersion();
-  Firmata.begin(DEFAULT_BAUD);
+#if !defined(USBCON)
+  // A reset in the middle of a fast session: come back where the host is.
+  unsigned long resumed = storedBaud();
+  if (resumed != 0) {
+    currentBaud = resumed;
+    previousBaud = DEFAULT_BAUD;
+    baudPending = true;
+    baudResumed = true;
+    baudSwitchedAt = millis();
+  }
+#endif
+  Firmata.begin(currentBaud);
   while (!Serial) {
     ; // wait for serial port to connect. Needed for ATmega32u4-based boards and Arduino 101
   }
@@ -1024,11 +1112,19 @@ void loop()
 
 #if !defined(USBCON)
   /* An unconfirmed baud switch goes back: the host never heard the board */
-  if (baudPending && millis() - baudSwitchedAt > BAUD_CONFIRM_MS) {
+  if (baudPending && millis() - baudSwitchedAt > (baudResumed ? BAUD_RESUME_CONFIRM_MS : BAUD_CONFIRM_MS)) {
     Serial.flush();
     currentBaud = previousBaud;
     Serial.begin(currentBaud);
     baudPending = false;
+    if (baudResumed) {
+      // No host was waiting at the stored baud: forget it, and announce where
+      // a new host listens.
+      baudResumed = false;
+      storeBaud(DEFAULT_BAUD);
+      Firmata.printVersion();
+      Firmata.printFirmwareVersion();
+    }
   }
 #endif
 

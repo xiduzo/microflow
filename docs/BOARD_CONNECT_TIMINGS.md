@@ -126,6 +126,23 @@ The desktop scans ports every 100 ms while no board is connected and every
 | reset edge → re-announcement seen by the runtime | 3.59 s |
 | reset edge → outputs restored (LED back on) | 3.74 s |
 
+On Microflow's firmware 2.7 (no version blink) the same two steps take 1.46 s
+and 1.61 s, at 57600 and at 250000 baud alike: a board in a 250000-baud
+session boots at that baud and the session confirms it
+([ADR-0062](adr/0062-the-fast-baud-survives-a-reset.md)).
+
+## The fast baud and the next connect
+
+| Connect (firmware 2.7) | Time |
+| --- | --- |
+| board at 57600, switched to 250000 after the handshake | 1.59 s |
+| after a session that sent the board back to 57600 | 1.58 s |
+| after a session that just stopped (crash, pulled cable) | 2.08 s |
+
+The last one is the board booting at its stored baud, waiting 0.5 s for a
+confirmation nobody sends, and announcing again at 57600
+(`lab_fast_baud_and_the_next_connect`).
+
 ## Analog input: the ceiling
 
 StandardFirmata sends one 3-byte report per channel per sampling interval. A
@@ -149,6 +166,21 @@ Below 5 ms a single channel arrives in bursts (the CH340 hands bytes over in
 packets) and the round trip of a command doubles; eight channels stop at 245
 reports/s each whatever is asked.
 
+The runtime sets the interval from the number of analog inputs, so that
+together they send about 600 bytes/s
+([ADR-0061](adr/0061-timers-and-analog-samples-arrive-on-time.md)):
+
+| Analog inputs | Interval | Oldest a value can be | Pin-state round trip median / p99 (at 19 ms: 4.7 / 7.7 ms) |
+| --- | --- | --- | --- |
+| 1 | 5 ms | 5 ms | 5.5 / 7.8 ms |
+| 2 | 10 ms | 10 ms | 5.0 / 8.4 ms |
+| 3 | 15 ms | 15 ms | not measured |
+| 4 and up, or none | 19 ms | 19 ms | 4.8 / 11.4 ms (four) |
+
+Those round trips are measured with queries sent at varying gaps
+(`pin_state_round_trips`): queries at a fixed gap meet the periodic reports at
+the same few phases and read up to 2 ms off, either way.
+
 ## Digital input
 
 A steady input sends nothing. A port report is 3 bytes and follows its cause
@@ -163,8 +195,8 @@ section is the host-polled path every other Firmata uses.
 
 The runtime reads each I2C device with a read-once request every `freq` ms
 of its node ([ADR-0057](adr/0057-each-i2c-device-is-polled-at-its-own-rate.md)).
-It never sets the board's sampling interval, so the analog reports stay at
-19 ms whatever the I2C devices do. A poll is 9 bytes to the board and a reply
+No I2C device moves the board's sampling interval, so the analog reports keep
+the interval the analog inputs set, whatever the I2C devices do. A poll is 9 bytes to the board and a reply
 of 7 bytes plus 2 per data byte from it; the two directions do not share
 bandwidth.
 
